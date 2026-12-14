@@ -218,6 +218,23 @@ fn usage_sums_the_ledger_by_job_and_model() {
     );
     assert!(sweep.split_whitespace().any(|c| c == "10"), "{sweep}");
 
+    fs::write(
+        tmp.path().join("state/usage.jsonl"),
+        format!("{}\n", line("fix")),
+    )
+    .unwrap();
+    let out = run(tmp.path(), &["usage"]);
+    assert!(
+        !text(&out.stdout).contains("could not be read"),
+        "{}",
+        text(&out.stdout)
+    );
+    fs::write(
+        tmp.path().join("state/usage.jsonl"),
+        format!("{}\n{}\n{}\n", line("sweep"), line("sweep"), line("review")),
+    )
+    .unwrap();
+
     let out = run(tmp.path(), &["usage", "--json"]);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["jobs"]["review"]["runs"], 1);
