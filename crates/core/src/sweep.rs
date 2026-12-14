@@ -1315,12 +1315,13 @@ pub(crate) fn create_unique_dir(parent: &Path, stamp: &str) -> Result<PathBuf, S
         "" => Some(1),
         rest => rest.strip_prefix('-')?.parse::<u32>().ok(),
     };
+    // From the highest, which exists, so the loop goes on to the next.
     let first = fs::read_dir(parent)
         .into_iter()
         .flatten()
         .filter_map(|entry| number(entry.ok()?.file_name().to_str()?))
         .max()
-        .map_or(1, |highest| highest + 1);
+        .unwrap_or(1);
     let name = |n: u32| match n {
         1 => parent.join(stamp),
         n => parent.join(format!("{stamp}-{n}")),
@@ -1329,7 +1330,6 @@ pub(crate) fn create_unique_dir(parent: &Path, stamp: &str) -> Result<PathBuf, S
         let path = name(n);
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
-            // Made since the folder was read: the next one, then.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => return Err(SweepError::Write { path, source }),
         }
