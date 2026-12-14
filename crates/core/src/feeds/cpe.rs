@@ -333,14 +333,43 @@ fn is_prefix(short: &str, long: &str) -> bool {
             .all(|(s, l)| s.same(l) == Some(true))
 }
 
+/// Whether the CPE name `criteria` names one of `products`, or `None` when it does not parse,
+/// so it could name any.
+pub(crate) fn names_any(criteria: &str, products: &[&Product]) -> Option<bool> {
+    let cpe = Cpe::parse(criteria)?;
+    let (vendor, product) = (unescape(cpe.vendor), unescape(cpe.product));
+    Some(products.iter().any(|p| p.is_named_by(&vendor, &product)))
+}
+
+/// For a CPE name of one version of a product and nothing more
+/// (`cpe:2.3:a:libpng:libpng:1.0.6:a:*:*:*:*:*:*`), the product part (`cpe:2.3:a:libpng:libpng`)
+/// and the version as written, with `:` and its update when the update is not `*` (`1.0.6:a`).
+/// `None` for a name whose version is `*` or `-`, or with any later field set.
+pub(crate) fn single_version(criteria: &str) -> Option<(&str, String)> {
+    let cpe = Cpe::parse(criteria)?;
+    if matches!(cpe.version, "*" | "-" | "") || !cpe.rest_any {
+        return None;
+    }
+    let version = if cpe.update == "*" {
+        cpe.version.to_owned()
+    } else {
+        format!("{}:{}", cpe.version, cpe.update)
+    };
+    Some((cpe.name, version))
+}
+
 /// The fields of a CPE 2.3 formatted string this module reads:
 /// `cpe:2.3:<part>:<vendor>:<product>:<version>:<update>:...`, still escaped.
 #[derive(Debug)]
 struct Cpe<'a> {
+    /// `cpe:2.3:<part>:<vendor>:<product>`.
+    name: &'a str,
     vendor: &'a str,
     product: &'a str,
     version: &'a str,
     update: &'a str,
+    /// Whether every field after `update` is `*`.
+    rest_any: bool,
 }
 
 impl<'a> Cpe<'a> {
@@ -362,14 +391,17 @@ impl<'a> Cpe<'a> {
             }
         }
         fields.push(&rest[start..]);
-        let [_part, vendor, product, version, update, ..] = fields[..] else {
+        let [part, vendor, product, version, update, ref others @ ..] = fields[..] else {
             return None;
         };
+        let name_len = "cpe:2.3:".len() + part.len() + vendor.len() + product.len() + 2;
         Some(Self {
+            name: &criteria[..name_len],
             vendor,
             product,
             version,
             update,
+            rest_any: others.iter().all(|f| *f == "*"),
         })
     }
 }
@@ -541,6 +573,48 @@ mod tests {
 
     fn record(matches: &[Value]) -> Matches {
         nodes(&json!([{"operator": "OR", "cpeMatch": matches}]))
+    }
+
+    #[test]
+    fn single_version_names_one_release_and_nothing_more() {
+        let one = |c: &str| single_version(c).map(|(name, v)| (name.to_owned(), v));
+        let libpng = "cpe:2.3:a:libpng:libpng".to_owned();
+        assert_eq!(
+            one("cpe:2.3:a:libpng:libpng:1.0.6:*:*:*:*:*:*:*"),
+            Some((libpng.clone(), "1.0.6".to_owned()))
+        );
+        assert_eq!(
+            one("cpe:2.3:a:libpng:libpng:1.0.6:a:*:*:*:*:*:*"),
+            Some((libpng.clone(), "1.0.6:a".to_owned()))
+        );
+        assert_eq!(
+            one("cpe:2.3:a:x:a\\:b:1\\:2:*:*:*:*:*:*:*"),
+            Some(("cpe:2.3:a:x:a\\:b".to_owned(), "1\\:2".to_owned())),
+            "escaped colons stay inside their fields"
+        );
+        for not_one in [
+            "cpe:2.3:a:libpng:libpng:*:*:*:*:*:*:*:*",
+            "cpe:2.3:a:libpng:libpng:-:*:*:*:*:*:*:*",
+            "cpe:2.3:a:libpng:libpng:1.0:*:*:*:*:*:x64:*",
+            "cpe:2.3:a:libpng",
+        ] {
+            assert_eq!(one(not_one), None, "{not_one}");
+        }
+    }
+
+    #[test]
+    fn names_any_reads_vendor_and_product() {
+        let openssl: Product = "openssl:openssl".parse().unwrap();
+        let curl: Product = "curl".parse().unwrap();
+        let both = [&openssl, &curl];
+        assert_eq!(
+            names_any("cpe:2.3:a:openssl:openssl:1:*", &both),
+            Some(true)
+        );
+        assert_eq!(names_any("cpe:2.3:a:haxx:curl:*:*", &both), Some(true));
+        assert_eq!(names_any("cpe:2.3:a:other:openssl:*:*", &both), Some(false));
+        assert_eq!(names_any("cpe:2.3:a:sun:sunos:*:*", &both), Some(false));
+        assert_eq!(names_any("junk", &both), None);
     }
 
     fn vulnerable(criteria: &str) -> Value {
