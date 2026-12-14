@@ -474,6 +474,8 @@ pub enum InventorySource {
     SystemExtensions,
     /// `pluginkit`'s list of Safari's extensions, which could not be read.
     SafariExtensions,
+    /// The jobs launchd has loaded on this Mac (`launchctl dumpstate`), which could not be read.
+    LoadedJobs,
     /// A program on this Mac whose load commands could not be read for the dylib check.
     LoadCommands {
         /// The program, as the item or app that runs it names it, decoded lossily.
@@ -552,6 +554,7 @@ impl InventorySource {
             | Self::BackgroundItems
             | Self::SystemExtensions
             | Self::SafariExtensions
+            | Self::LoadedJobs
             | Self::BrowserProfile { .. }
             | Self::Account
             | Self::KeyboardAccess
@@ -601,7 +604,12 @@ impl InventorySource {
                 Subject::Item(item) if host::may_come_from_records(Path::new(item))
                     && !host::may_be_system_extension(Path::new(item))
                     && !host::may_be_safari_extension(Path::new(item))
+                    && !host::may_be_loaded_job(item)
             ),
+            // Named `launchd:<domain>/<label>`, as no other source names an item.
+            Self::LoadedJobs => {
+                matches!(subject, Subject::Item(item) if host::may_be_loaded_job(item))
+            }
             Self::SafariExtensions => matches!(
                 subject,
                 Subject::Item(item) if host::may_be_safari_extension(Path::new(item))
@@ -685,6 +693,7 @@ impl InventorySource {
             | Self::BackgroundItems
             | Self::SystemExtensions
             | Self::SafariExtensions
+            | Self::LoadedJobs
             | Self::Account
             | Self::KeyboardAccess
             | Self::Unknown => None,
@@ -716,6 +725,7 @@ impl std::fmt::Display for InventorySource {
             Self::BackgroundItems => f.write_str("login items"),
             Self::SystemExtensions => f.write_str("system extensions"),
             Self::SafariExtensions => f.write_str("Safari extensions"),
+            Self::LoadedJobs => f.write_str("the jobs launchd has loaded"),
             Self::BrowserProfile { path } => write!(f, "browser profile {path}"),
             Self::LoadCommands { path } => write!(f, "the load commands of {path}"),
             Self::Account => f.write_str("this user's account"),
@@ -1480,6 +1490,20 @@ mod tests {
         assert!(!database.covers_issue(&item("/Library/Extensions/x.kext")));
         assert!(!database.covers_issue(&item("/Applications/A.app")));
         assert!(!database.covers_issue(&Subject::File("x.systemextension".to_owned())));
+    }
+
+    #[test]
+    fn failed_loaded_jobs_cover_only_loaded_jobs() {
+        let item = |path: &str| Subject::Item(path.to_owned());
+        let loaded = InventorySource::LoadedJobs;
+        let job = item("launchd:gui/com.example.helper");
+        assert!(loaded.covers_issue(&job));
+        assert!(!loaded.covers_issue(&item("/Library/LaunchDaemons/x.plist")));
+        assert!(!loaded.covers_issue(&item("(unplaced) com.x: y")));
+        assert!(
+            !InventorySource::BackgroundItems.covers_issue(&job),
+            "a loaded job's name is not an absolute path, yet not a login item's"
+        );
     }
 
     #[test]

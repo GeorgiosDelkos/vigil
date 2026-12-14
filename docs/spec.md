@@ -646,6 +646,36 @@ Browser extensions (added 2026-11-19):
   also carries the issues of extensions in a profile inside it that was read. Accepted: it
   keeps an issue open one sweep longer, never drops one.
 
+What launchd has loaded (added 2026-12-14, after the owner's Mac showed two jobs no other
+source listed):
+
+- The folders and Background Task Management's records say what should start; launchd says
+  what is loaded now. One `launchctl dumpstate` (`inventory/host/launchd.rs`, 0.05 s, about 8 MB
+  on that Mac) gives every job of the `system` domain and of this user's `gui/<uid>` and
+  `user/<uid>` domains, with the property list it was loaded from, its program, arguments,
+  state and, for a helper an app registered, that app's bundle identifier. Other accounts'
+  `user/<uid>` domains and the `pid/<pid>` domains of running processes' XPC services are
+  skipped. The block layout is launchd's own and undocumented; a block that does not fit is
+  skipped.
+- A job is accounted for, and left out, when: a running app submitted it (`runningboardd`) or
+  Apple's driver manager did (`kernelmanagerd`); its property list or its program is on the
+  sealed system volume (`/System/`); its property list is in a launch folder read (or beside an
+  item read); its program is a system extension's staged copy (`/Library/SystemExtensions/`);
+  or it is a helper (`smd`) whose app, by bundle identifier, is in `/Applications` or
+  `~/Applications`, whose records Background Task Management holds. What is left has its
+  program's signature checked, and one Apple signed is left out too (XProtect and MRT, under
+  `/Library/Apple`).
+- On that Mac, of 963 jobs, two were left: a server Rex loads with `launchctl bootstrap` from
+  its own folder in `~/Library/Application Support`, and the startup helper of Spotify, which
+  was no longer installed. Each is a `loaded_job` item named `launchd:<domain>/<label>` (no
+  file names it, and a name that is not an absolute path is never another source's), with a
+  `launchd` record: domain, `loaded_from`, state, parent bundle and why it is listed. Its key
+  leaves the state out, so a dismissal holds whether the job runs or not.
+- A `launchctl` that fails marks `loaded_jobs` unchecked, which carries the issues of
+  `launchd:` items only; Background Task Management's failure no longer carries them, though
+  their names are not absolute paths.
+- Not seen: a job loaded and unloaded between sweeps, and one in another user's domain.
+
 Accepted gaps, in the order planned:
 
 - A dismissed launch item shows again when one check of it fails: its key follows what it
