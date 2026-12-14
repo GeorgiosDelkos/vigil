@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Write as _;
+use std::ops::ControlFlow;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
@@ -76,6 +77,12 @@ const PAGE: usize = 500;
 /// CVEs per page of the delta products share ([`prepare`]): NVD's most, since every request is
 /// paced. A day of changes was 1,010 CVEs in 3.8 MB on 2026-12-14, one request.
 const SHARED_PAGE: usize = 2000;
+
+/// How old a product's cache may be and still share a delta ([`prepare`]): a week of changes
+/// was 8,964 CVEs on 2026-12-14, 5 pages. One older cache, of a product that kept failing say,
+/// would otherwise stretch the shared window, and every page of it, for all the rest; it asks
+/// for itself instead. Arbitrary past that.
+const SHARED_SPAN: SignedDuration = SignedDuration::from_hours(24 * 7);
 
 /// The Keychain item holding an NVD API key, set with
 /// `security add-generic-password -s io.github.georgiosdelkos.vigil -a nvd-api-key -w <key>`.
@@ -391,6 +398,9 @@ pub(super) fn fetch(
     Ok(current(entry.cves))
 }
 
+/// The CVEs of one page, each with its id.
+type CvePage = Vec<(String, Box<RawValue>)>;
+
 /// Which CVEs to ask NVD for.
 struct Query<'a> {
     /// The `virtualMatchString` their CPE matches must name, or `None` for every CVE.
@@ -408,27 +418,29 @@ fn request_all(
     query: &Query<'_>,
     cves: &mut BTreeMap<String, Box<RawValue>>,
 ) -> Result<Timestamp, FeedError> {
-    request_pages(feeds, query, cves, usize::MAX).map(|time| time.expect("no page limit"))
+    let mut add = |_: usize, page: CvePage| {
+        cves.extend(page);
+        ControlFlow::Continue(())
+    };
+    request_pages(feeds, query, &mut add).map(|time| time.expect("every page is taken"))
 }
 
-/// [`request_all`], unless the first page shows the results need more than `most_pages`
-/// pages: then `None`, after that one request.
+/// [`request_all`], handing each page with the total of results to `add` instead, which can
+/// stop: then `None`, without asking for the next page.
 fn request_pages(
     feeds: &Feeds,
     query: &Query<'_>,
-    cves: &mut BTreeMap<String, Box<RawValue>>,
-    most_pages: usize,
+    add: &mut dyn FnMut(usize, CvePage) -> ControlFlow<()>,
 ) -> Result<Option<Timestamp>, FeedError> {
     let mut first_page_time = None;
     let mut start = 0;
     for pages in 1.. {
         let page = request_page(feeds, query, start)?;
-        if pages == 1 && page.total_results.div_ceil(query.per_page) > most_pages {
-            return Ok(None);
-        }
         first_page_time.get_or_insert(page.timestamp);
         let count = page.cves.len();
-        cves.extend(page.cves);
+        if add(page.total_results, page.cves).is_break() {
+            return Ok(None);
+        }
         start += count;
         // `request_page` already rejects an empty page before the end; this also stops a
         // regression there from looping forever.
@@ -473,15 +485,21 @@ struct SharedCve {
 }
 
 /// Asks NVD once for every CVE modified since the oldest cache of `products` that [`fetch`]
-/// would bring up to date with a delta, without naming a product, and keeps those that name one
-/// of them for [`fetch`]. Only when it takes fewer requests than a delta per product: two or
-/// more products are due, and the answer fits in fewer pages than there are of them; otherwise
-/// that is found out at the first page, one request spent. Anything that fails leaves each
-/// product to its own request, which reports the failure.
-pub(super) fn prepare(feeds: &Feeds, products: &[&Product]) {
+/// would bring up to date with a delta, as long as it is under [`SHARED_SPAN`] old, without
+/// naming a product, and keeps those that name one of them for [`fetch`]. Only when it takes
+/// fewer requests than a delta per product: two or more products are due, and the answer fits
+/// in fewer pages than there are of them; otherwise that is found out at the first page, one
+/// request spent. Pages are filtered as they arrive, so only CVEs of the products are held.
+///
+/// Anything else leaves each product to its own request, which reports any failure: a request
+/// that fails, a record whose CPE matches cannot be read (it could name any product), a total
+/// that changes between pages (a CVE modified meanwhile left the window, so later ones moved
+/// to pages already read), or `cancelled` turning true between pages.
+pub(super) fn prepare(feeds: &Feeds, products: &[&Product], cancelled: &dyn Fn() -> bool) {
     let now = Timestamp::now();
     let due: Vec<(&Product, Timestamp)> = (products.iter())
         .filter_map(|&product| Some((product, due_since(feeds, product, now)?)))
+        .filter(|(_, at)| within(*at, now, SHARED_SPAN))
         .collect();
     let Some(from) = due.iter().map(|(_, at)| *at).min() else {
         return;
@@ -489,23 +507,31 @@ pub(super) fn prepare(feeds: &Feeds, products: &[&Product]) {
     let Some(window) = delta_window(from, now).filter(|_| due.len() > 1) else {
         return;
     };
-    let mut cves = BTreeMap::new();
     let query = Query {
         matcher: None,
         per_page: SHARED_PAGE,
         window: Some(window),
     };
-    let Ok(Some(first_page_time)) = request_pages(feeds, &query, &mut cves, due.len() - 1) else {
+    let mut cves = Vec::new();
+    let mut first_total = None;
+    let mut add = |total: usize, page: CvePage| {
+        let first = *first_total.get_or_insert(total);
+        if total != first || first.div_ceil(SHARED_PAGE) >= due.len() || cancelled() {
+            return ControlFlow::Break(());
+        }
+        for (id, record) in page {
+            let Some(named) = cpe::named(&record) else {
+                return ControlFlow::Break(());
+            };
+            if (named.iter()).any(|(v, p)| due.iter().any(|(d, _)| d.is_named_by(v, p))) {
+                cves.push(SharedCve { id, record, named });
+            }
+        }
+        ControlFlow::Continue(())
+    };
+    let Ok(Some(first_page_time)) = request_pages(feeds, &query, &mut add) else {
         return;
     };
-    let cves = cves
-        .into_iter()
-        .filter_map(|(id, record)| {
-            let named = cpe::named(&record);
-            let wanted = (named.iter()).any(|(v, p)| due.iter().any(|(d, _)| d.is_named_by(v, p)));
-            wanted.then_some(SharedCve { id, record, named })
-        })
-        .collect();
     *feeds.nvd_shared.borrow_mut() = Some(Shared {
         products: due.iter().map(|(p, _)| p.cache_name()).collect(),
         from,
@@ -1645,7 +1671,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::new(tmp.path().to_owned());
         let day = SignedDuration::from_hours(24);
-        cached(&cache, "curl", &["CVE-CURL-OLD"], day * 30, true);
+        cached(&cache, "curl", &["CVE-CURL-OLD"], day * 3, true);
         cached(&cache, "openssl", &[], day, true);
         // Fresh, or with no cache: not due, so not waited for.
         cached(&cache, "fresh", &[], SignedDuration::from_mins(5), true);
@@ -1653,7 +1679,7 @@ mod tests {
         cached(&cache, "elsewhere", &[], day, true);
         let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
         let products = ["curl", "openssl", "fresh", "new"].map(product);
-        feeds.nvd_prepare(&products.iter().collect::<Vec<_>>());
+        feeds.nvd_prepare(&products.iter().collect::<Vec<_>>(), &|| false);
 
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
@@ -1709,7 +1735,7 @@ mod tests {
             }
             let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
             let products: Vec<Product> = due.iter().map(|n| product(n)).collect();
-            feeds.nvd_prepare(&products.iter().collect::<Vec<_>>());
+            feeds.nvd_prepare(&products.iter().collect::<Vec<_>>(), &|| false);
             for p in &products {
                 feeds.nvd(p, History::All).unwrap();
             }
@@ -1740,13 +1766,218 @@ mod tests {
         cached(&cache, "b", &[], day, true);
         let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
         let products = [product("a"), product("b")];
-        feeds.nvd_prepare(&products.iter().collect::<Vec<_>>());
+        feeds.nvd_prepare(&products.iter().collect::<Vec<_>>(), &|| false);
         assert_eq!(
             ids(&feeds.nvd(&products[0], History::All).unwrap()),
             ["CVE-A"]
         );
         feeds.nvd(&products[1], History::All).unwrap();
         assert_eq!(server.requests().len(), 3);
+    }
+
+    /// Pages of a shared answer: each a total and its CVEs.
+    type SharedPages = Vec<(usize, Vec<serde_json::Value>)>;
+
+    /// A server answering the shared query with `pages`, each a total and the CVEs from where
+    /// the pages before it end, at NVD's time `now`, and every product's own query with nothing.
+    fn shared_server(now: String, pages: SharedPages) -> TestServer {
+        TestServer::start(move |r: &Request| {
+            if r.query("virtualMatchString").is_some() {
+                return (200, page(0, "2026-11-01T10:00:00.000", &[]));
+            }
+            let start: usize = r.query("startIndex").unwrap().parse().unwrap();
+            let mut at = 0;
+            for (total, items) in &pages {
+                if at == start {
+                    return (200, page_at(start, *total, &now, items));
+                }
+                at += items.len();
+            }
+            (500, "{}".to_owned())
+        })
+    }
+
+    /// Many CVEs naming nothing due.
+    fn filler(from: usize, count: usize) -> Vec<serde_json::Value> {
+        (from..from + count)
+            .map(|i| naming(&format!("CVE-F{i}"), "cpe:2.3:a:x:y:*:*:*:*:*:*:*:*"))
+            .collect()
+    }
+
+    /// Caches `names` a day old, prepares them, and fetches each; returns the CVE ids each got
+    /// and how many requests named a product.
+    fn share(
+        server: &TestServer,
+        names: &[&str],
+        cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<Vec<String>>, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().to_owned());
+        for name in names {
+            cached(
+                &cache,
+                &name.replace(':', ".."),
+                &[],
+                SignedDuration::from_hours(24),
+                true,
+            );
+        }
+        let feeds = feeds(server, tmp.path(), NvdAccess::Anonymous);
+        let products: Vec<Product> = names.iter().map(|n| product(n)).collect();
+        feeds.nvd_prepare(&products.iter().collect::<Vec<_>>(), cancelled);
+        let got = (products.iter())
+            .map(|p| {
+                ids(&feeds.nvd(p, History::All).unwrap())
+                    .iter()
+                    .map(|&i| i.to_owned())
+                    .collect()
+            })
+            .collect();
+        let own = (server.requests().iter())
+            .filter(|r| r.query("virtualMatchString").is_some())
+            .count();
+        (got, own)
+    }
+
+    #[test]
+    fn cves_on_every_page_reach_the_products_they_name() {
+        let now = nvd_now(SignedDuration::from_mins(1));
+        let total = SHARED_PAGE + 2;
+        let mut first = filler(0, SHARED_PAGE - 1);
+        first.push(naming("CVE-CURL", "cpe:2.3:a:haxx:curl:*:*:*:*:*:*:*:*"));
+        let second = vec![
+            naming("CVE-SSL", "cpe:2.3:a:openssl:openssl:3.0:*:*:*:*:*:*:*"),
+            naming("CVE-OTHER-CURL", "cpe:2.3:a:other:curl:*:*:*:*:*:*:*:*"),
+        ];
+        let server = shared_server(now, vec![(total, first), (total, second)]);
+        let (got, own) = share(&server, &["haxx:curl", "openssl", "idle"], &|| false);
+        assert_eq!(own, 0);
+        assert_eq!(got, [vec!["CVE-CURL"], vec!["CVE-SSL"], vec![]]);
+    }
+
+    #[test]
+    fn a_shared_delta_that_cannot_be_trusted_is_dropped() {
+        let now = nvd_now(SignedDuration::from_mins(1));
+        let total = SHARED_PAGE + 1;
+        let curl = || naming("CVE-CURL", "cpe:2.3:a:haxx:curl:*:*:*:*:*:*:*:*");
+        let unreadable = serde_json::json!({"cve": {"id": "CVE-ODD", "configurations": [
+            {"nodes": [{"cpeMatch": [{"vulnerable": true, "criteria": "cpe:2.3:a:odd"}]}]},
+        ]}});
+        let cases: [(&str, SharedPages, bool); 4] = [
+            (
+                "trusted",
+                vec![(total, filler(0, SHARED_PAGE)), (total, vec![curl()])],
+                false,
+            ),
+            // A CVE modified meanwhile left the window: the total shrank between pages.
+            (
+                "shifted",
+                vec![(total, filler(0, SHARED_PAGE)), (total - 1, vec![curl()])],
+                false,
+            ),
+            ("unreadable", vec![(2, vec![curl(), unreadable])], false),
+            (
+                "cancelled",
+                vec![(total, filler(0, SHARED_PAGE)), (total, vec![curl()])],
+                true,
+            ),
+        ];
+        for (case, pages, cancel) in cases {
+            let server = shared_server(now.clone(), pages);
+            let asked = std::cell::Cell::new(0);
+            // Cancelled once the first page is in.
+            let cancelled = || {
+                asked.set(asked.get() + 1);
+                cancel && asked.get() > 1
+            };
+            let (_, own) = share(&server, &["haxx:curl", "openssl", "idle"], &cancelled);
+            assert_eq!(own, if case == "trusted" { 0 } else { 3 }, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_shared_delta_covers_only_caches_inside_its_window() {
+        let server = shared_server(nvd_now(SignedDuration::from_mins(1)), vec![(0, vec![])]);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().to_owned());
+        let day = SignedDuration::from_hours(24);
+        for name in ["a", "b", "c", "d"] {
+            cached(&cache, name, &[], day, true);
+        }
+        // Over a week old: it would stretch the window for all; it asks for itself.
+        cached(&cache, "old", &[], day * 8, true);
+        let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
+        let products = ["a", "b", "c", "d", "old"].map(product);
+        feeds.nvd_prepare(&products.iter().collect::<Vec<_>>(), &|| false);
+        assert_eq!(
+            server.requests()[0].query("lastModStartDate"),
+            Some(nvd_time(
+                cache
+                    .read::<ProductCache>("nvd", "a")
+                    .unwrap()
+                    .unwrap()
+                    .fetched_at
+            ))
+        );
+        // Rewritten since, before the window or after it ends: no longer covered.
+        cached(&cache, "b", &[], day * 2, true);
+        cached(&cache, "c", &[], SignedDuration::from_hours(-1), true);
+        for p in &products {
+            feeds.nvd(p, History::All).unwrap();
+        }
+        let own: Vec<_> = (server.requests().iter())
+            .filter_map(|r| r.query("virtualMatchString"))
+            .collect();
+        assert_eq!(own.len(), 3, "{own:?}");
+    }
+
+    #[test]
+    fn a_shared_delta_ends_at_the_earlier_clock() {
+        // NVD's clock an hour ahead: coverage ends at the local end of the window.
+        let server = shared_server(nvd_now(SignedDuration::from_hours(-1)), vec![(0, vec![])]);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().to_owned());
+        cached(&cache, "a", &[], SignedDuration::from_hours(24), true);
+        cached(&cache, "b", &[], SignedDuration::from_hours(24), true);
+        let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
+        let before = Timestamp::now();
+        feeds.nvd_prepare(&[&product("a"), &product("b")], &|| false);
+        let after = Timestamp::now();
+        feeds.nvd(&product("a"), History::All).unwrap();
+        let at = cache
+            .read::<ProductCache>("nvd", "a")
+            .unwrap()
+            .unwrap()
+            .fetched_at;
+        assert!(before <= at && at <= after, "{at}");
+    }
+
+    #[test]
+    fn a_refused_shared_delta_leaves_products_their_caches() {
+        let server = TestServer::start(|_: &Request| (429, "{}".to_owned()));
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().to_owned());
+        cached(
+            &cache,
+            "a",
+            &["CVE-A"],
+            SignedDuration::from_hours(24),
+            true,
+        );
+        cached(
+            &cache,
+            "b",
+            &["CVE-B"],
+            SignedDuration::from_hours(24),
+            true,
+        );
+        let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
+        feeds.nvd_prepare(&[&product("a"), &product("b")], &|| false);
+        let a = feeds.nvd(&product("a"), History::All).unwrap();
+        assert_eq!(ids(&a), ["CVE-A"]);
+        assert!(a.stale.is_some());
+        // NVD is not asked again after it refused.
+        assert_eq!(server.requests().len(), 1);
     }
 }
 

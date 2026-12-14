@@ -163,9 +163,10 @@ impl Feeds {
     /// Asks NVD once for every CVE modified since the oldest cache of `products` that
     /// [`Feeds::nvd`] would bring up to date with a delta, when that takes fewer requests than
     /// one delta per product; [`Feeds::nvd`] then takes each product's CVEs from that answer.
-    /// Anything that fails leaves each product to its own request.
-    pub(crate) fn nvd_prepare(&self, products: &[&Product]) {
-        nvd::prepare(self, products);
+    /// Anything that fails leaves each product to its own request, and so does `cancelled`
+    /// turning true between pages.
+    pub(crate) fn nvd_prepare(&self, products: &[&Product], cancelled: &dyn Fn() -> bool) {
+        nvd::prepare(self, products, cancelled);
     }
 
     /// Returns whether NVD's CPE dictionary lists `product`, so a product with no CVEs can be

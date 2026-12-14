@@ -1577,8 +1577,12 @@ not an OSV ecosystem, so formulae go through NVD.
   modifies about 1,000 CVEs a day (1,010 in a day, 8,964 in a week, 2026-12-14), so a daily
   sweep asks once instead of once per product: 75 paced requests, 8 minutes without a key, on
   one Mac. It is asked only when at least two products are due and the answer takes fewer
-  pages than there are of them, which the first page shows; otherwise, and when the query
-  fails, each product asks for itself as before.
+  pages than there are of them, which the first page shows, and only for caches under a week
+  old: one older cache would stretch every page for the rest. Pages are filtered as they
+  arrive. Each product asks for itself as before when the query fails, when the sweep is
+  cancelled, when a record's CPE matches cannot be read (it could name any product), and when
+  the total changes between pages (a CVE modified meanwhile left the window, moving later ones
+  onto pages already read).
 - `history.since` drops advisories both published and last modified before that date (NVD keeps
   a CVE's original published date when it later adds a product); records without either date
   are kept. NVD rarely leaves an old CVE untouched: all 10294 NVD records in one Mac's bundle

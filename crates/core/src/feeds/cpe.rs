@@ -343,9 +343,9 @@ pub(crate) fn names_any(criteria: &str, products: &[&Product]) -> Option<bool> {
 }
 
 /// The vendor and product, unescaped, of every CPE match in an NVD CVE record: the products a
-/// `virtualMatchString` query finds it under. Read leniently, since only the names matter here;
-/// empty for a record without configurations or that does not parse.
-pub(crate) fn named(record: &RawValue) -> BTreeSet<(String, String)> {
+/// `virtualMatchString` query finds it under. Empty for a record without configurations;
+/// `None` for one that does not parse or with a CPE name that does not, which could name any.
+pub(crate) fn named(record: &RawValue) -> Option<BTreeSet<(String, String)>> {
     #[derive(Deserialize)]
     struct Record {
         #[serde(default)]
@@ -365,16 +365,14 @@ pub(crate) fn named(record: &RawValue) -> BTreeSet<(String, String)> {
     struct CpeMatch {
         criteria: String,
     }
-    let Ok(record) = serde_json::from_str::<Record>(record.get()) else {
-        return BTreeSet::new();
-    };
+    let record = serde_json::from_str::<Record>(record.get()).ok()?;
     (record.configurations.iter())
         .flat_map(|c| &c.nodes)
         .flat_map(|n| &n.cpe_match)
-        .filter_map(|m| Cpe::parse(&m.criteria))
-        .map(|cpe| {
+        .map(|m| {
+            let cpe = Cpe::parse(&m.criteria)?;
             let (vendor, product) = (unescape(cpe.vendor), unescape(cpe.product));
-            (vendor.into_owned(), product.into_owned())
+            Some((vendor.into_owned(), product.into_owned()))
         })
         .collect()
 }
@@ -660,7 +658,6 @@ mod tests {
         let record = json!({"configurations": [
             {"nodes": [{"cpeMatch": [
                 {"criteria": r"cpe:2.3:a:haxx:curl:8.1:*:*:*:*:*:*:*"},
-                {"criteria": "junk"},
             ]}]},
             {"operator": "AND", "nodes": [{"cpeMatch": [
                 {"criteria": r"cpe:2.3:a:a\:b:c\.d:*:*:*:*:*:*:*:*"},
@@ -675,10 +672,18 @@ mod tests {
         };
         assert_eq!(
             super::named(&record),
-            pairs(&[("a:b", "c.d"), ("apple", "macos"), ("haxx", "curl")])
+            Some(pairs(&[
+                ("a:b", "c.d"),
+                ("apple", "macos"),
+                ("haxx", "curl")
+            ]))
         );
-        let unread = RawValue::from_string(r#"{"configurations": 3}"#.to_owned()).unwrap();
-        assert!(super::named(&unread).is_empty());
+        let raw = |text: &str| RawValue::from_string(text.to_owned()).unwrap();
+        assert_eq!(super::named(&raw(r#"{"id": "CVE-1"}"#)), Some(pairs(&[])));
+        // What cannot be read could name any product.
+        assert_eq!(super::named(&raw(r#"{"configurations": 3}"#)), None);
+        let junk = r#"{"configurations": [{"nodes": [{"cpeMatch": [{"criteria": "junk"}]}]}]}"#;
+        assert_eq!(super::named(&raw(junk)), None);
     }
 
     fn vulnerable(criteria: &str) -> Value {
