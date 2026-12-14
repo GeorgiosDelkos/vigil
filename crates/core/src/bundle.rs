@@ -732,6 +732,19 @@ mod tests {
             json!([]),
             "a product named only as the platform cannot make it a candidate"
         );
+
+        let named = json!({"vulnerable": true,
+            "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"});
+        let empty_node = json!({"configurations": [{"operator": "AND", "nodes": [
+            {"operator": "OR", "negate": false, "cpeMatch": [named]},
+            {"operator": "OR", "negate": false, "cpeMatch": []}
+        ]}]});
+        let nodes = &line(&empty_node)["affected"][0]["nodes"];
+        assert_eq!(
+            nodes.as_array().unwrap().len(),
+            1,
+            "a node with no match at all goes"
+        );
     }
 
     #[test]
