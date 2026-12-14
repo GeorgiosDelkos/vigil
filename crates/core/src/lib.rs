@@ -36,6 +36,7 @@ mod settings;
 mod settings_view;
 mod sweep;
 mod unchecked;
+mod usage;
 
 pub use crate::agent::AgentError;
 pub use crate::agent::AgentKind;
@@ -176,3 +177,8 @@ pub use crate::sweep::sweep;
 pub use crate::sweep::target_names;
 pub use crate::unchecked::OsvUnchecked;
 pub use crate::unchecked::Unchecked;
+pub use crate::usage::Job;
+pub use crate::usage::JobUsage;
+pub use crate::usage::ModelUsage;
+pub use crate::usage::Summary as UsageSummary;
+pub use crate::usage::summary as usage_summary;

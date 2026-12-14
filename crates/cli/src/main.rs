@@ -30,6 +30,7 @@ use vigil_core::Latest;
 use vigil_core::Listed;
 use vigil_core::LoadConfigError;
 use vigil_core::LogTail;
+use vigil_core::ModelUsage;
 use vigil_core::NvdAccess;
 use vigil_core::OsvQuery;
 use vigil_core::Outcome;
@@ -41,6 +42,7 @@ use vigil_core::SshConn;
 use vigil_core::SweepError;
 use vigil_core::SweepsLock;
 use vigil_core::Targets;
+use vigil_core::UsageSummary;
 use vigil_core::dismiss;
 use vigil_core::error_chain;
 use vigil_core::fix_all_outcome;
@@ -59,6 +61,7 @@ use vigil_core::run_fix;
 use vigil_core::run_fix_all;
 use vigil_core::sweep;
 use vigil_core::undismiss;
+use vigil_core::usage_summary;
 use vigil_core::write_html_report;
 
 /// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
@@ -118,6 +121,17 @@ enum Command {
     /// List each target's open findings and issues from its newest sweep, with their keys.
     Findings {
         /// One JSON object per target instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sum what the agent's runs cost, by job and model, as the agent reported it.
+    ///
+    /// Only Claude Code reports its tokens and cost; runs of the other agents are not counted.
+    Usage {
+        /// How many days back to count.
+        #[arg(long, default_value_t = 30)]
+        days: u16,
+        /// One JSON object instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -266,6 +280,14 @@ fn run() -> anyhow::Result<()> {
                 }
             } else {
                 print(&findings_text(all));
+            }
+        }
+        Command::Usage { days, json } => {
+            let summary = usage_summary(&data_dir, days).context("read the usage ledger")?;
+            if json {
+                print(&serde_json::to_string(&summary).context("write JSON")?);
+            } else {
+                print(&usage_text(&summary, days));
             }
         }
         Command::Report { open } => {
@@ -610,6 +632,58 @@ fn fix_line(state: &FixState) -> String {
         FixState::Reported { at, .. } => format!("fix reported at {at}; the next sweep checks it"),
         FixState::NotHeld { at } => format!("still found after a fix at {at}"),
     }
+}
+
+/// The usage summary as a table: a line per job and model, then the total.
+fn usage_text(summary: &UsageSummary, days: u16) -> String {
+    let mut out = format!(
+        "Agent runs in the last {days} days that reported usage: {}\n",
+        summary.runs
+    );
+    if summary.runs == 0 {
+        out.push_str("Only Claude Code runs report their tokens and cost.\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "{:<8} {:<20} {:>5} {:>12} {:>12} {:>12} {:>10}\n",
+        "job", "model", "runs", "input", "cache read", "output", "cost"
+    ));
+    let mut total = ModelUsage::default();
+    for (job, usage) in &summary.jobs {
+        for (model, m) in &usage.models {
+            out.push_str(&format!(
+                "{:<8} {:<20} {:>5} {:>12} {:>12} {:>12} {:>10}\n",
+                job.name(),
+                plain(model),
+                usage.runs,
+                m.input + m.cache_write,
+                m.cache_read,
+                m.output,
+                format!("${:.2}", m.cost_usd)
+            ));
+            total.input += m.input + m.cache_write;
+            total.cache_read += m.cache_read;
+            total.output += m.output;
+            total.cost_usd += m.cost_usd;
+        }
+    }
+    out.push_str(&format!(
+        "{:<8} {:<20} {:>5} {:>12} {:>12} {:>12} {:>10}\n",
+        "total",
+        "",
+        summary.runs,
+        total.input,
+        total.cache_read,
+        total.output,
+        format!("${:.2}", total.cost_usd)
+    ));
+    if summary.unreadable > 0 {
+        out.push_str(&format!(
+            "{} ledger lines could not be read.\n",
+            summary.unreadable
+        ));
+    }
+    out
 }
 
 /// The open items, the items whose fix was reported, and the fixed findings per target, most
