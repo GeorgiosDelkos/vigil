@@ -1962,7 +1962,10 @@ fn forget_who_judged(sandbox: &Sandbox) {
 #[test]
 fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
-    assert!(sandbox.sweep("issue").status.success());
+    // The repository alone: what the Mac's bundle holds can change between two sweeps on a
+    // busy machine, and then its agent runs, as it should.
+    let sweep = |mode: &str| sandbox.cli(mode, &["sweep", "--target", "github:o/r"]);
+    assert!(sweep("issue").status.success());
     let first = sandbox.newest_report_path("github-o--r");
     let first_sweep = first
         .parent()
@@ -1974,7 +1977,7 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     let key = sandbox.issue_key("github-o--r");
 
     // An agent that would fail: it is not run.
-    let out = sandbox.sweep("crash");
+    let out = sweep("crash");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let second = sandbox.newest_report("github-o--r");
     assert_eq!(second["reused"], first_sweep.to_str().unwrap(), "{second}");
@@ -1993,7 +1996,7 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     );
 
     // And again: the verdict reused is in this bundle too, still dated by the first sweep.
-    let out = sandbox.sweep("crash");
+    let out = sweep("crash");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let third = sandbox.newest_report("github-o--r");
     assert_eq!(third["reused"], first_sweep.to_str().unwrap(), "{third}");
@@ -2006,7 +2009,7 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
         format!("{config}\n[models]\nclaude = \"other\"\n"),
     )
     .unwrap();
-    assert!(sandbox.sweep("ok").status.success());
+    assert!(sweep("ok").status.success());
     let fourth = sandbox.newest_report("github-o--r");
     assert!(fourth.get("reused").is_none(), "{fourth}");
     assert_eq!(fourth["changes"]["resolved"], serde_json::json!([key]));
