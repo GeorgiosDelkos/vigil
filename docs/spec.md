@@ -938,13 +938,18 @@ target's newest report with a verdict, byte for byte: every file, records includ
 what an agent writes there (`findings.json`, `findings.rejected.json`, Gemini CLI's policy).
 When they match and `judged-by.json` in that target folder names the same agent and model as
 now, that bundle's `findings.json` is validated against the new bundle, as an agent's would
-be, and used as the verdict; the agent does not run. The report's `reused` names that sweep
-folder, and `report.md` says the agent was not run. Anything that differs or cannot be read
-(an upgraded package, a changed or new advisory, a KEV change, an edited or newer prompt, a
-target file, another model, a link or FIFO in the old bundle, no `judged-by.json` from before
-this change) runs the agent as before. A file the old bundle has and the new one lacks counts
-as a difference too. `judged-by.json` is written beside the logs whenever a verdict is taken,
-from the agent or reused, so an unchanged target keeps reusing it.
+be, used as the verdict, and written into the new bundle; the agent does not run.
+`judged-by.json` (`agent`, `model`, `sweep`) is written beside the logs whenever a verdict is
+taken, and `sweep` names the sweep folder where the agent gave it, carried unchanged by every
+sweep that reuses it, so an unchanged target keeps reusing one verdict, dated by when the agent
+judged it. The report's `reused` is that name (the folder itself may be gone by retention), and
+`report.md` says the agent was not run. Anything that differs or cannot be read (an upgraded
+package, a changed or new advisory, a KEV change, an edited or newer prompt, a target file,
+another agent or model, a link or FIFO in the old bundle, no `judged-by.json` from before this
+change) runs the agent as before. A file the old bundle has and the new one lacks counts as a
+difference too. Accepted: with no model in the config (`model` null), a change of the CLI's own
+default model, or of the CLI's version, is not seen, and the old verdict is reused until the
+bundle changes.
 
 ### Fix flow
 

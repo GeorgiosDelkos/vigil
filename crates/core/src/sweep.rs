@@ -22,9 +22,8 @@ use std::thread;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use serde::Deserialize;
 use serde::Serialize;
-
-use serde_json::json;
 
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
@@ -37,7 +36,6 @@ use crate::cancel;
 use crate::cancel::Cancel;
 use crate::config::Config;
 use crate::config::History;
-use crate::config::ModelName;
 use crate::config::RepoSlug;
 use crate::config::Server;
 use crate::feeds::FeedError;
@@ -251,9 +249,10 @@ pub struct Report {
     pub unchecked: Unchecked,
     /// Why the agent's verdict is missing, when it is.
     pub failure: Option<String>,
-    /// The sweep folder (`20261214T110006Z`) whose verdict this one reuses, when the bundle was
-    /// that sweep's byte for byte and the same agent and model judged it, so the agent did not
-    /// run (spec, "Unchanged bundles"). Written only when set.
+    /// The sweep folder (`20261214T110006Z`) where the agent gave the verdict this sweep reuses,
+    /// when the bundle was the last one's byte for byte and the same agent and model judged it,
+    /// so the agent did not run (spec, "Unchanged bundles"). That folder may be gone by
+    /// retention; the name dates the verdict. Written only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reused: Option<String>,
     /// The target's folder: bundle, agent logs and this report.
@@ -774,18 +773,11 @@ impl Shared<'_> {
         };
         let known = bundle::write(&dir.join("bundle"), &contents, self.sources.kev)?;
 
-        let (judged, reused) = match self.reuse(&dir, &collected.dir_name, &known) {
-            Some((verdict, from)) => (Ok(verdict), Some(from)),
-            None => (self.judge(&dir, &known, progress), None),
-        };
+        let (judged, reused) = self.verdict(sweep_dir, &collected.dir_name, &known, progress);
         // A cancelled agent fails its run; that is no verdict to record.
         self.sources.cancel.check()?;
         let (verdict, failure) = match judged {
-            Ok(verdict) => {
-                // Best effort: without it the next sweep runs the agent.
-                drop(fs::write(dir.join(JUDGED_BY), self.judged_by()));
-                (verdict, None)
-            }
+            Ok(verdict) => (verdict, None),
             Err(failure) => (Verdict::default(), Some(plain(&failure))),
         };
         let mut issues = self.keyed_issues(&collected.target, &known, verdict.issues);
@@ -849,33 +841,64 @@ impl Shared<'_> {
         Ok(report)
     }
 
-    /// What judged a verdict, as [`JUDGED_BY`] holds it: the agent and its model.
-    fn judged_by(&self) -> String {
-        json!({
-            "agent": self.agent.name(),
-            "model": self.located.model().map(ModelName::as_str),
-        })
-        .to_string()
+    /// The verdict for the bundle in `<sweep_dir>/<dir_name>`: the last one when it can be reused
+    /// (see [`Self::reuse`]), with the sweep where the agent gave it, else the agent's. A verdict
+    /// taken is recorded in [`JUDGED_BY`] for the next sweep.
+    fn verdict(
+        &self,
+        sweep_dir: &Path,
+        dir_name: &str,
+        known: &Known,
+        progress: &mut dyn FnMut(Progress<'_>),
+    ) -> (Result<Verdict, String>, Option<String>) {
+        let dir = sweep_dir.join(dir_name);
+        let (judged, reused) = match self.reuse(&dir, dir_name, known) {
+            Some((verdict, judged_in)) => (Ok(verdict), Some(judged_in)),
+            None => (self.judge(&dir, known, progress), None),
+        };
+        let this_sweep = sweep_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        if judged.is_ok()
+            && let Some(sweep) = reused.clone().or(this_sweep)
+        {
+            let judged_by =
+                serde_json::to_string(&self.judged_by(sweep)).expect("the record serializes");
+            // Best effort: without it the next sweep runs the agent.
+            drop(fs::write(dir.join(JUDGED_BY), judged_by));
+        }
+        (judged, reused)
     }
 
-    /// The verdict of the target's last sweep with one, and that sweep's folder name, when its
-    /// bundle is this one byte for byte and the same agent and model judged it: the agent would
-    /// read exactly what it read then. `None` whenever anything differs or cannot be read, and
-    /// then the agent runs. The verdict is validated again, as an agent's would be.
+    /// This sweep's agent and model, for a verdict the agent gave in the sweep folder `sweep`.
+    fn judged_by(&self, sweep: String) -> JudgedBy {
+        JudgedBy {
+            agent: self.agent.name().to_owned(),
+            model: self.located.model().map(|m| m.as_str().to_owned()),
+            sweep,
+        }
+    }
+
+    /// The verdict of the target's last sweep with one, and the sweep folder where the agent
+    /// gave it, when that bundle is this one byte for byte and the same agent and model judged
+    /// it: the agent would read exactly what it read then. `None` whenever anything differs or
+    /// cannot be read, and then the agent runs. The verdict is validated again, as an agent's
+    /// would be, and written into this bundle, so the next unchanged sweep finds it here.
     fn reuse(&self, dir: &Path, dir_name: &str, known: &Known) -> Option<(Verdict, String)> {
         let sweeps = self.data_dir.sweeps_dir();
         let (report, _) = lifecycle::newest_verdict(&sweeps, dir_name).ok()??;
         let last = report.parent()?;
-        let judged_by = paths::read_capped(&last.join(JUDGED_BY), 4096).ok()?;
-        if judged_by != self.judged_by().into_bytes()
+        let judged_by: JudgedBy =
+            serde_json::from_slice(&paths::read_capped(&last.join(JUDGED_BY), 4096).ok()?).ok()?;
+        if judged_by != self.judged_by(judged_by.sweep.clone())
             || !same_bundle(&last.join("bundle"), &dir.join("bundle"))
         {
             return None;
         }
         let text = findings::read(&last.join("bundle").join("findings.json")).ok()?;
         let verdict = findings::validate(&text, known).ok()?;
-        let sweep = last.parent()?.file_name()?.to_str()?.to_owned();
-        Some((verdict, sweep))
+        fs::write(dir.join("bundle").join("findings.json"), &text).ok()?;
+        Some((verdict, judged_by.sweep))
     }
 
     /// The findings and issues of the target's newest readable report with a verdict that this
@@ -1098,9 +1121,20 @@ fn issue_key(target: &str, subject: &Subject, known: &Known) -> FindingKey {
     }
 }
 
-/// The file in a target's folder naming the agent and model that judged its verdict, which
-/// the next sweep compares before it reuses that verdict (see `Shared::reuse`).
+/// The file in a target's folder naming the agent and model that judged its verdict and the
+/// sweep where it did, which the next sweep compares before it reuses that verdict (see
+/// `Shared::reuse`).
 const JUDGED_BY: &str = "judged-by.json";
+
+/// What [`JUDGED_BY`] holds.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct JudgedBy {
+    agent: String,
+    /// `None` when the config names none, so the CLI's default ran.
+    model: Option<String>,
+    /// The sweep folder where the agent gave the verdict, carried by every sweep that reuses it.
+    sweep: String,
+}
 
 /// The files at the top of a bundle that an agent writes, which are not its input: the
 /// verdict, a rejected one, and Gemini CLI's policy.
@@ -1618,8 +1652,8 @@ pub fn report_markdown(report: &Report) -> String {
     );
     if let Some(sweep) = &report.reused {
         out.push_str(&format!(
-            "The agent was not run: what it would read is the same as in the sweep {sweep}, \
-             whose verdict is used again.\n\n"
+            "The agent was not run: what it would read has not changed, so its verdict from \
+             the sweep {sweep} is used again.\n\n"
         ));
     }
     out.push_str(&headline(report));
@@ -3172,8 +3206,14 @@ mod tests {
         assert_ne!(new, old);
         assert!(second.carried.is_empty(), "{:?}", second.carried);
 
-        // Not reported while the item's check failed: carried, open, not resolved.
+        // Not reported while the item's check failed: carried, open, not resolved. The fake
+        // agent answers the same bundle differently, so the last verdict is not reused.
         fs::remove_file(&report).unwrap();
+        let judged = data_dir
+            .sweeps_dir()
+            .join("20261105T130000Z/mac")
+            .join(JUDGED_BY);
+        fs::remove_file(judged).unwrap();
         let third = sweep("20261105T160000Z", "cdhash:2", failed());
         assert!(third.issues.is_empty());
         let carried: Vec<FindingKey> = third.carried.iter().map(|c| c.key).collect();

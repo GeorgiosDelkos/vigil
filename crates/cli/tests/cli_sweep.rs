@@ -1313,6 +1313,8 @@ fn an_item_marked_fixed_by_hand_waits_for_the_next_sweep_to_confirm_it() {
     // Marked again, and a sweep that no longer finds it confirms the fix.
     assert!(sandbox.run(&["fixed", &key]).status.success());
     assert_eq!(sandbox.fixes()[1]["summary"], "you marked it fixed");
+    // A real fix changes what the agent reads; the fake gh serves the same file.
+    forget_who_judged(&sandbox);
     assert!(sandbox.sweep("ok").status.success());
     let json = text(&sandbox.run(&["findings", "--json"]).stdout);
     assert_eq!(jsonl(&json)[1]["open"], serde_json::json!([]), "{json}");
@@ -1581,7 +1583,9 @@ fn only_a_current_undismissed_finding_is_fixed_and_a_silent_agent_fails() {
     )
     .unwrap();
 
-    // The sweep that no longer finds it removed the reports that had it.
+    // The sweep that no longer finds it removed the reports that had it. A real fix changes
+    // what the agent reads; the fake gh serves the same file.
+    forget_who_judged(&sandbox);
     assert!(sandbox.sweep("ok").status.success());
     let stale = sandbox.fix(&[&key, "--yes"], "");
     assert!(!stale.status.success());
@@ -1988,6 +1992,13 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
         text(&out.stdout)
     );
 
+    // And again: the verdict reused is in this bundle too, still dated by the first sweep.
+    let out = sandbox.sweep("crash");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let third = sandbox.newest_report("github-o--r");
+    assert_eq!(third["reused"], first_sweep.to_str().unwrap(), "{third}");
+    assert_eq!(third["issues"][0]["key"], key.as_str(), "{third}");
+
     // Another model is another judge.
     let config = fs::read_to_string(sandbox.path().join("data/config.toml")).unwrap();
     fs::write(
@@ -1996,9 +2007,9 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     )
     .unwrap();
     assert!(sandbox.sweep("ok").status.success());
-    let third = sandbox.newest_report("github-o--r");
-    assert!(third.get("reused").is_none(), "{third}");
-    assert_eq!(third["changes"]["resolved"], serde_json::json!([key]));
+    let fourth = sandbox.newest_report("github-o--r");
+    assert!(fourth.get("reused").is_none(), "{fourth}");
+    assert_eq!(fourth["changes"]["resolved"], serde_json::json!([key]));
 }
 
 fn sweep_folders(sandbox: &Sandbox) -> Vec<(String, Vec<String>)> {
