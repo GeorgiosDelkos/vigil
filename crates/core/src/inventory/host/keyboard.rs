@@ -56,6 +56,7 @@ use crate::inventory::host::Signature;
 use crate::inventory::host::bundle_executable;
 use crate::inventory::host::checked;
 use crate::inventory::host::satisfies;
+use crate::inventory::host::text;
 use crate::paths;
 
 const OSASCRIPT: &str = "/usr/bin/osascript";
@@ -689,11 +690,8 @@ fn requirement(hex: &str, cancel: &Cancel) -> Result<Option<String>, InventoryEr
             what: CSREQ.to_owned(),
         });
     }
-    let output = command::run_with_input(CSREQ, &["-r-", "-t"], &blob, command::TIMEOUT)?
-        .ok_or_else(|| InventoryError::Spawn {
-            command: CSREQ.to_owned(),
-            source: io::Error::new(io::ErrorKind::NotFound, "not found; it ships with macOS"),
-        })?;
+    let run = command::run_with_input(CSREQ, &["-r-", "-t"], &blob, command::TIMEOUT)?;
+    let output = super::shipped(CSREQ, run)?;
     if !output.success {
         return Err(InventoryError::Command {
             command: output.command,
@@ -782,10 +780,6 @@ fn identifiers(apps: &[PathBuf]) -> HashMap<String, Vec<PathBuf>> {
         }
     }
     by_identifier
-}
-
-fn text(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]

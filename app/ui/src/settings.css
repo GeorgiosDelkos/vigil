@@ -156,9 +156,6 @@
   color: var(--l2);
   text-wrap: pretty;
 }
-.what {
-  min-width: 0;
-}
 
 /* Rows: the row template of the popover's lists (style.css), at least a tile row's height so
    rows with and without a tile match. */
@@ -443,9 +440,6 @@ button.srow:active:not(:disabled) {
 .still {
   display: inline-grid;
 }
-.spin {
-  animation: spin 900ms linear infinite;
-}
 
 /* Tools */
 .tools {
@@ -531,15 +525,9 @@ button.srow:active:not(:disabled) {
     transform: scale(0.9);
   }
 }
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   .page.enter,
-  .savedtag,
-  .spin {
+  .savedtag {
     animation: none;
   }
   .switch,

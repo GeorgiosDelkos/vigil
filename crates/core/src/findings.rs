@@ -311,7 +311,7 @@ pub(crate) fn validate(text: &str, known: &Known) -> Result<Verdict, Vec<String>
         let at = format!("issues[{i}]");
         // The subject keys the issue across sweeps (see `lifecycle`), so it names one issue.
         let subject = plain_subject(&issue.subject);
-        if !subjects.insert(subject.clone()) {
+        if !subjects.insert(&issue.subject) {
             problems.push(format!(
                 "{at}.subject: {subject} is already an issue; merge them"
             ));
@@ -324,11 +324,10 @@ pub(crate) fn validate(text: &str, known: &Known) -> Result<Verdict, Vec<String>
         };
         if !known_subject {
             problems.push(format!(
-                "{at}.subject: {} is not in this bundle (settings are the keys of \
+                "{at}.subject: {subject} is not in this bundle (settings are the keys of \
                  github/settings.json or mac/settings.json, files are bundle paths such as \
                  github/workflows/ci.yml, items are the paths in mac/persistence.jsonl and \
-                 mac/dylibs.jsonl, keyboard subjects the paths in mac/keyboard.jsonl)",
-                plain_subject(&issue.subject)
+                 mac/dylibs.jsonl, keyboard subjects the paths in mac/keyboard.jsonl)"
             ));
         }
         if known.scope == IssueScope::Host && !issue.fix.commands.is_empty() {
@@ -418,11 +417,12 @@ fn check_findings(findings: Vec<Finding>, known: &Known, problems: &mut Vec<Stri
     valid
 }
 
-/// Parses `c<n>` into the component's index, reporting an id not in the inventory.
+/// Parses `c<n>` into the component's index, reporting an id not in the inventory. Only the
+/// exact spelling `component_id` writes: not `c01`, nor `c+1`, which `usize::from_str` reads.
 fn component_index(at: &str, id: &str, known: &Known, problems: &mut Vec<String>) -> Option<usize> {
     let index = id
         .strip_prefix('c')
-        .filter(|n| !n.starts_with('0'))
+        .filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| (1..=known.components).contains(n))
         .map(|n| n - 1);
@@ -915,6 +915,7 @@ mod tests {
                 finding(&["GHSA-1"], "c1", "low", false),
                 finding(&["CVE-2"], "c01", "low", false),
                 finding(&["GHSA-1", "CVE-2"], "c1", "low", false),
+                finding(&["CVE-2"], "c+1", "low", false),
             ],
             &kev,
         )
@@ -932,6 +933,7 @@ mod tests {
                 "findings[5].advisories: CVE-2 was not fetched for c1 (see `components` in \
                  advisories.jsonl)",
                 "findings[5]: GHSA-1 on c1 is already a finding; merge them",
+                r#"findings[6].component: "c+1" is not in inventory.jsonl"#,
             ]
         );
     }

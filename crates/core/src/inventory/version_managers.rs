@@ -64,10 +64,15 @@ fn layouts(home: &Path, env: impl Fn(&str) -> Option<PathBuf>) -> Vec<Layout> {
     // against the working folder of the shell that set it, which Vigil does not know. Both
     // fall back to the defaults.
     let env = |name: &str| env(name).filter(|p| p.is_absolute());
-    let layout = |manager, dir: PathBuf, product| Layout {
+    let node = |manager, dir| Layout {
         manager,
         dir,
-        product,
+        product: "node.js",
+    };
+    let python = |manager, dir| Layout {
+        manager,
+        dir,
+        product: "python",
     };
     // nvm: `$NVM_DIR`, which install.sh sets to `$XDG_CONFIG_HOME/nvm` or `~/.nvm` and writes
     // into the shell profile; versions from Node 0.12 on are in `versions/node/v<version>`.
@@ -101,26 +106,16 @@ fn layouts(home: &Path, env: impl Fn(&str) -> Option<PathBuf>) -> Vec<Layout> {
 
     let nvm = nvm
         .into_iter()
-        .map(|dir| layout(VersionManager::Nvm, dir.join("versions/node"), "node.js"));
-    let fnm = fnm_dirs(home, &env)
-        .into_iter()
-        .map(|dir| layout(VersionManager::Fnm, dir, "node.js"));
-    let mut layouts: Vec<Layout> = nvm.chain(fnm).collect();
-    layouts.extend([
-        layout(
-            VersionManager::Volta,
-            volta.join("tools/image/node"),
-            "node.js",
-        ),
-        layout(
-            VersionManager::Asdf,
-            asdf.join("installs/nodejs"),
-            "node.js",
-        ),
-        layout(VersionManager::Asdf, asdf.join("installs/python"), "python"),
-        layout(VersionManager::Pyenv, pyenv.join("versions"), "python"),
-    ]);
-    layouts
+        .map(|dir| node(VersionManager::Nvm, dir.join("versions/node")));
+    let fnm = fnm_dirs(home, &env).map(|dir| node(VersionManager::Fnm, dir));
+    nvm.chain(fnm)
+        .chain([
+            node(VersionManager::Volta, volta.join("tools/image/node")),
+            node(VersionManager::Asdf, asdf.join("installs/nodejs")),
+            python(VersionManager::Asdf, asdf.join("installs/python")),
+            python(VersionManager::Pyenv, pyenv.join("versions")),
+        ])
+        .collect()
 }
 
 /// fnm's `node-versions` folders: under `$FNM_DIR`, else under each of `$XDG_DATA_HOME/fnm`
@@ -132,7 +127,7 @@ fn layouts(home: &Path, env: impl Fn(&str) -> Option<PathBuf>) -> Vec<Layout> {
 /// login does not read. So each is read, and a missing one gives nothing.
 // https://github.com/Schniz/fnm/blob/07f13237ae208f531f8ea88d4cfde3160c22f99a/src/directories.rs#L47-L69
 // https://github.com/Schniz/fnm/blob/07f13237ae208f531f8ea88d4cfde3160c22f99a/src/config.rs#L143-L154
-fn fnm_dirs(home: &Path, env: &impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+fn fnm_dirs(home: &Path, env: &impl Fn(&str) -> Option<PathBuf>) -> impl Iterator<Item = PathBuf> {
     let bases = env("FNM_DIR").map_or_else(
         || {
             let data = env("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
@@ -144,10 +139,7 @@ fn fnm_dirs(home: &Path, env: &impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf>
         },
         |dir| vec![dir],
     );
-    bases
-        .into_iter()
-        .map(|base| base.join("node-versions"))
-        .collect()
+    bases.into_iter().map(|base| base.join("node-versions"))
 }
 
 /// One component per version folder in `layout.dir`, sorted by folder name. A missing folder

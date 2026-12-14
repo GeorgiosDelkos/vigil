@@ -25,7 +25,6 @@ use tauri::tray::TrayIconBuilder;
 use tauri::tray::TrayIconEvent;
 use tauri_plugin_positioner::Position;
 use tauri_plugin_positioner::WindowExt as _;
-use vigil_core::Config;
 use vigil_core::PopoverView;
 use vigil_core::Severity;
 use vigil_core::latest;
@@ -289,8 +288,7 @@ fn look(app: &AppHandle) -> Look {
         Status::Failed { .. } => Health::Failed,
         Status::Idle | Status::Fixed { .. } => Health::Ok,
     };
-    let Ok(config) = Config::load_or_default(&runner.data_dir().config_file(), runner.home())
-    else {
+    let Ok(config) = runner.config() else {
         return Look::Failed;
     };
     // The popover's open items, so a fix reported done colours neither the icon nor the list.

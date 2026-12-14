@@ -14,6 +14,7 @@ use vigil_core::Confirmed;
 use vigil_core::DataDir;
 use vigil_core::Feeds;
 use vigil_core::FindingKey;
+use vigil_core::Fix;
 use vigil_core::FixKind;
 use vigil_core::FixProgress;
 use vigil_core::FixState;
@@ -28,7 +29,6 @@ use vigil_core::OsvQuery;
 use vigil_core::Outcome;
 use vigil_core::Package;
 use vigil_core::Product;
-use vigil_core::Progress;
 use vigil_core::SshConn;
 use vigil_core::SweepError;
 use vigil_core::SweepsLock;
@@ -182,8 +182,6 @@ fn main() -> ExitCode {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    // Looked up only when needed, so `--data-dir X init` works without HOME.
-    let home = || std::env::home_dir().context("cannot find the home directory; set HOME");
     let data_dir = match cli.data_dir {
         Some(dir) => DataDir::new(dir),
         None => DataDir::for_home(&home()?),
@@ -195,13 +193,13 @@ fn run() -> anyhow::Result<()> {
             let path = data_dir.init()?;
             print(&format!("wrote {}", path.display()));
         }
-        Command::Config => print(&summary(&load_config(&data_dir, &home()?)?)),
+        Command::Config => print(&summary(&load_config(&data_dir)?)),
         Command::Advisories { packages, products } => {
-            let config = load_config(&data_dir, &home()?)?;
+            let config = load_config(&data_dir)?;
             advisories(&data_dir, config.history, &packages, &products)?;
         }
         Command::Inventory => {
-            let config = load_config(&data_dir, &home()?)?;
+            let config = load_config(&data_dir)?;
             // Never cancelled: Ctrl-C ends this process, and the core's watchdog then stops
             // the command that runs.
             let collected = Inventory::collect_mac(&config.project_dirs, &Cancel::new());
@@ -209,10 +207,10 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Sweep { target } => {
             let targets = target.as_deref().map_or(Targets::All, Targets::Only);
-            run_sweep(&data_dir, &load_config(&data_dir, &home()?)?, targets)?;
+            run_sweep(&data_dir, &load_config(&data_dir)?, targets)?;
         }
         Command::Findings { json } => {
-            let all = latest(&data_dir, &load_config(&data_dir, &home()?)?);
+            let all = latest(&data_dir, &load_config(&data_dir)?);
             if json {
                 for target in &all {
                     print(&serde_json::to_string(target).context("write JSON")?);
@@ -222,7 +220,7 @@ fn run() -> anyhow::Result<()> {
             }
         }
         Command::Report { open } => {
-            let path = write_html_report(&data_dir, &load_config(&data_dir, &home()?)?)?;
+            let path = write_html_report(&data_dir, &load_config(&data_dir)?)?;
             print(&path.display().to_string());
             if open {
                 open_in_browser(&path)?;
@@ -235,7 +233,7 @@ fn run() -> anyhow::Result<()> {
             ));
         }
         Command::Fix { key, yes, all } => {
-            let config = load_config(&data_dir, &home()?)?;
+            let config = load_config(&data_dir)?;
             match (key, all) {
                 (None, Some(FixAll::All { target, yes })) => {
                     fix_all(&data_dir, &config, &target, yes)?;
@@ -281,7 +279,7 @@ fn run_sweep(data_dir: &DataDir, config: &Config, targets: Targets<'_>) -> anyho
         data_dir,
         config,
         targets,
-        &mut |p| show_progress(&p),
+        &mut |p| status(&p.to_string()),
         &cancel,
     ) {
         // The sweep has stopped its agent and removed its unfinished folder; 130 is the code
@@ -436,25 +434,12 @@ fn item_text(item: &Listed) -> String {
 /// exited with an error.
 fn fix(data_dir: &DataDir, config: &Config, key: FindingKey, yes: bool) -> anyhow::Result<()> {
     let plan = plan_fix(data_dir, config, key)?;
-    // The summary may hold line breaks (sweep prose allows them); one line here, so it cannot
-    // pass for a command line in what the user confirms.
-    let summary = plan
-        .fix()
-        .summary
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
     let mut text = format!(
-        "Fix {key} on {} (found by the sweep of {}): {summary}\n",
+        "Fix {key} on {} (found by the sweep of {}): {}",
         plan.destination(),
-        plan.found()
+        plan.found(),
+        fix_text(plan.fix())
     );
-    for step in &plan.fix().steps {
-        text.push_str(&format!("  - {step}\n"));
-    }
-    for command in &plan.fix().commands {
-        text.push_str(&format!("  $ {command}\n"));
-    }
     for note in plan.notes() {
         text.push_str(&format!("{note}\n"));
     }
@@ -492,6 +477,21 @@ fn fix(data_dir: &DataDir, config: &Config, key: FindingKey, yes: bool) -> anyho
         anyhow::bail!("the fix did not finish: {}, agent {exit}", record.outcome);
     }
     Ok(())
+}
+
+/// `fix`'s summary on one line, then a line per step and per command. The summary may hold line
+/// breaks (sweep prose allows them); one line here, so it cannot pass for a command line in what
+/// the user confirms.
+fn fix_text(fix: &Fix) -> String {
+    let mut text = fix.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.push('\n');
+    for step in &fix.steps {
+        text.push_str(&format!("  - {step}\n"));
+    }
+    for command in &fix.commands {
+        text.push_str(&format!("  $ {command}\n"));
+    }
+    text
 }
 
 /// Shows the end of a fix's agent log on stderr, for a fix that did not finish: the run's
@@ -534,21 +534,13 @@ fn fix_all(data_dir: &DataDir, config: &Config, target: &str, yes: bool) -> anyh
         plan.found()
     );
     for (n, item) in plan.items().iter().enumerate() {
-        // One line, as for one fix, so a summary cannot pass for a command line.
-        let summary = item.fix().summary.split_whitespace().collect::<Vec<_>>();
         text.push_str(&format!(
-            "{}. {} ({}): {}\n",
+            "{}. {} ({}): {}",
             n + 1,
             item.name(),
             item.key(),
-            summary.join(" ")
+            fix_text(item.fix())
         ));
-        for step in &item.fix().steps {
-            text.push_str(&format!("  - {step}\n"));
-        }
-        for command in &item.fix().commands {
-            text.push_str(&format!("  $ {command}\n"));
-        }
     }
     for note in plan.notes() {
         text.push_str(&format!("{note}\n"));
@@ -728,8 +720,13 @@ fn incomplete(failures: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_config(data_dir: &DataDir, home: &Path) -> anyhow::Result<Config> {
-    Config::load(&data_dir.config_file(), home).map_err(|e| match e {
+/// The home directory, looked up only when needed, so `--data-dir X init` works without HOME.
+fn home() -> anyhow::Result<PathBuf> {
+    std::env::home_dir().context("cannot find the home directory; set HOME")
+}
+
+fn load_config(data_dir: &DataDir) -> anyhow::Result<Config> {
+    Config::load(&data_dir.config_file(), &home()?).map_err(|e| match e {
         LoadConfigError::Missing { .. } => anyhow::Error::new(e).context("run `vigil init` first"),
         e => e.into(),
     })
@@ -790,11 +787,6 @@ fn summary(config: &Config) -> String {
 )]
 fn print(text: &str) {
     println!("{}", text.trim_end());
-}
-
-/// Prints one progress line of a sweep on stderr.
-fn show_progress(progress: &Progress<'_>) {
-    status(&progress.to_string());
 }
 
 #[expect(

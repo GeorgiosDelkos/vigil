@@ -11,9 +11,12 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
 
 const FAKE_AGENT: &str = r#"#!/bin/sh
 echo "path: $PATH"
@@ -38,46 +41,28 @@ grep -o 'vigil/fix-[0-9a-f]*-[0-9T.]*Z' PROMPT.md | head -n 1 > "$CLAUDE_FAKE_CO
 report() {
   printf '{"key": "%s", "outcome": "%s", "summary": "%s"}\n' "$1" "$2" "$3" >> results.jsonl
 }
+# One issue about `{"$1": "$2"}`, of severity $3.
+issue() {
+  printf '{"findings": [], "issues": [{"subject": {"%s": "%s"}, "severity": "%s",
+    "evidence": "e", "explanation": "x",
+    "fix": {"summary": "s", "steps": [], "commands": []}}]}\n' "$1" "$2" "$3" > findings.json
+}
+# The first "path" in the JSON lines file $1 that ends with $2.
+path() { grep -o '"path":"[^"]*'"$2"'"' "$1" | head -n 1 | cut -d'"' -f4; }
 case "$CLAUDE_FAKE_MODE:$n" in
   ok:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   issue:*)
     if [ -f github/workflows/ci.yml ]; then
-      echo '{"findings": [], "issues": [{"subject": {"file": "github/workflows/ci.yml"},
-        "severity": "medium", "evidence": "e", "explanation": "x",
-        "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json
+      issue file github/workflows/ci.yml medium
     else
       echo '{"findings": [], "issues": []}' > findings.json
     fi ;;
-  login-item:*)
-    app=$(grep -o '"path":"[^"]*Gone.app"' mac/persistence.jsonl | head -n 1 | cut -d'"' -f4)
-    echo '{"findings": [], "issues": [{"subject": {"item": "'"$app"'"},
-      "severity": "low", "evidence": "e", "explanation": "x",
-      "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json ;;
-  startup-file:*)
-    zshrc=$(grep -o '"path":"[^"]*/\.zshrc"' mac/persistence.jsonl | cut -d'"' -f4)
-    echo '{"findings": [], "issues": [{"subject": {"item": "'"$zshrc"'"},
-      "severity": "high", "evidence": "line 2", "explanation": "x",
-      "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json ;;
-  extension:*)
-    ext=$(grep -o '"path":"[^"]*\.systemextension"' mac/persistence.jsonl | cut -d'"' -f4)
-    echo '{"findings": [], "issues": [{"subject": {"item": "'"$ext"'"},
-      "severity": "high", "evidence": "e", "explanation": "x",
-      "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json ;;
-  dylib:*)
-    program=$(grep -o '"path":"[^"]*/MacOS/Hijack"' mac/dylibs.jsonl | head -n 1 | cut -d'"' -f4)
-    echo '{"findings": [], "issues": [{"subject": {"item": "'"$program"'"},
-      "severity": "medium", "evidence": "e", "explanation": "x",
-      "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json ;;
-  keyboard:*)
-    program=$(grep -o '"path":"[^"]*/tapper"' mac/keyboard.jsonl | head -n 1 | cut -d'"' -f4)
-    echo '{"findings": [], "issues": [{"subject": {"keyboard": "'"$program"'"},
-      "severity": "high", "evidence": "e", "explanation": "x",
-      "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json ;;
-  browser:*)
-    ext=$(grep -o '"path":"[^"]*/Extensions/abc"' mac/persistence.jsonl | cut -d'"' -f4)
-    echo '{"findings": [], "issues": [{"subject": {"item": "'"$ext"'"},
-      "severity": "medium", "evidence": "e", "explanation": "x",
-      "fix": {"summary": "s", "steps": [], "commands": []}}]}' > findings.json ;;
+  login-item:*) issue item "$(path mac/persistence.jsonl Gone.app)" low ;;
+  startup-file:*) issue item "$(path mac/persistence.jsonl /\.zshrc)" high ;;
+  extension:*) issue item "$(path mac/persistence.jsonl \.systemextension)" high ;;
+  dylib:*) issue item "$(path mac/dylibs.jsonl /MacOS/Hijack)" medium ;;
+  keyboard:*) issue keyboard "$(path mac/keyboard.jsonl /tapper)" high ;;
+  browser:*) issue item "$(path mac/persistence.jsonl /Extensions/abc)" medium ;;
   retry:1) echo '{"findings": [], "issues": [], "bogus": 1}' > findings.json ;;
   retry:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   bad:*) echo 'not json' > findings.json ;;
@@ -222,10 +207,38 @@ impl Sandbox {
     }
 
     fn sweep(&self, mode: &str) -> Output {
+        self.cli(mode, &["sweep"])
+    }
+
+    /// Runs the CLI with `args`, the fake agent in `mode`.
+    fn cli(&self, mode: &str, args: &[&str]) -> Output {
         self.command(mode)
-            .arg("sweep")
+            .args(args)
             .output()
             .expect("the test binary was built by cargo")
+    }
+
+    /// Starts the CLI with `args`, the fake agent in `mode`, and returns it once the agent has
+    /// started its child: the agent writes the child's pid once both run.
+    fn start_until_agent_child(&self, mode: &str, args: &[&str]) -> Child {
+        let cli = self
+            .command(mode)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the CLI starts");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !fs::read_to_string(self.child_pid()).is_ok_and(|t| t.ends_with('\n')) {
+            assert!(Instant::now() < deadline, "the fake agent never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cli
+    }
+
+    /// Where the fake agent writes the pid of the child it started.
+    fn child_pid(&self) -> PathBuf {
+        self.path().join("counter.child")
     }
 
     /// Runs `fix` with `args`, answering `answer` to its question.
@@ -338,9 +351,22 @@ impl Sandbox {
     /// `report.json` of `target` in the newest sweep folder. Folder names are start times,
     /// then `-2` and so on within one second; by name alone `-10` would sort before `-9`.
     fn newest_report(&self, target: &str) -> serde_json::Value {
-        let report = self.newest_report_path(target);
-        serde_json::from_str(&fs::read_to_string(report).expect("the report was saved"))
-            .expect("the report is JSON")
+        json_file(&self.newest_report_path(target))
+    }
+
+    /// The key of the first issue in `target`'s newest report.
+    fn issue_key(&self, target: &str) -> String {
+        self.newest_report(target)["issues"][0]["key"]
+            .as_str()
+            .expect("an issue has a key")
+            .to_owned()
+    }
+
+    /// The fix history, a record per line of `state/fixes.jsonl`.
+    fn fixes(&self) -> Vec<serde_json::Value> {
+        let history = fs::read_to_string(self.path().join("data/state/fixes.jsonl"))
+            .expect("a fix was recorded");
+        jsonl(&history)
     }
 
     fn runs(&self) -> String {
@@ -368,6 +394,29 @@ impl Sandbox {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The JSON file at `path`.
+fn json_file(path: &Path) -> serde_json::Value {
+    let text = fs::read_to_string(path).expect("the file was written");
+    serde_json::from_str(&text).expect("the file is JSON")
+}
+
+/// Each line of `text` as JSON.
+fn jsonl(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+        .collect()
+}
+
+/// Sends `cli` Ctrl-C and waits for it to finish.
+fn interrupt(cli: Child) -> Output {
+    let interrupted = Command::new("/bin/kill")
+        .args(["-INT", &cli.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(interrupted.success());
+    cli.wait_with_output().expect("the CLI finishes")
 }
 
 #[test]
@@ -424,8 +473,7 @@ fn clean_sweep_writes_bundle_and_report() {
         log.contains("path: /login/bin:/usr/bin"),
         "the login shell's PATH: {log}"
     );
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    let report = json_file(&dir.join("report.json"));
     assert_eq!(report["agent"], "claude");
     assert_eq!(report["components"], 1);
     assert!(report["failure"].is_null());
@@ -622,8 +670,7 @@ fn github_repositories_are_swept_after_the_mac() {
         prompt.starts_with("# Security sweep: the GitHub repository o/r"),
         "{prompt}"
     );
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    let report = json_file(&dir.join("report.json"));
     assert_eq!(report["target"], "github:o/r");
     assert_eq!(report["components"], 1);
 
@@ -674,8 +721,7 @@ fn servers_are_swept_after_the_repositories() {
         prompt.starts_with("# Security sweep: the server web"),
         "{prompt}"
     );
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    let report = json_file(&dir.join("report.json"));
     assert_eq!(report["target"], "server:web");
     assert_eq!(report["components"], 1);
 
@@ -810,10 +856,7 @@ fn kernel_and_system_extensions_are_read_and_an_issue_named_by_the_app_copy() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let items =
         fs::read_to_string(sandbox.sweep_dir().join("bundle/mac/persistence.jsonl")).unwrap();
-    let lines: Vec<serde_json::Value> = items
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let lines = jsonl(&items);
     let driver = lines
         .iter()
         .find(|l| l["kind"] == "kernel_extension")
@@ -864,10 +907,9 @@ fn a_browser_extension_is_read_and_an_issue_named_by_its_folder() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let items =
         fs::read_to_string(sandbox.sweep_dir().join("bundle/mac/persistence.jsonl")).unwrap();
-    let line: serde_json::Value = items
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .find(|line: &serde_json::Value| line["kind"] == "browser_extension")
+    let line = jsonl(&items)
+        .into_iter()
+        .find(|line| line["kind"] == "browser_extension")
         .unwrap();
     let folder = profile.join("Extensions/abc");
     assert_eq!(line["path"], folder.to_str().unwrap());
@@ -911,10 +953,9 @@ fn apps_outside_homebrew_and_the_electron_they_ship_are_components() {
     let out = sandbox.sweep("ok");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let inventory = fs::read_to_string(sandbox.sweep_dir().join("bundle/inventory.jsonl")).unwrap();
-    let apps: Vec<serde_json::Value> = inventory
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|line: &serde_json::Value| line["found_in"]["kind"] == "application")
+    let apps: Vec<serde_json::Value> = jsonl(&inventory)
+        .into_iter()
+        .filter(|line| line["found_in"]["kind"] == "application")
         .collect();
     assert_eq!(apps.len(), 2, "{inventory}");
     assert_eq!(apps[0]["lookup"]["product"], "google:chrome", "{inventory}");
@@ -1089,10 +1130,7 @@ fn startup_files_reach_the_agent_with_their_values_hidden() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let bundle = sandbox.sweep_dir().join("bundle");
     let items = fs::read_to_string(bundle.join("mac/persistence.jsonl")).unwrap();
-    let lines: Vec<serde_json::Value> = items
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let lines = jsonl(&items);
     let shell = lines.iter().find(|l| l["kind"] == "shell_startup").unwrap();
     assert_eq!(shell["path"], zshrc.to_str().unwrap());
     assert_eq!(
@@ -1134,7 +1172,7 @@ fn dismissals_hold_across_sweeps_and_changes_are_counted() {
     let first = sandbox.newest_report("github-o--r");
     assert!(first["changes"].is_null(), "no earlier sweep: {first}");
     assert_eq!(first["first_verdict"], true, "{first}");
-    let key = first["issues"][0]["key"].as_str().unwrap().to_owned();
+    let key = sandbox.issue_key("github-o--r");
     assert_eq!(key.len(), 16, "{first}");
 
     let unknown = sandbox.run(&["dismiss", "0123456789abcdef", "--reason", "x"]);
@@ -1215,7 +1253,7 @@ fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
     assert!(sandbox.sweep("issue").status.success());
     let report = sandbox.newest_report("github-o--r");
-    let key = report["issues"][0]["key"].as_str().unwrap().to_owned();
+    let key = sandbox.issue_key("github-o--r");
     let runs = sandbox.runs();
 
     for answer in ["n\n", ""] {
@@ -1257,8 +1295,9 @@ fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
         "{stdout}"
     );
 
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    let record: serde_json::Value = serde_json::from_str(history.trim()).unwrap();
+    let [record] = &sandbox.fixes()[..] else {
+        panic!("one fix recorded")
+    };
     assert_eq!(record["key"], key.as_str());
     assert_eq!(record["target"], "github:o/r");
     assert_eq!(record["outcome"], "fixed");
@@ -1303,10 +1342,9 @@ fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
     let again = sandbox.fix(&[&key, "--yes"], "");
     assert!(again.status.success(), "{}", text(&again.stderr));
     assert!(!text(&again.stderr).contains("[y/N]"));
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    assert_eq!(history.lines().count(), 2);
-    let last: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
-    assert_eq!(last["confirmed"], "yes_flag");
+    let history = sandbox.fixes();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1]["confirmed"], "yes_flag");
     let second_branch = fs::read_to_string(sandbox.path().join("counter.branch")).unwrap();
     assert!(second_branch.starts_with(&branch), "{second_branch}");
     assert_ne!(first_branch, second_branch);
@@ -1320,15 +1358,8 @@ fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
 fn an_agent_that_pushed_to_the_default_branch_did_not_fix_it() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
     assert!(sandbox.sweep("issue").status.success());
-    let key = sandbox.newest_report("github-o--r")["issues"][0]["key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let pushed = sandbox
-        .command("push-main")
-        .args(["fix", &key, "--yes"])
-        .output()
-        .unwrap();
+    let key = sandbox.issue_key("github-o--r");
+    let pushed = sandbox.cli("push-main", &["fix", &key, "--yes"]);
     assert!(!pushed.status.success());
     let stdout = text(&pushed.stdout);
     assert!(
@@ -1344,17 +1375,13 @@ fn an_agent_that_pushed_to_the_default_branch_did_not_fix_it() {
         "the log is shown: {stderr}"
     );
     assert!(stderr.contains("args: -p"), "{stderr}");
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    assert!(history.contains(r#""outcome":"unknown""#), "{history}");
-    assert!(history.contains(r#""pull_request":null"#), "{history}");
+    let record = &sandbox.fixes()[0];
+    assert_eq!(record["outcome"], "unknown", "{record}");
+    assert!(record["pull_request"].is_null(), "{record}");
     fs::remove_file(sandbox.path().join("counter.main")).unwrap();
 
     // A change to files reported done without a pull request is not a fix either.
-    let no_pr = sandbox
-        .command("no-pr")
-        .args(["fix", &key, "--yes"])
-        .output()
-        .unwrap();
+    let no_pr = sandbox.cli("no-pr", &["fix", &key, "--yes"]);
     assert!(!no_pr.status.success());
     assert!(
         text(&no_pr.stdout).contains(
@@ -1370,10 +1397,7 @@ fn an_agent_that_pushed_to_the_default_branch_did_not_fix_it() {
 fn an_edited_fix_prompt_is_named_and_one_without_its_rules_refused() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
     assert!(sandbox.sweep("issue").status.success());
-    let key = sandbox.newest_report("github-o--r")["issues"][0]["key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let key = sandbox.issue_key("github-o--r");
     let prompts = sandbox.path().join("data/prompts");
     fs::create_dir_all(&prompts).unwrap();
 
@@ -1401,29 +1425,17 @@ fn an_edited_fix_prompt_is_named_and_one_without_its_rules_refused() {
 fn only_a_current_undismissed_finding_is_fixed_and_a_silent_agent_fails() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
     assert!(sandbox.sweep("issue").status.success());
-    let key = sandbox.newest_report("github-o--r")["issues"][0]["key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let key = sandbox.issue_key("github-o--r");
 
-    let silent = sandbox
-        .command("silent")
-        .args(["fix", &key, "--yes"])
-        .output()
-        .unwrap();
+    let silent = sandbox.cli("silent", &["fix", &key, "--yes"]);
     assert!(!silent.status.success());
     assert!(
         text(&silent.stdout).contains("unknown: no result.json"),
         "{}",
         text(&silent.stdout)
     );
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    assert!(history.contains(r#""outcome":"unknown""#), "{history}");
-    let partial = sandbox
-        .command("partial")
-        .args(["fix", &key, "--yes"])
-        .output()
-        .unwrap();
+    assert_eq!(sandbox.fixes()[0]["outcome"], "unknown");
+    let partial = sandbox.cli("partial", &["fix", &key, "--yes"]);
     assert!(!partial.status.success(), "only fixed counts as done");
     assert!(text(&partial.stderr).contains("the fix did not finish: partial, agent exit code 0"));
 
@@ -1546,11 +1558,7 @@ fn fix_all_asks_once_runs_one_agent_and_records_each_item() {
     assert!(stderr.contains("not confirmed; nothing was run"));
     assert_eq!(sandbox.runs(), runs, "the agent did not run");
 
-    let out = sandbox
-        .command("fix-all")
-        .args(["fix", "all", "server:web", "--yes"])
-        .output()
-        .unwrap();
+    let out = sandbox.cli("fix-all", &["fix", "all", "server:web", "--yes"]);
     let stdout = text(&out.stdout);
     let stderr = text(&out.stderr);
     assert!(!out.status.success(), "one fix failed: {stdout}");
@@ -1565,12 +1573,8 @@ fn fix_all_asks_once_runs_one_agent_and_records_each_item() {
     let before: u32 = runs.trim().parse().unwrap();
     assert_eq!(agent_runs, before + 1, "one agent run for both");
 
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    let records: Vec<serde_json::Value> = history
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(records.len(), 2, "one record per item: {history}");
+    let records = sandbox.fixes();
+    assert_eq!(records.len(), 2, "one record per item: {records:?}");
     assert_eq!(records[0]["key"], keys[0].as_str());
     assert_eq!(records[0]["outcome"], "fixed");
     assert_eq!(records[1]["key"], keys[1].as_str());
@@ -1635,28 +1639,14 @@ fn fix_all_holds_off_every_other_run_and_keeps_what_was_reported() {
     let keys = web_keys(&sandbox);
 
     // While a Fix all's agent runs, no sweep, fix or other Fix all starts.
-    let cli = sandbox
-        .command("fix-all-hang")
-        .args(["fix", "all", "server:web", "--yes"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the CLI starts");
-    let child_pid = sandbox.path().join("counter.child");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !fs::read_to_string(&child_pid).is_ok_and(|t| t.ends_with('\n')) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fake agent never started"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let cli =
+        sandbox.start_until_agent_child("fix-all-hang", &["fix", "all", "server:web", "--yes"]);
     for args in [
         vec!["sweep"],
         vec!["fix", &keys[1], "--yes"],
         vec!["fix", "all", "server:web", "--yes"],
     ] {
-        let refused = sandbox.command("ok").args(&args).output().unwrap();
+        let refused = sandbox.cli("ok", &args);
         assert!(!refused.status.success(), "{args:?}");
         assert!(
             text(&refused.stderr).contains("a sweep or fix is running"),
@@ -1664,19 +1654,9 @@ fn fix_all_holds_off_every_other_run_and_keeps_what_was_reported() {
             text(&refused.stderr)
         );
     }
-    let interrupted = Command::new("/bin/kill")
-        .args(["-INT", &cli.id().to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(interrupted.success());
-    let out = cli.wait_with_output().expect("the CLI finishes");
-    assert!(!out.status.success());
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    let records: Vec<serde_json::Value> = history
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(records.len(), 2, "{history}");
+    assert!(!interrupt(cli).status.success());
+    let records = sandbox.fixes();
+    assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(
         records[0]["outcome"], "fixed",
         "what the agent reported before it was stopped is kept"
@@ -1688,19 +1668,15 @@ fn fix_all_holds_off_every_other_run_and_keeps_what_was_reported() {
             .as_str()
             .unwrap()
             .starts_with("the agent was stopped partway"),
-        "{history}"
+        "{records:?}"
     );
 
     // Neither counts as fixed (the first had no exit code), so both run again. An agent that
     // reports only the first leaves the second unknown, saying so.
-    let first_only = sandbox
-        .command("fix-all-first")
-        .args(["fix", "all", "server:web", "--yes"])
-        .output()
-        .unwrap();
+    let first_only = sandbox.cli("fix-all-first", &["fix", "all", "server:web", "--yes"]);
     assert!(!first_only.status.success());
-    let history = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl")).unwrap();
-    let last: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let history = sandbox.fixes();
+    let last = history.last().expect("the run was recorded");
     assert_eq!(last["key"], keys[1].as_str());
     assert_eq!(last["outcome"], "unknown");
     assert_eq!(
@@ -1747,11 +1723,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
         "mac: no sweep with a verdict yet\ngithub:o/r: no sweep with a verdict yet\n"
     );
 
-    let only = sandbox
-        .command("issue")
-        .args(["sweep", "--target", "github:o/r"])
-        .output()
-        .unwrap();
+    let only = sandbox.cli("issue", &["sweep", "--target", "github:o/r"]);
     assert!(only.status.success(), "{}", text(&only.stderr));
     assert_eq!(sandbox.runs().trim(), "1", "the Mac was not swept");
     assert!(
@@ -1762,10 +1734,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
             .join("mac")
             .exists()
     );
-    let key = sandbox.newest_report("github-o--r")["issues"][0]["key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let key = sandbox.issue_key("github-o--r");
 
     let listed = text(&sandbox.run(&["findings"]).stdout);
     assert!(
@@ -1788,10 +1757,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
             .success()
     );
     let json = text(&sandbox.run(&["findings", "--json"]).stdout);
-    let lines: Vec<serde_json::Value> = json
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let lines = jsonl(&json);
     assert_eq!(lines.len(), 2, "{json}");
     assert_eq!(lines[0]["target"], "mac");
     assert!(lines[0]["swept"].is_null());
@@ -1821,11 +1787,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
     assert!(open["first_seen"].is_string(), "{open}");
     assert!(repo["components"].as_u64().is_some(), "{repo}");
 
-    let mac = sandbox
-        .command("ok")
-        .args(["sweep", "--target", "mac"])
-        .output()
-        .unwrap();
+    let mac = sandbox.cli("ok", &["sweep", "--target", "mac"]);
     assert!(mac.status.success(), "{}", text(&mac.stderr));
     assert!(!text(&mac.stdout).contains("# Sweep of github:o/r"));
     let listed = text(&sandbox.run(&["findings"]).stdout);
@@ -1836,11 +1798,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
 fn a_target_name_that_matches_nothing_runs_nothing() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
     assert!(sandbox.sweep("ok").status.success());
-    let unknown = sandbox
-        .command("ok")
-        .args(["sweep", "--target", "github:o/x"])
-        .output()
-        .unwrap();
+    let unknown = sandbox.cli("ok", &["sweep", "--target", "github:o/x"]);
     assert!(!unknown.status.success());
     assert!(text(&unknown.stderr).contains("github:o/x is not a configured target"));
     let sweeps = || {
@@ -1850,11 +1808,7 @@ fn a_target_name_that_matches_nothing_runs_nothing() {
     };
     let (folders, runs) = (sweeps(), sandbox.runs());
     for name in ["github:o", "github:O/R", "server:web"] {
-        let out = sandbox
-            .command("ok")
-            .args(["sweep", "--target", name])
-            .output()
-            .unwrap();
+        let out = sandbox.cli("ok", &["sweep", "--target", name]);
         assert!(!out.status.success(), "{name} matches nothing");
     }
     assert_eq!(
@@ -1867,8 +1821,8 @@ fn a_target_name_that_matches_nothing_runs_nothing() {
 /// Whether process `pid` still runs. Killed processes take a moment to go and nothing signals
 /// it, so this waits up to a deadline.
 fn gone(pid: &str) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         let alive = Command::new("/bin/kill")
             .args(["-0", pid])
             .stderr(Stdio::null())
@@ -1878,7 +1832,7 @@ fn gone(pid: &str) -> bool {
         if !alive {
             return true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
     false
 }
@@ -1886,30 +1840,8 @@ fn gone(pid: &str) -> bool {
 /// Starts a sweep with the fake agent in `mode`, presses Ctrl-C once the agent has started a
 /// child, and returns the CLI's output and that child's pid.
 fn sweep_and_interrupt(sandbox: &Sandbox, mode: &str) -> (Output, String) {
-    let cli = sandbox
-        .command(mode)
-        .arg("sweep")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the CLI starts");
-    // The agent writes its child's pid once both run: the signal to press Ctrl-C.
-    let child_pid = sandbox.path().join("counter.child");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !fs::read_to_string(&child_pid).is_ok_and(|t| t.ends_with('\n')) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fake agent never started"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let interrupted = Command::new("/bin/kill")
-        .args(["-INT", &cli.id().to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(interrupted.success());
-    let out = cli.wait_with_output().expect("the CLI finishes");
-    let child = fs::read_to_string(&child_pid)
+    let out = interrupt(sandbox.start_until_agent_child(mode, &["sweep"]));
+    let child = fs::read_to_string(sandbox.child_pid())
         .expect("the agent wrote its child")
         .trim()
         .to_owned();

@@ -12,7 +12,6 @@
 //! agent's pull request URLs included.
 
 use std::fs;
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -25,11 +24,13 @@ use crate::lifecycle::Open;
 use crate::lifecycle::StateError;
 use crate::lifecycle::latest;
 use crate::lifecycle::locked;
+use crate::paths;
 use crate::paths::DataDir;
 use crate::popover::FixedListed;
 use crate::popover::Listed;
 use crate::popover::PopoverView;
 use crate::popover::ReportedFix;
+use crate::popover::plural;
 use crate::popover::popover_view;
 
 /// Writes the HTML report of every configured target to `<data dir>/report.html`, replacing
@@ -52,17 +53,11 @@ pub fn write_html_report(data_dir: &DataDir, config: &Config) -> Result<PathBuf,
     let dir = path
         .parent()
         .expect("the report file is inside the data directory");
-    // Written under another name and renamed, so a browser never shows half a page, and
-    // under the state lock, as the CLI and the app (or two clicks) may write it at once and
-    // would share the partial file. A partial file a failed write leaves is replaced by the
-    // next one. Not synced: the page is a view of other files and is written again on the
-    // next request.
-    let partial = dir.join(".report.html.partial");
+    // Under the state lock, as the CLI and the app (or two clicks) may write it at once and
+    // would share `replace_file`'s partial file.
     locked(data_dir, |_| {
         fs::create_dir_all(dir)
-            .and_then(|()| fs::File::create(&partial))
-            .and_then(|mut file| file.write_all(html.as_bytes()))
-            .and_then(|()| fs::rename(&partial, &path))
+            .and_then(|()| paths::replace_file(&path, &html))
             .map_err(write_err)
     })?;
     Ok(path)
@@ -160,16 +155,15 @@ fn exploited_callout(view: &PopoverView) -> String {
                 (_, None) if !lead.fix.is_empty() => format!(" Fix it first: {}.", esc(&lead.fix)),
                 (_, None) => String::new(),
             };
-            let exploited: Vec<String> = item
+            let exploited = item
                 .findings()
                 .filter(|f| f.known_exploited)
-                .flat_map(|f| f.advisories.iter().cloned())
-                .collect();
+                .flat_map(|f| &f.advisories);
             format!(
                 "<p><b>{} on {}</b> is affected by {}, which attackers are using now.{first}</p>",
                 installed(item),
                 esc(&item.target),
-                advisory_links(&exploited),
+                advisory_links(exploited),
             )
         })
         .collect();
@@ -239,7 +233,14 @@ fn findings(view: &PopoverView) -> String {
     out
 }
 
-const KEV_LABEL: &str = "<span class=\"sevlbl kev\">Exploited</span>";
+/// The "Exploited" label of a summary line, when `exploited`.
+fn kev_label(exploited: bool) -> &'static str {
+    if exploited {
+        "<span class=\"sevlbl kev\">Exploited</span>"
+    } else {
+        ""
+    }
+}
 
 /// One item: a summary line that expands to everything its report keeps. A component with
 /// several findings shows its one fix, then each advisory, collapsed.
@@ -253,11 +254,7 @@ fn item(listed: &Listed, expanded: bool) -> String {
     let count = listed.advisory_count.as_ref().map_or(String::new(), |n| {
         format!("<span class=\"cnt\">{}</span>", esc(n))
     });
-    let exploited = if listed.known_exploited {
-        KEV_LABEL
-    } else {
-        ""
-    };
+    let exploited = kev_label(listed.known_exploited);
     let body = if listed.others.is_empty() {
         let mut rows = subject_rows(lead);
         rows.extend(component_rows(listed));
@@ -307,11 +304,7 @@ fn component_part(listed: &Listed) -> String {
 /// lead's, which the component shows once.
 fn advisory(finding: &Open, lead: &Open) -> String {
     let severity = finding.severity.to_string();
-    let exploited = if finding.known_exploited {
-        KEV_LABEL
-    } else {
-        ""
-    };
+    let exploited = kev_label(finding.known_exploited);
     let mut rows = subject_rows(finding);
     rows.extend(state_rows(finding));
     let mut body = finding_part(finding, rows);
@@ -567,8 +560,8 @@ fn fixed_table(fixed: &[FixedListed]) -> String {
 }
 
 /// The advisory ids, comma-separated, each a link when [`advisory_link`] allows one.
-fn advisory_links(ids: &[String]) -> String {
-    ids.iter()
+fn advisory_links<'a>(ids: impl IntoIterator<Item = &'a String>) -> String {
+    ids.into_iter()
         .map(|id| advisory_link(id))
         .collect::<Vec<_>>()
         .join(", ")
@@ -639,15 +632,6 @@ fn esc(text: &str) -> String {
 /// the system's time zone (jiff's `tz-system` feature is off).
 fn when(at: Timestamp) -> String {
     at.strftime("%-d %b %Y, %H:%M UTC").to_string()
-}
-
-/// "1 component", "3 components".
-fn plural(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
 }
 
 /// No request of any kind: inline styles, the embedded font, an inline SVG, and only the one
@@ -811,6 +795,7 @@ td.num { font-variant-numeric: tabular-nums; }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::path::Path;
     use std::process::Command;
     use std::process::Stdio;

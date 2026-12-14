@@ -146,11 +146,11 @@ impl Repo {
     /// Writes `github/<name>-alerts.json` and returns the setting value: the open count (or
     /// `"N or more"` when more pages are linked), or GitHub's refusal.
     fn alerts(&mut self, gh: &str, name: &str, path: &str) -> Value {
-        match alert_pages(gh, path) {
+        let why = match alert_pages(gh, path) {
             Ok(Alerts::All(alerts)) => {
                 let open = alerts.len();
                 self.alert_file(name, alerts);
-                json!({ "open": open })
+                return json!({ "open": open });
             }
             Ok(Alerts::First(alerts)) => {
                 // The count read, not the limit: five short pages that still link a sixth
@@ -160,26 +160,21 @@ impl Repo {
                     "{name} alerts: {read} or more open, only the first {read} are in the bundle"
                 ));
                 self.alert_file(name, alerts);
-                json!({ "open": format!("{read} or more") })
+                return json!({ "open": format!("{read} or more") });
+            }
+            Ok(Alerts::Other(Answer::Refused { status, message })) => {
+                return refused(status, &message);
             }
             Ok(Alerts::Other(Answer::Ok(other))) => {
-                let what = kind_of(&other);
-                self.failed.insert(InventorySource::Alerts {
-                    name: name.to_owned(),
-                });
-                self.problems
-                    .push(format!("{name} alerts: expected a list, got {what}"));
-                json!(NOT_COLLECTED)
+                format!("expected a list, got {}", kind_of(&other))
             }
-            Ok(Alerts::Other(Answer::Refused { status, message })) => refused(status, &message),
-            Err(e) => {
-                self.failed.insert(InventorySource::Alerts {
-                    name: name.to_owned(),
-                });
-                self.problems.push(format!("{name} alerts: {e}"));
-                json!(NOT_COLLECTED)
-            }
-        }
+            Err(e) => e.to_string(),
+        };
+        self.failed.insert(InventorySource::Alerts {
+            name: name.to_owned(),
+        });
+        self.problems.push(format!("{name} alerts: {why}"));
+        json!(NOT_COLLECTED)
     }
 
     /// Adds `github/<name>-alerts.json`, every secret value removed.
@@ -197,28 +192,27 @@ impl Repo {
     fn workflows(&mut self, gh: &str, base: &str) {
         // The contents API reads the default branch when no `ref` is given.
         let list = format!("{base}/contents/.github/workflows");
-        let entries = match api(gh, &list) {
-            Ok(Answer::Ok(Value::Array(entries))) => entries,
-            // No workflows folder.
-            Ok(Answer::Refused { status: 404, .. }) => return,
-            Ok(Answer::Ok(other)) => {
-                let what = kind_of(&other);
-                self.failed.insert(InventorySource::Workflows);
-                self.problems
-                    .push(format!("workflows: expected a folder listing, got {what}"));
+        let why = match api(gh, &list) {
+            Ok(Answer::Ok(Value::Array(entries))) => {
+                self.workflow_files(gh, base, &entries);
                 return;
             }
+            // No workflows folder.
+            Ok(Answer::Refused { status: 404, .. }) => return,
             Ok(Answer::Refused { status, message }) => {
                 self.problems
                     .push(format!("workflows: {status}: {message}"));
                 return;
             }
-            Err(e) => {
-                self.failed.insert(InventorySource::Workflows);
-                self.problems.push(format!("workflows: {e}"));
-                return;
-            }
+            Ok(Answer::Ok(other)) => format!("expected a folder listing, got {}", kind_of(&other)),
+            Err(e) => e.to_string(),
         };
+        self.failed.insert(InventorySource::Workflows);
+        self.problems.push(format!("workflows: {why}"));
+    }
+
+    /// Adds the workflow files among the folder listing's `entries`.
+    fn workflow_files(&mut self, gh: &str, base: &str, entries: &[Value]) {
         // Workflow files "must have either a `.yml` or `.yaml` file extension"
         // (<https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax>,
         // no versioned copy; checked 2026-11-12), so nothing else here is a workflow. Left out
@@ -524,7 +518,8 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
-fn pretty(value: &Value) -> String {
+/// `value` as indented JSON, for a bundle file.
+pub(crate) fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).expect("a JSON value always serializes")
 }
 

@@ -420,10 +420,6 @@ mod tests {
         let reader = apps.token(Some("Other.app"), Some("com.adobe.Reader"));
         assert_eq!(reader, Some("reader"));
         assert_eq!(apps.token(Some("Thorium.app"), Some("com.other")), None);
-
-        let mut inventory = Inventory::default();
-        assert!(parse("{", &mut inventory).is_none());
-        assert!(inventory.failed.contains(&InventorySource::Homebrew));
     }
 
     #[test]
@@ -447,7 +443,8 @@ mod tests {
 
     #[test]
     fn bad_json_is_a_parse_problem_of_homebrew() {
-        let inventory = parsed("not json");
+        let mut inventory = Inventory::default();
+        assert!(parse("not json", &mut inventory).is_none());
         assert!(matches!(
             inventory.problems[..],
             [InventoryError::Parse { .. }]

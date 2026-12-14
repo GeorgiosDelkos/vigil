@@ -239,10 +239,9 @@ pub(crate) fn collect(inventory: &mut Inventory, cancel: &Cancel) -> Host {
         mark_replaceable(&mut items, account);
     }
     let files = startup::collect(&root, home.as_deref(), account.as_ref());
-    let support = home
-        .as_ref()
-        .map(|home| home.join("Library/Application Support"));
-    let browsers = support.map_or_else(Vec::new, |support| browsers::collect(inventory, &support));
+    let browsers = home.as_ref().map_or_else(Vec::new, |home| {
+        browsers::collect(inventory, &home.join("Library/Application Support"))
+    });
     // Without the account, where this user could plant a library is not known: every
     // program is recorded as not read, which carries its issue.
     let programs = dylib_programs(&items, &inventory.apps);
@@ -293,7 +292,7 @@ fn dylib_programs(items: &[Item], apps: &[PathBuf]) -> Vec<dylibs::Program> {
     let app_programs = apps.iter().filter_map(|app| match bundle_executable(app) {
         Ok(Bundled::Program(path)) => Some(dylibs::Program {
             path,
-            used_by: app.to_string_lossy().into_owned(),
+            used_by: text(app),
             as_root: false,
             in_app: true,
         }),
@@ -356,7 +355,7 @@ fn system_extensions(inventory: &mut Inventory, database: &Path, cancel: &Cancel
         let bundle = extension.staged.as_ref().unwrap_or(&extension.origin);
         let mut failures = Vec::new();
         let mut item = bundle_item(ItemKind::SystemExtension, bundle, cancel, &mut failures);
-        item.path = extension.origin.to_string_lossy().into_owned();
+        item.path = text(&extension.origin);
         item.label.clone_from(&extension.record.identifier);
         item.run_at_load = extension.runs();
         item.system_extension = Some(extension.record);
@@ -678,13 +677,13 @@ impl Item {
         daemon && self.user_name.as_deref().is_none_or(|user| user == "root")
     }
 
-    /// An item whose property list could not be read.
-    fn unread(kind: ItemKind, path: String, error: String, stamp: Option<String>) -> Self {
+    /// An item at `path` with every field its reader fills still empty.
+    fn new(kind: ItemKind, path: String) -> Self {
         Self {
             path,
             kind,
-            error: Some(error),
-            stamp,
+            error: None,
+            stamp: None,
             label: None,
             program: None,
             arguments: Vec::new(),
@@ -697,6 +696,15 @@ impl Item {
             login_items: None,
             system_extension: None,
             codeless_info: None,
+        }
+    }
+
+    /// An item whose property list could not be read.
+    fn unread(kind: ItemKind, path: String, error: String, stamp: Option<String>) -> Self {
+        Self {
+            error: Some(error),
+            stamp,
+            ..Self::new(kind, path)
         }
     }
 
@@ -787,9 +795,8 @@ fn launch_items(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(source) => {
                 let path = folder.clone();
-                let folder = folder.to_string_lossy().into_owned();
                 inventory.fail(
-                    InventorySource::LaunchFolder { path: folder },
+                    InventorySource::LaunchFolder { path: text(folder) },
                     InventoryError::Io { path, source },
                 );
                 continue;
@@ -800,9 +807,8 @@ fn launch_items(
                 let what = "reading launch items".to_owned();
                 // The sweep keeps no report of a cancelled inventory, so which source does not
                 // matter.
-                let path = folder.to_string_lossy().into_owned();
                 inventory.fail(
-                    InventorySource::LaunchFolder { path },
+                    InventorySource::LaunchFolder { path: text(folder) },
                     InventoryError::Cancelled { what },
                 );
                 return items;
@@ -824,13 +830,11 @@ fn launch_items(
                 | ItemKind::SystemExtension
                 | ItemKind::SafariExtension => read_item(*kind, &path, cancel, &mut failures),
             };
-            items.push(item);
-            // As `read_item` and `bundle_item` name the item.
-            let shown = path.to_string_lossy();
             for e in failures {
-                let path = shown.clone().into_owned();
+                let path = item.path.clone();
                 inventory.fail(InventorySource::LaunchItem { path }, e);
             }
+            items.push(item);
         }
     }
     items
@@ -854,7 +858,7 @@ fn background_items(inventory: &mut Inventory, folder: &Path, cancel: &Cancel) -
     let mut items: Vec<Item> = Vec::new();
     for entry in entries {
         let shown = match &entry.place {
-            Place::Found(path) => path.to_string_lossy().into_owned(),
+            Place::Found(path) => text(path),
             Place::Unplaced { shown, .. } => shown.clone(),
         };
         match at.entry(shown.clone()) {
@@ -912,7 +916,7 @@ fn bundle_item(
     cancel: &Cancel,
     failures: &mut Vec<InventoryError>,
 ) -> Item {
-    let shown = bundle.to_string_lossy().into_owned();
+    let shown = text(bundle);
     let unread = |error: String| {
         let info = bundle.join("Contents/Info.plist");
         let stamp = fs::symlink_metadata(info).ok().map(|m| stamp(&m));
@@ -927,22 +931,10 @@ fn bundle_item(
         Err(error) => return unread(error),
     };
     Item {
-        path: shown,
-        kind,
-        error: None,
-        stamp: None,
-        label: None,
         program,
-        arguments: Vec::new(),
-        scripts: Vec::new(),
         run_at_load: true,
-        keep_alive: false,
-        disabled: false,
-        user_name: None,
-        environment: BTreeMap::new(),
-        login_items: None,
-        system_extension: None,
         codeless_info,
+        ..Item::new(kind, shown)
     }
 }
 
@@ -1025,7 +1017,7 @@ fn read_item(
     cancel: &Cancel,
     failures: &mut Vec<InventoryError>,
 ) -> Item {
-    let shown_path = path.to_string_lossy().into_owned();
+    let shown_path = text(path);
     let job = match read_job(path) {
         Ok(job) => job,
         Err(error) => {
@@ -1078,10 +1070,6 @@ fn read_item(
         })
         .collect();
     Item {
-        path: shown_path,
-        kind,
-        error: None,
-        stamp: None,
         label: job.label,
         program,
         arguments,
@@ -1093,9 +1081,7 @@ fn read_item(
         disabled: job.disabled.unwrap_or(false),
         user_name: job.user_name,
         environment,
-        login_items: None,
-        system_extension: None,
-        codeless_info: None,
+        ..Item::new(kind, shown_path)
     }
 }
 
@@ -1510,12 +1496,23 @@ fn digest(stdout: &str) -> Option<&str> {
     (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
 }
 
-/// Runs a system tool that must be there: one that is not is an error, not a tool to skip.
+/// Runs a system tool that must be there.
 fn tool(program: &str, args: &[&str], cancel: &Cancel) -> Result<Output, InventoryError> {
-    command::run_any_status(program, args, cancel)?.ok_or_else(|| InventoryError::Spawn {
+    shipped(program, command::run_any_status(program, args, cancel)?)
+}
+
+/// The `output` of a system tool that must be there: one that is not is an error, not a tool to
+/// skip.
+fn shipped(program: &str, output: Option<Output>) -> Result<Output, InventoryError> {
+    output.ok_or_else(|| InventoryError::Spawn {
         command: program.to_owned(),
         source: io::Error::new(io::ErrorKind::NotFound, "not found; it ships with macOS"),
     })
+}
+
+/// `path` as text, any byte that is not UTF-8 replaced, as every path in the bundle is.
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 fn first_line(text: &str) -> String {

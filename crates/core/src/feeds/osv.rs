@@ -242,36 +242,23 @@ fn record(feeds: &Feeds, id: &str, modified: Option<Timestamp>) -> Result<Record
         let header = serde_json::from_str::<Header>(raw.get()).ok()?;
         (header.id == id).then_some((header, raw))
     });
-    let cached = match cached {
+    let (header, raw, stale) = match cached {
         Some((header, raw)) if modified.is_some_and(|m| header.modified >= m) => {
-            return Ok(Record {
-                header,
-                raw,
-                stale: None,
-            });
+            (header, raw, None)
         }
-        other => other,
+        cached => {
+            let url = format!("{}/v1/vulns/{key}", feeds.endpoints.osv);
+            match (request_record(feeds, &url, id), cached) {
+                (Ok((header, raw)), _) => {
+                    feeds.cache.write("osv", key, &raw)?;
+                    (header, raw, None)
+                }
+                (Err(error), Some((header, raw))) => (header, raw, Some(error)),
+                (Err(error), None) => return Err(error),
+            }
+        }
     };
-
-    let url = format!("{}/v1/vulns/{key}", feeds.endpoints.osv);
-    match request_record(feeds, &url, id) {
-        Ok((header, raw)) => {
-            feeds.cache.write("osv", key, &raw)?;
-            Ok(Record {
-                header,
-                raw,
-                stale: None,
-            })
-        }
-        Err(error) => match cached {
-            Some((header, raw)) => Ok(Record {
-                header,
-                raw,
-                stale: Some(error),
-            }),
-            None => Err(error),
-        },
-    }
+    Ok(Record { header, raw, stale })
 }
 
 /// GETs the record for `id` from `url` and checks that it is that record.

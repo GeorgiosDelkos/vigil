@@ -318,10 +318,9 @@ fn in_window(published: Option<Timestamp>, modified: Option<Timestamp>, history:
     let History::Since(since) = history else {
         return true;
     };
-    match (published, modified) {
-        (None, None) => true,
-        (published, modified) => published.max(modified) >= Some(since.start()),
-    }
+    published
+        .max(modified)
+        .is_none_or(|latest| latest >= since.start())
 }
 
 /// Error from a feed request.

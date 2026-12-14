@@ -923,7 +923,7 @@ use ssh.
   `GITHUB_*` or `GIT_*` variable, holds a character the shell expands (`$`, a backquote, a
   glob or brace character), or runs other words (`sh`, `bash`, `eval`, `source`, `xargs`,
   `alias`, ...), and a word with spaces passes the rule itself. Every word naming `gh`, `git`,
-  `curl`, `wget`, `cd` or `pushd` is checked as a call with the words after it, so no wrapper,
+  `curl`, `wget`, `cd` or `pushd`, in any letter case (APFS runs `GH` as `gh`), is checked as a call with the words after it, so no wrapper,
   keyword or argument before it hides one. In those calls every GitHub address
   (`github.com/<owner>/<name>`, `github.com:<owner>/<name>`, `github.com.`, any case) names
   this repository with no `..` or `%` after it, and every `api.github.com` address is under

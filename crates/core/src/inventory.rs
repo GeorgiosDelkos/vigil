@@ -990,70 +990,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_place_reads_back_as_written_and_says_how_it_groups() {
+    fn every_place_reads_like_a_place_reads_back_and_says_how_it_groups() {
         let places = [
-            (FoundIn::MacOs, false),
+            (FoundIn::MacOs, "macOS", false),
             (
                 FoundIn::HomebrewFormula {
-                    name: "curl".to_owned(),
+                    name: "openssl@3".into(),
                 },
+                "Homebrew formula openssl@3",
                 true,
             ),
             (
                 FoundIn::HomebrewCask {
-                    token: "firefox".to_owned(),
+                    token: "codex".into(),
                 },
+                "Homebrew cask codex",
                 true,
             ),
             (
                 FoundIn::Rustup {
-                    toolchain: "stable".to_owned(),
+                    toolchain: "stable".into(),
                 },
+                "rustup toolchain stable",
                 true,
             ),
-            (FoundIn::CargoInstall, false),
-            (FoundIn::Node, true),
-            (FoundIn::NpmGlobal, false),
-            (FoundIn::Python, true),
-            (FoundIn::UvTool, false),
-            (FoundIn::Pipx, false),
+            (FoundIn::CargoInstall, "cargo install", false),
+            (FoundIn::Node, "the node on PATH", true),
+            (FoundIn::NpmGlobal, "npm global packages", false),
+            (FoundIn::Python, "the python3 on PATH", true),
+            (FoundIn::UvTool, "uv tools", false),
+            (FoundIn::Pipx, "pipx", false),
             (
                 FoundIn::VersionManager {
                     manager: VersionManager::Nvm,
-                    path: PathBuf::from("/v"),
+                    path: "/Users/me/.nvm/versions/node/v22.22.2".into(),
                 },
+                "nvm /Users/me/.nvm/versions/node/v22.22.2",
                 true,
             ),
             (
                 FoundIn::Lockfile {
-                    path: PathBuf::from("/l"),
+                    path: "/p/Cargo.lock".into(),
                 },
+                "lockfile /p/Cargo.lock",
                 false,
             ),
             (
                 FoundIn::OsPackage {
-                    packages: vec!["libssl3".to_owned()],
+                    packages: vec!["libssl3".into(), "openssl".into()],
                 },
+                "OS packages libssl3, openssl",
                 true,
             ),
             (
-                FoundIn::DependencyGraph {
-                    repo: "o/r".to_owned(),
-                },
+                FoundIn::DependencyGraph { repo: "o/r".into() },
+                "the dependency graph of o/r",
                 false,
             ),
             (
                 FoundIn::Application {
-                    path: PathBuf::from("/Applications/Code.app"),
+                    path: "/Applications/Google Chrome.app".into(),
                     source: AppSource::AppStore,
                 },
+                "app /Applications/Google Chrome.app",
                 true,
             ),
         ];
-        for (place, one) in places {
+        for (place, text, one) in places {
+            assert_eq!(place.to_string(), text);
             let value = serde_json::to_value(&place).unwrap();
-            let back = FoundIn::deserialize(&value).unwrap();
-            assert_eq!(back.to_string(), place.to_string());
+            assert_eq!(FoundIn::deserialize(&value).unwrap().to_string(), text);
             assert_eq!(place.is_one_install(), one, "{place}");
         }
         for manager in [
@@ -1068,11 +1074,36 @@ mod tests {
                 manager.name()
             );
         }
+    }
+
+    #[test]
+    fn an_install_names_its_components_except_electron() {
+        let chrome = FoundIn::Application {
+            path: "/Applications/Google Chrome.app".into(),
+            source: AppSource::Direct,
+        };
         let formula = FoundIn::HomebrewFormula {
             name: "openssl@3".to_owned(),
         };
         assert_eq!(formula.install_name(Some("openssl")), Some("openssl@3"));
         assert_eq!(FoundIn::Python.install_name(Some("python")), None);
+        assert_eq!(
+            chrome.install_name(Some("google:chrome")),
+            Some("Google Chrome")
+        );
+        assert_eq!(chrome.install_name(Some(ELECTRON)), None);
+        let cask = FoundIn::HomebrewCask {
+            token: "visual-studio-code".into(),
+        };
+        assert_eq!(cask.install_name(Some(ELECTRON)), None);
+        assert_eq!(
+            serde_json::to_value(&chrome).unwrap(),
+            serde_json::json!({
+                "kind": "application",
+                "path": "/Applications/Google Chrome.app",
+                "source": "direct",
+            })
+        );
     }
 
     #[test]
@@ -1097,91 +1128,6 @@ mod tests {
             [InventoryError::Command { .. }]
         ));
         assert_eq!(inventory.failed, [InventorySource::Homebrew].into());
-    }
-
-    #[test]
-    fn found_in_reads_like_a_place() {
-        let cases = [
-            (FoundIn::MacOs, "macOS"),
-            (
-                FoundIn::HomebrewFormula {
-                    name: "openssl@3".into(),
-                },
-                "Homebrew formula openssl@3",
-            ),
-            (
-                FoundIn::HomebrewCask {
-                    token: "codex".into(),
-                },
-                "Homebrew cask codex",
-            ),
-            (
-                FoundIn::Rustup {
-                    toolchain: "stable".into(),
-                },
-                "rustup toolchain stable",
-            ),
-            (FoundIn::CargoInstall, "cargo install"),
-            (FoundIn::Node, "the node on PATH"),
-            (FoundIn::NpmGlobal, "npm global packages"),
-            (FoundIn::Python, "the python3 on PATH"),
-            (FoundIn::UvTool, "uv tools"),
-            (FoundIn::Pipx, "pipx"),
-            (
-                FoundIn::VersionManager {
-                    manager: VersionManager::Nvm,
-                    path: "/Users/me/.nvm/versions/node/v22.22.2".into(),
-                },
-                "nvm /Users/me/.nvm/versions/node/v22.22.2",
-            ),
-            (
-                FoundIn::Lockfile {
-                    path: "/p/Cargo.lock".into(),
-                },
-                "lockfile /p/Cargo.lock",
-            ),
-            (
-                FoundIn::OsPackage {
-                    packages: vec!["libssl3".into(), "openssl".into()],
-                },
-                "OS packages libssl3, openssl",
-            ),
-            (
-                FoundIn::DependencyGraph { repo: "o/r".into() },
-                "the dependency graph of o/r",
-            ),
-            (
-                FoundIn::Application {
-                    path: "/Applications/Google Chrome.app".into(),
-                    source: AppSource::Direct,
-                },
-                "app /Applications/Google Chrome.app",
-            ),
-        ];
-        for (found_in, text) in cases {
-            assert_eq!(found_in.to_string(), text);
-        }
-        let chrome = FoundIn::Application {
-            path: "/Applications/Google Chrome.app".into(),
-            source: AppSource::Direct,
-        };
-        assert_eq!(
-            chrome.install_name(Some("google:chrome")),
-            Some("Google Chrome")
-        );
-        assert_eq!(chrome.install_name(Some(ELECTRON)), None);
-        let cask = FoundIn::HomebrewCask {
-            token: "visual-studio-code".into(),
-        };
-        assert_eq!(cask.install_name(Some(ELECTRON)), None);
-        assert_eq!(
-            serde_json::to_value(&chrome).unwrap(),
-            serde_json::json!({
-                "kind": "application",
-                "path": "/Applications/Google Chrome.app",
-                "source": "direct",
-            })
-        );
     }
 
     #[test]

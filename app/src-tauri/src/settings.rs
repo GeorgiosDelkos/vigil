@@ -129,7 +129,7 @@ pub(crate) fn add_folder(app: AppHandle) -> Result<Option<SettingsView>, String>
     reason = "Tauri hands command arguments over by value"
 )]
 pub(crate) fn set_nvd_key(app: AppHandle, key: String) -> Result<SettingsView, String> {
-    NvdAccess::save_to_keychain(&key).map_err(|e| e.to_string())?;
+    NvdAccess::save_to_keychain(&key).map_err(|e| error_chain(&e))?;
     if let Some(found) = app.state::<Detection>().lock().as_mut() {
         found.nvd_key = true;
     }
@@ -138,12 +138,8 @@ pub(crate) fn set_nvd_key(app: AppHandle, key: String) -> Result<SettingsView, S
 }
 
 fn read_config(app: &AppHandle) -> Result<Config, String> {
-    let runner = app.state::<Runner>();
-    Config::load_or_default(&runner.data_dir().config_file(), runner.home()).map_err(|e| {
-        format!(
-            "{} Fix config.toml by hand, or delete it to start from the default.",
-            error_chain(&e)
-        )
+    app.state::<Runner>().config().map_err(|e| {
+        format!("{e} Fix config.toml by hand, or delete it to start from the default.")
     })
 }
 

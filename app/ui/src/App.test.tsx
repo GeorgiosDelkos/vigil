@@ -678,7 +678,6 @@ describe("a finding", () => {
       fix_preview: () => ({
         preview: 7,
         destination: "this Mac",
-        found: "2026-11-06T11:00:00Z",
         summary: "Update openssl",
         steps: ["Check nothing pins openssl", "Upgrade it"],
         commands: ["brew upgrade openssl"],
@@ -896,7 +895,6 @@ describe("a component", () => {
       fix_preview: () => ({
         preview: 3,
         destination: "this Mac",
-        found: "2026-11-06T11:00:00Z",
         summary: "Upgrade ffmpeg.",
         steps: [],
         commands: ["brew upgrade ffmpeg"],
@@ -1227,7 +1225,6 @@ describe("the detail", () => {
         return Promise.resolve({
           preview: 1,
           destination: "this Mac",
-          found: "2026-11-06T11:00:00Z",
           summary: "s",
           steps: [],
           commands: [],
@@ -1928,20 +1925,17 @@ describe("the main view", () => {
     const preview = {
       preview: 5,
       destination: "the server web, through `ssh -- web`",
-      found: "2026-11-06T11:00:00Z",
       agent: "claude",
       confirm: "Fix all 2",
       notes: ["The agent runs on this Mac with full access and reads what the server prints."],
       items: [
         {
-          key: "g",
           name: "glibc 1.0.0",
           summary: "Upgrade glibc.",
           steps: ["Hold the old kernel"],
           commands: ["sudo apt-get install --only-upgrade libc6"],
         },
         {
-          key: "n",
           name: "nginx 1.0.0",
           summary: "Upgrade nginx.",
           steps: [],

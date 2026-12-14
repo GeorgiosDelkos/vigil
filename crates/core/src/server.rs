@@ -31,6 +31,7 @@ use serde_json::json;
 
 use crate::config::Server;
 use crate::config::SshConn;
+use crate::github::pretty;
 use crate::inventory::Component;
 use crate::inventory::FoundIn;
 use crate::inventory::InventoryError;
@@ -316,11 +317,10 @@ fn capped<'a>(part: &Part<'a>, kind: PartKind, cut: &mut Vec<String>) -> Part<'a
     if text.len() > kind.limit() {
         let head = &text[..text.floor_char_boundary(kind.limit())];
         text = head.rfind(kind.boundary()).map_or("", |at| &head[..=at]);
+        let mib = kind.limit() >> 20;
         cut.push(format!(
-            "the server's {} part is larger than {} MiB; only its first {} MiB were read",
-            part.name,
-            kind.limit() >> 20,
-            kind.limit() >> 20
+            "the server's {} part is larger than {mib} MiB; only its first {mib} MiB were read",
+            part.name
         ));
     }
     Part {
@@ -463,17 +463,17 @@ fn read_lockfiles(parts: &[Part<'_>], collected: &mut Collected) {
             // downside: an I/O error that would pass is then a problem only, and the findings of
             // its lockfiles are not carried. A lockfile that cannot be read or is over a size
             // limit is lasting too, so below only one that does not parse fails.
-            if part.status == GONE {
-                let root = dir.into();
-                collected
-                    .failed
-                    .insert(InventorySource::LockfileWalk { root });
-            }
             match part.status {
                 0 => {}
-                GONE => collected
-                    .problems
-                    .push(format!("folder {dir} on the server: not found")),
+                GONE => {
+                    let root = dir.into();
+                    collected
+                        .failed
+                        .insert(InventorySource::LockfileWalk { root });
+                    collected
+                        .problems
+                        .push(format!("folder {dir} on the server: not found"));
+                }
                 NOT_READABLE => collected.problems.push(format!(
                     "folder {dir} on the server: this login may not read it, or it is not a folder"
                 )),
@@ -771,10 +771,6 @@ fn by_source(ecosystem: Ecosystem, installed: &[Installed<'_>]) -> (Vec<Componen
         })
         .collect();
     (components, dropped)
-}
-
-fn pretty(value: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(value).expect("a JSON value always serializes")
 }
 
 #[cfg(test)]

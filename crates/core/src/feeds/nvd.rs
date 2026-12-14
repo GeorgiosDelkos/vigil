@@ -345,7 +345,12 @@ pub(super) fn fetch(
         Ok(time) => time,
         // After a failed delta `cves` holds the cache and the pages that arrived, each newer than
         // its cached copy. The cache is not written, so the next fetch asks for the same window.
-        Err(error) if window.is_some() && usable => return Ok(stale(cves, history, error)),
+        Err(error) if window.is_some() && usable => {
+            return Ok(NvdCves {
+                advisories: advisories(cves, history),
+                stale: Some(error),
+            });
+        }
         Err(error) => return Err(error),
     };
 
@@ -358,14 +363,6 @@ pub(super) fn fetch(
     let entry = ProductCache { fetched_at, cves };
     feeds.cache.write("nvd", key, &entry)?;
     Ok(current(entry.cves))
-}
-
-/// The cached `cves`, used because asking NVD failed with `error`.
-fn stale(cves: BTreeMap<String, Box<RawValue>>, history: History, error: FeedError) -> NvdCves {
-    NvdCves {
-        advisories: advisories(cves, history),
-        stale: Some(error),
-    }
 }
 
 /// Requests every page of CVEs for `window` (the full history for `None`), adding them to
@@ -458,33 +455,30 @@ fn request_page(
 ) -> Result<PageData, FeedError> {
     let url = cves_url(feeds);
     let matcher = product.matcher();
-    let start_index = start;
-    let start = start.to_string();
+    let start_text = start.to_string();
     let page_size = PAGE.to_string();
-    let (from, to) = window.map_or((String::new(), String::new()), |(from, to)| {
-        (nvd_time(from), nvd_time(to))
-    });
+    let window = window.map(|(from, to)| (nvd_time(from), nvd_time(to)));
 
     let mut query = vec![
         ("virtualMatchString", matcher.as_str()),
         ("resultsPerPage", page_size.as_str()),
-        ("startIndex", start.as_str()),
+        ("startIndex", start_text.as_str()),
     ];
-    if window.is_some() {
-        query.push(("lastModStartDate", from.as_str()));
-        query.push(("lastModEndDate", to.as_str()));
+    if let Some((from, to)) = &window {
+        query.push(("lastModStartDate", from));
+        query.push(("lastModEndDate", to));
     }
     let text = get(feeds, &url, &query)?;
     let page: Page = decode(&url, &text)?;
     // A page that does not start where asked (a proxy dropping the query, say), or an empty
     // page before the end, would otherwise pass for a complete sync and hide the rest.
-    if page.start_index != start_index {
+    if page.start_index != start {
         return Err(FeedError::Unexpected {
             url,
             what: "the page starts at a different index than requested",
         });
     }
-    if page.vulnerabilities.is_empty() && start_index < page.total_results {
+    if page.vulnerabilities.is_empty() && start < page.total_results {
         return Err(FeedError::Unexpected {
             url,
             what: "an empty page before the end of the results",

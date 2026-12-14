@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::macos::fs::MetadataExt as _;
 use std::panic;
 use std::path::Path;
@@ -43,6 +44,7 @@ use crate::inventory::InventorySource;
 use crate::inventory::Lookup;
 use crate::package::Ecosystem;
 use crate::package::Package;
+use crate::paths;
 
 /// Folders never entered, besides every hidden one.
 pub(crate) const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "vendor", "dist", "build"];
@@ -282,28 +284,21 @@ fn list(
                 continue;
             }
         };
+        let path = entry.path();
         // `DirEntry::file_type` does not follow symlinks, so a link is neither a dir nor a
         // file here and is skipped.
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(e) => {
-                unwalked(inventory, &entry.path(), e);
-                continue;
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => listed.push((path, Entry::File)),
+            Ok(kind) if kind.is_dir() && named_to_enter(&path) && !never.contains(&path) => {
+                // Not followed: `DirEntry::metadata` reads the entry itself, and it is a folder.
+                match entry.metadata() {
+                    Ok(meta) if entered(&meta, device) => listed.push((path, Entry::Dir)),
+                    Ok(_) => {}
+                    Err(e) => unwalked(inventory, &path, e),
+                }
             }
-        };
-        if file_type.is_file() {
-            listed.push((entry.path(), Entry::File));
-        } else if file_type.is_dir() {
-            let path = entry.path();
-            if !named_to_enter(&path) || never.contains(&path) {
-                continue;
-            }
-            // Not followed: `DirEntry::metadata` reads the entry itself, and it is a folder.
-            match entry.metadata() {
-                Ok(meta) if entered(&meta, device) => listed.push((path, Entry::Dir)),
-                Ok(_) => {}
-                Err(e) => unwalked(inventory, &path, e),
-            }
+            Ok(_) => {}
+            Err(e) => unwalked(inventory, &path, e),
         }
     }
     listed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -390,7 +385,8 @@ pub(crate) fn parse(
 const LOCKFILE_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn read_lockfile(path: &Path) -> Result<String, InventoryError> {
-    let meta = fs::metadata(path).map_err(|e| InventoryError::io(path, e))?;
+    let io = |e| InventoryError::io(path, e);
+    let meta = fs::metadata(path).map_err(io)?;
     if meta.st_flags() & SF_DATALESS != 0 {
         return Err(InventoryError::CloudOnly {
             path: path.to_owned(),
@@ -404,7 +400,11 @@ fn read_lockfile(path: &Path) -> Result<String, InventoryError> {
             limit: LOCKFILE_LIMIT,
         });
     }
-    fs::read_to_string(path).map_err(|e| InventoryError::io(path, e))
+    // The walk listed a regular file, but the project can swap it for a link or a FIFO, or grow
+    // it, before this: the open follows no link and waits on no FIFO, and the read stops at the
+    // size checked.
+    let bytes = paths::read_capped(path, len).map_err(io)?;
+    String::from_utf8(bytes).map_err(|e| io(std::io::Error::new(ErrorKind::InvalidData, e)))
 }
 
 fn component(path: &Path, ecosystem: Ecosystem, name: String, version: String) -> Component {
@@ -994,8 +994,7 @@ mod tests {
     fn walk_finds_lockfiles_and_skips_vendored_hidden_and_links() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cargo = "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n\
-                     source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        let cargo = CARGO_LOCK;
         let write = |rel: &str, text: &str| {
             let path = root.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1085,6 +1084,28 @@ mod tests {
             .set_len(2 * 1024 * 1024)
             .unwrap();
         assert!(read_lockfile(&path).is_ok());
+    }
+
+    /// The walk lists only regular files, but the project can swap one for a link or a FIFO
+    /// before it is read: neither is followed or waited on.
+    #[test]
+    fn a_lockfile_swapped_for_a_link_or_fifo_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.lock");
+        fs::write(&real, CARGO_LOCK).unwrap();
+        let link = tmp.path().join("Cargo.lock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fifo = tmp.path().join("uv.lock");
+        crate::paths::releasing_fifo(&fifo);
+        for path in [link, fifo] {
+            let read = read_lockfile(&path);
+            assert!(
+                matches!(&read, Err(InventoryError::Io { .. })),
+                "{}: {read:?}",
+                path.display()
+            );
+        }
+        assert_eq!(read_lockfile(&real).unwrap(), CARGO_LOCK);
     }
 
     #[test]

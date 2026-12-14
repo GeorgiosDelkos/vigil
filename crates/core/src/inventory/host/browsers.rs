@@ -44,6 +44,7 @@ use serde_json::json;
 use crate::inventory::Inventory;
 use crate::inventory::InventoryError;
 use crate::inventory::InventorySource;
+use crate::inventory::host::text;
 use crate::paths;
 
 /// Chromium's browsers: the name shown, and the folder under `~/Library/Application Support`.
@@ -180,8 +181,10 @@ pub(super) fn collect(inventory: &mut Inventory, support: &Path) -> Vec<BrowserE
 }
 
 fn fail(inventory: &mut Inventory, folder: &Path, error: InventoryError) {
-    let path = folder.to_string_lossy().into_owned();
-    inventory.fail(InventorySource::BrowserProfile { path }, error);
+    inventory.fail(
+        InventorySource::BrowserProfile { path: text(folder) },
+        error,
+    );
 }
 
 /// The folders in `folder`, sorted; none when it is not there, as for a browser that was never
@@ -260,11 +263,7 @@ fn chromium_profile(
         }
     }
 
-    let profile_name = profile
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let profile_name = folder_name(profile);
     let extensions = settings
         .into_iter()
         .filter(|(_, setting)| !setting.location.is_some_and(|l| BUILT_IN.contains(&l)))
@@ -315,7 +314,7 @@ fn chromium_extension(
         );
     }
     BrowserExtension {
-        path: extensions.join(&id).to_string_lossy().into_owned(),
+        path: text(&extensions.join(&id)),
         kind: "browser_extension",
         browser,
         profile: profile_name.to_owned(),
@@ -415,18 +414,14 @@ fn firefox_profile(profile: &Path) -> Result<Vec<BrowserExtension>, InventoryErr
         addons: Vec<Addon>,
     }
     let file = profile.join("extensions.json");
-    let Some(text) = read_record(&file)? else {
+    let Some(record) = read_record(&file)? else {
         return Ok(Vec::new());
     };
-    let database: Database = serde_json::from_str(&text).map_err(|e| InventoryError::Parse {
+    let database: Database = serde_json::from_str(&record).map_err(|e| InventoryError::Parse {
         what: file.display().to_string(),
         detail: e.to_string(),
     })?;
-    let profile_name = profile
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let profile_name = folder_name(profile);
     let extensions = database
         .addons
         .into_iter()
@@ -446,7 +441,7 @@ fn firefox_profile(profile: &Path) -> Result<Vec<BrowserExtension>, InventoryErr
                 None => (Vec::new(), Vec::new()),
             };
             Some(BrowserExtension {
-                path: path.to_string_lossy().into_owned(),
+                path: text(&path),
                 kind: "browser_extension",
                 browser: "Firefox",
                 profile: profile_name.clone(),
@@ -467,6 +462,11 @@ fn firefox_profile(profile: &Path) -> Result<Vec<BrowserExtension>, InventoryErr
         })
         .collect();
     Ok(extensions)
+}
+
+/// The name of the profile's folder (`Default`, `abcd1234.default-release`).
+fn folder_name(profile: &Path) -> String {
+    text(Path::new(profile.file_name().unwrap_or_default()))
 }
 
 /// Firefox's `signedState`, as `AddonManager.SIGNEDSTATE_*` names it.

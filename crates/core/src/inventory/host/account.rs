@@ -99,7 +99,9 @@ impl Account {
             if self.writes(&meta, Entry::Folder) && !guarded {
                 return true;
             }
-            child = Some(meta);
+            // The entry in the folder above is this folder's own, a link when it is one: whoever
+            // owns the link may swap it even in a sticky folder.
+            child = fs::symlink_metadata(folder).ok();
         }
         false
     }
@@ -360,6 +362,16 @@ mod tests {
 
         // A link to a file not there yet, in a folder the account may write: it decides what
         // runs once it creates the target. The link's own folder is not writable to it.
+        // A link of this account's in a sticky folder of someone else's (`/private/tmp`) is
+        // its own to swap, though it points at a folder it may not write.
+        let me = Account::current(&Cancel::new()).unwrap().unwrap();
+        let sticky =
+            std::path::PathBuf::from(format!("/private/tmp/vigil-sticky-{}", std::process::id()));
+        std::os::unix::fs::symlink("/usr/bin", &sticky).unwrap();
+        let replaceable = me.can_replace(&sticky.join("true"));
+        fs::remove_file(&sticky).unwrap();
+        assert!(replaceable, "through its own link in a sticky folder");
+
         let dangling = tmp.path().join("dangling");
         std::os::unix::fs::symlink("real/missing", &dangling).unwrap();
         mode(&real, 0o777).unwrap();

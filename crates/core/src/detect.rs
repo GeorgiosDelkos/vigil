@@ -357,15 +357,23 @@ fn ssh_hosts(config: &str) -> Vec<SshHost> {
         match keyword.to_ascii_lowercase().as_str() {
             "host" => {
                 block.clear();
+                // A repeated alias joins this block too: ssh takes each setting's first value
+                // from any block that matches, so a later block can still give its `HostName`.
                 for alias in rest.split_whitespace() {
-                    let concrete = !alias.contains(['*', '?', '!']);
-                    if concrete && !hosts.iter().any(|h| h.alias == alias) {
-                        block.push(hosts.len());
-                        hosts.push(SshHost {
-                            alias: alias.to_owned(),
-                            host_name: None,
-                        });
+                    if alias.contains(['*', '?', '!']) {
+                        continue;
                     }
+                    let i = hosts
+                        .iter()
+                        .position(|h| h.alias == alias)
+                        .unwrap_or_else(|| {
+                            hosts.push(SshHost {
+                                alias: alias.to_owned(),
+                                host_name: None,
+                            });
+                            hosts.len() - 1
+                        });
+                    block.push(i);
                 }
             }
             "match" => block.clear(),
@@ -597,6 +605,8 @@ Host db-3
   HostName=#none
 Match host db-3
   HostName 10.9.9.9
+Host db-1 db-3
+  HostName 10.0.0.9
 ";
         assert_eq!(
             ssh_hosts(config),
@@ -623,7 +633,7 @@ Match host db-3
                 },
                 SshHost {
                     alias: "db-3".to_owned(),
-                    host_name: None
+                    host_name: Some("10.0.0.9".to_owned())
                 },
             ]
         );
