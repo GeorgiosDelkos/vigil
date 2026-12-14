@@ -655,9 +655,15 @@ function TargetFindings(props: {
       .then(setAsked)
       .catch((e: unknown) => props.onError(String(e)));
   };
-  // The preview's number runs exactly the plan shown, which Rust kept.
+  // The preview's number runs exactly the plan shown, which Rust kept. The button stays off
+  // once clicked, so a second click cannot ask again before the sweep state says busy.
+  const [running, setRunning] = createSignal(false);
   const runFixAll = (shown: FixAllPreview) => {
-    invoke("fix", { preview: shown.preview }).catch((e: unknown) => props.onError(String(e)));
+    setRunning(true);
+    invoke("fix", { preview: shown.preview }).catch((e: unknown) => {
+      setRunning(false);
+      props.onError(String(e));
+    });
   };
   return (
     <>
@@ -700,7 +706,7 @@ function TargetFindings(props: {
         {(shown) => (
           <FixAllConfirm
             shown={shown()}
-            busy={props.overview.busy}
+            busy={props.overview.busy || running()}
             onRun={() => runFixAll(shown())}
             onCancel={() => setAsked(null)}
           />
@@ -819,9 +825,15 @@ function Detail(props: {
       .catch((e: unknown) => props.onError(String(e)));
   };
   // The preview's number runs exactly the plan shown, which Rust kept; Rust refuses it if a
-  // sweep or dismissal changed the finding since.
+  // sweep or dismissal changed the finding since. The button stays off once clicked, so a
+  // second click cannot ask again before the sweep state says busy.
+  const [running, setRunning] = createSignal(false);
   const runFix = (asked: { key: string; shown: FixPreview }) => {
-    invoke("fix", { preview: asked.shown.preview }).catch((e: unknown) => props.onError(String(e)));
+    setRunning(true);
+    invoke("fix", { preview: asked.shown.preview }).catch((e: unknown) => {
+      setRunning(false);
+      props.onError(String(e));
+    });
   };
   // Dismissing one of a component's advisories keeps the detail open on the rest; Rust's next
   // overview leaves the dismissed one out. The last one gone, the item is gone, so back.
@@ -908,7 +920,7 @@ function Detail(props: {
                   <button
                     type="button"
                     class="btn primary"
-                    disabled={props.busy}
+                    disabled={props.busy || running()}
                     onClick={() => runFix(p())}
                   >
                     Run fix

@@ -436,9 +436,15 @@ button.srow:active:not(:disabled) {
 .foot-btn:disabled {
   opacity: 0.6;
 }
-.spin,
+/* Not `.spin`, the sweep spinner's ring: only the icon turns. */
+.turning,
 .still {
   display: inline-grid;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .turning {
+    animation: spin 0.9s linear infinite;
+  }
 }
 
 /* Tools */

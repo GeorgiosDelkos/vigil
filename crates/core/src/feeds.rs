@@ -346,7 +346,8 @@ pub enum FeedError {
         /// The start of the response body, which for NVD and OSV explains the refusal.
         detail: String,
     },
-    /// The connection failed while the body was read.
+    /// The body could not be read: the connection failed, or it is not UTF-8. The source,
+    /// shown after the message, says which.
     #[error("reading the response from {url} failed")]
     Body {
         /// The URL requested.

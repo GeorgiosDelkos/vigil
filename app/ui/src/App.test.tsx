@@ -705,8 +705,9 @@ describe("a finding", () => {
     expect(screen.getByText("Uses your edited prompt, prompts/fix.md.")).toBeTruthy();
     expect(invoke).not.toHaveBeenCalledWith("fix", expect.anything());
     fireEvent.click(screen.getByText("Run fix"));
-    // The number Rust gave the preview runs exactly the plan shown.
+    // The number Rust gave the preview runs exactly the plan shown, once.
     expect(invoke).toHaveBeenCalledWith("fix", { preview: 7 });
+    expect((screen.getByText("Run fix") as HTMLButtonElement).disabled).toBe(true);
 
     // The finding stays selected, but once the fix runs its steps replace the confirmation.
     shown = { ...two(), busy: true, status: fixing() };
@@ -1239,6 +1240,8 @@ describe("the detail", () => {
     fireEvent.click(screen.getByText("Fix…"));
     fireEvent.click(await screen.findByText("Run fix"));
     expect(await screen.findByText("fix refused")).toBeTruthy();
+    // Refused, it can be asked again.
+    expect((screen.getByText("Run fix") as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByText("Cancel"));
     expect(screen.queryByText("Run fix")).toBeNull();
     fireEvent.click(screen.getByText("Dismiss…"));

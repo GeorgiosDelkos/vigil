@@ -565,6 +565,13 @@ fn server_line(server: &Server) -> ServerLine {
         } => {
             let user = user.as_ref().map_or(String::new(), |u| format!("{u}@"));
             let port = port.map_or(String::new(), |p| format!(":{p}"));
+            // An IPv6 address in brackets, so its port reads as one: `[::1]:2222`.
+            let host = host.to_string();
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host
+            };
             format!("{user}{host}{port}")
         }
     };
@@ -941,6 +948,12 @@ port = 2222
         let view = settings_view(&config(text), &detected(), Path::new(HOME));
         assert_eq!(view.servers[0].reach, "ops@10.0.0.9:2222");
         assert_eq!(view.hosts.len(), 3);
+        let v6 = settings_view(
+            &config(&text.replace("10.0.0.9", "::1")),
+            &detected(),
+            Path::new(HOME),
+        );
+        assert_eq!(v6.servers[0].reach, "ops@[::1]:2222");
     }
 
     #[test]
