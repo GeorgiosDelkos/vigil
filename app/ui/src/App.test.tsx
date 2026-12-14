@@ -1604,7 +1604,11 @@ describe("the main view", () => {
     expect(within(count).getByText("1 exploited")).toBeTruthy();
     // The owner removed the most urgent finding's card (2026-11-11): a target leads to it.
     expect(screen.queryByText(/openssl/)).toBeNull();
-    expect(document.querySelector(".orbit .recent")).toBeNull();
+    // With items open and no plan, the one card is the review's.
+    const cards = document.querySelectorAll(".orbit .recent");
+    expect([...cards].map((c) => c.textContent)).toEqual([
+      "Review what is open3 items · the agent plans what to fix, dismiss or leave›",
+    ]);
     expect(screen.getByRole("button", { name: /^This Mac/ })).toBeTruthy();
     expect(screen.getByText(/^swept .* ago$/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sweep now" })).toBeTruthy();
@@ -2282,20 +2286,59 @@ describe("the review's plan", () => {
     expect(invoke).toHaveBeenCalledWith("review_now");
   });
 
-  it("shows a running review, which can be cancelled, and starts one from the menu", async () => {
+  it("starts from the main view's card, not the menu", async () => {
+    shown = two();
+    answer({ review_now: () => null });
+    render(() => <App />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Review what is open/ }));
+    expect(invoke).toHaveBeenCalledWith("review_now");
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.queryByRole("menuitem", { name: "Review what is open" })).toBeNull();
+  });
+
+  it("has no review card with nothing open, or with a plan waiting", async () => {
+    shown = { ...two(), plan: plan() };
+    answer();
+    render(() => <App />);
+    expect(await screen.findByText("Plan ready: fix 1, dismiss 1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Review what is open/ })).toBeNull();
+  });
+
+  it("shows a running review's progress in the main view and behind it, and cancels it", async () => {
+    // A minute into a review expected to take two, with its agent running from 5%.
+    const started = new Date(Date.now() - 60_000).toISOString();
     shown = {
       ...two(),
       busy: true,
-      status: { state: "reviewing", started: new Date().toISOString(), stopping: false },
+      status: {
+        state: "reviewing",
+        step: "claude is reviewing 2 items",
+        percent: 5,
+        open_ended: true,
+        expected_secs: 120,
+        stopping: false,
+        started,
+        step_started: started,
+      },
     };
-    answer({ cancel_sweep: () => null, review_now: () => null });
-    await openList();
-    expect(await screen.findByText("Checking each finding and its fix")).toBeTruthy();
+    answer({ cancel_sweep: () => null });
+    render(() => <App />);
+    const bar = await screen.findByRole("progressbar", { name: "Review progress" });
+    const width = Number.parseFloat(bar.querySelector("i")?.style.width ?? "");
+    expect(width).toBeGreaterThanOrEqual(47);
+    expect(width).toBeLessThan(50);
+    expect(screen.getByText("reviewing what is open")).toBeTruthy();
+    expect(screen.getByText(/^claude is reviewing 2 items · started 1 min ago$/)).toBeTruthy();
+    const count = screen.getByTitle("Show details");
+    expect(within(count).getByText("reviewing")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Review what is open/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(invoke).toHaveBeenCalledWith("cancel_sweep");
 
-    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    fireEvent.click(screen.getByText("Review what is open"));
-    expect(invoke).toHaveBeenCalledWith("review_now");
+    fireEvent.click(count);
+    expect(await screen.findByRole("progressbar", { name: "Review progress" })).toBeTruthy();
+    expect(
+      screen.getByText("claude is reviewing 2 items", { selector: ".step-name" }),
+    ).toBeTruthy();
   });
 });

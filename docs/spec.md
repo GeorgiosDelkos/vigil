@@ -1119,10 +1119,20 @@ In the app (step 3):
 
 - A scheduled sweep that got a verdict for every target is followed by a review, unless
   `[schedule] review = false` (Settings > Schedule > Review). Sweep now and the sweep after a
-  plan are not, so nothing loops. "Review what is open" in the menu starts one by hand. A
-  review is a busy state like a sweep (tray: sweeping icon, "reviewing what is open") and can
-  be cancelled, as it only reads. A plan with something to fix or dismiss raises a
-  notification: "A plan is ready: fix 3, dismiss 1".
+  plan are not, so nothing loops. A review is a busy state like a sweep (tray: sweeping icon,
+  "reviewing what is open") and can be cancelled, as it only reads. A plan with something to
+  fix or dismiss raises a notification: "A plan is ready: fix 3, dismiss 1".
+- Starting one by hand, and its progress, are in the main view (owner's request after using
+  0.4.0, 2026-12-14; it was first a menu item). With items open and no plan waiting, the card
+  under the vortex is "Review what is open": the number of items, and what the agent does. A
+  running review shows as a sweep does: the vortex fills, its centre gives the percentage,
+  and a bar under it names the step ("claude is reviewing 25 items"). Its steps are
+  listing what is open (to 5%) and the agent (to 100%, from 60% on its second try). The
+  agent's step has no known length, so the popover moves the bar on with its own clock:
+  straight to 90% of the rest at the time the last review took (`plan.json` keeps when it
+  finished; 2 minutes before there is one, about what 25 items took on 2026-12-14), then
+  closer to 99% the longer it runs, so it never looks finished early. The screen behind the
+  vortex shows the same bar, with the agent's share striped as it moves.
 - The main view shows "Plan ready: fix N, dismiss M" (or "Plan out of date" once a target was
   swept since) under the vortex, in no box; it opens the plan: the agent's summary, then Fix,
   Dismiss and Left for you, each item with its reason. Fix and Dismiss items have a tick.
