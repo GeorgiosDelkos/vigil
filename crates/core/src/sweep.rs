@@ -1476,6 +1476,8 @@ fn fetch_nvd(
 ) -> (Vec<Linked>, BTreeSet<String>) {
     let mut found: BTreeMap<String, Linked> = BTreeMap::new();
     let mut gaps = NvdGaps::default();
+    let all: Vec<&Product> = products.values().map(|(product, _)| product).collect();
+    sources.feeds.nvd_prepare(&all);
     for (done, (name, (product, indexes))) in products.iter().enumerate() {
         // The caller sees the request and stops; what was fetched is not used.
         if sources.cancel.is_cancelled() {

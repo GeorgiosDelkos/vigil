@@ -21,6 +21,7 @@ mod osv;
 pub(crate) mod test_server;
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -80,6 +81,9 @@ pub struct Feeds {
     /// The status of NVD's first refusal (403 or 429, its rate limit) through this `Feeds`,
     /// after which NVD is not asked again: one `Feeds` serves one sweep.
     nvd_refused: Cell<Option<u16>>,
+    /// The CVEs NVD modified since the oldest of a target's caches, asked for once for all its
+    /// products ([`Feeds::nvd_prepare`]).
+    nvd_shared: RefCell<Option<nvd::Shared>>,
 }
 
 impl Feeds {
@@ -104,6 +108,7 @@ impl Feeds {
             nvd,
             nvd_last: Cell::new(None),
             nvd_refused: Cell::new(None),
+            nvd_shared: RefCell::new(None),
         }
     }
 
@@ -153,6 +158,14 @@ impl Feeds {
     /// or write error.
     pub fn nvd(&self, product: &Product, history: History) -> Result<NvdCves, FeedError> {
         nvd::fetch(self, product, history)
+    }
+
+    /// Asks NVD once for every CVE modified since the oldest cache of `products` that
+    /// [`Feeds::nvd`] would bring up to date with a delta, when that takes fewer requests than
+    /// one delta per product; [`Feeds::nvd`] then takes each product's CVEs from that answer.
+    /// Anything that fails leaves each product to its own request.
+    pub(crate) fn nvd_prepare(&self, products: &[&Product]) {
+        nvd::prepare(self, products);
     }
 
     /// Returns whether NVD's CPE dictionary lists `product`, so a product with no CVEs can be
