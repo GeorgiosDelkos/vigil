@@ -1920,8 +1920,11 @@ fn a_sweep_cancelled_in_its_second_target_keeps_the_first() {
 /// The review folders in the data folder.
 fn review_dirs(sandbox: &Sandbox) -> Vec<PathBuf> {
     fs::read_dir(sandbox.path().join("data/reviews"))
-        .map(|dirs| dirs.filter_map(Result::ok).map(|e| e.path()).collect())
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect()
 }
 
 #[test]
