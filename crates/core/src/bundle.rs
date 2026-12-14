@@ -747,16 +747,28 @@ mod tests {
 
     #[test]
     fn nvd_long_version_lists_are_counted() {
-        let matches: Vec<Value> = (0..=VERSIONS_LIMIT)
-            .map(|i| {
-                json!({"vulnerable": true,
-                "criteria": format!("cpe:2.3:a:openssl:openssl:1.{i}:*:*:*:*:*:*:*")})
-            })
-            .collect();
-        let record = json!({"configurations": [{"nodes": [
-            {"operator": "OR", "negate": false, "cpeMatch": matches}
-        ]}]});
-        let line = compact(&advisory(Source::Nvd, "CVE-7", &[], &record), &[&openssl()]);
+        let line_of = |n: usize| {
+            let matches: Vec<Value> = (0..n)
+                .map(|i| {
+                    json!({"vulnerable": true,
+                    "criteria": format!("cpe:2.3:a:openssl:openssl:1.{i}:*:*:*:*:*:*:*")})
+                })
+                .collect();
+            let record = json!({"configurations": [{"nodes": [
+                {"operator": "OR", "negate": false, "cpeMatch": matches}
+            ]}]});
+            compact(&advisory(Source::Nvd, "CVE-7", &[], &record), &[&openssl()])
+        };
+        let line = line_of(VERSIONS_LIMIT);
+        let node = &line["affected"][0]["nodes"][0];
+        assert!(
+            node.get("other_cpes").is_none(),
+            "nothing was left out: {node}"
+        );
+        let listed = node["cpeMatch"][0]["versions"].as_array().unwrap();
+        assert_eq!(listed.len(), VERSIONS_LIMIT);
+
+        let line = line_of(VERSIONS_LIMIT + 1);
         let entry = &line["affected"][0]["nodes"][0]["cpeMatch"][0];
         assert!(entry.get("versions").is_none(), "{entry}");
         assert_eq!(entry["versions_count"], VERSIONS_LIMIT + 1);
