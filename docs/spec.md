@@ -1583,6 +1583,20 @@ not an OSV ecosystem, so formulae go through NVD.
   coverage ended, and a product NVD's CPE dictionary does not know, with no cached CVEs, is
   not asked for CVEs for a week. On one Mac a repeated sweep had spent 11 minutes on NVD
   requests that found nothing (decided 2026-11-08).
+- The products of a target due for a delta share one (decided 2026-12-14): one query without
+  `virtualMatchString` for every CVE modified since the oldest of their caches, 2000 per page,
+  each CVE then going to every product its CPE matches name, as `virtualMatchString` would (for
+  Chrome, Windows Server 2025 and GitLab over 3 days, the same CVEs as their own queries). A
+  page of 2000 is 8 MB, 0.9 MB gzipped. NVD
+  modifies about 1,000 CVEs a day (1,010 in a day, 8,964 in a week, 2026-12-14), so a daily
+  sweep asks once instead of once per product: 75 paced requests, 8 minutes without a key, on
+  one Mac. It is asked only when at least two products are due and the answer takes fewer
+  pages than there are of them, which the first page shows, and only for caches under a week
+  old: one older cache would stretch every page for the rest. Pages are filtered as they
+  arrive. Each product asks for itself as before when the query fails, when the sweep is
+  cancelled, when a record's CPE matches cannot be read (it could name any product), and when
+  the total changes between pages (a CVE modified meanwhile left the window, moving later ones
+  onto pages already read).
 - `history.since` drops advisories both published and last modified before that date (NVD keeps
   a CVE's original published date when it later adds a product); records without either date
   are kept. NVD rarely leaves an old CVE untouched: all 10294 NVD records in one Mac's bundle
