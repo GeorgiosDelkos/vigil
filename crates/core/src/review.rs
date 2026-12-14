@@ -23,6 +23,7 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
+use jiff::SignedDuration;
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
@@ -97,6 +98,10 @@ impl fmt::Display for Decision {
 pub struct Plan {
     /// When the review started.
     pub reviewed: Timestamp,
+    /// When the agent's plan was validated; `None` in plans written before it was kept. With
+    /// `reviewed`, how long the review took, which paces the next one's progress bar.
+    #[serde(default)]
+    pub finished: Option<Timestamp>,
     /// The agent that wrote it.
     pub agent: AgentKind,
     /// The model it ran with, or `None` for the agent's default.
@@ -150,9 +155,12 @@ pub struct PlanItem {
     pub reason: String,
 }
 
-/// What a review is doing, for a progress display.
+/// What a review is doing, for a progress display. The steps come in this order.
 #[derive(Debug, Clone, Copy)]
 pub enum ReviewProgress {
+    /// Reading every target's newest report, the dismissals and the fix history for what is
+    /// open.
+    Listing,
     /// The agent is reviewing `items` items; `attempt` is 2 when it was given its problems.
     Agent {
         /// The agent.
@@ -179,7 +187,50 @@ impl fmt::Display for ReviewProgress {
             Self::Agent { agent, .. } => {
                 write!(f, "{agent} is correcting its plan")
             }
+            Self::Listing => f.write_str("listing what is open"),
         }
+    }
+}
+
+impl ReviewProgress {
+    /// How far into the review it is when this event arrives, in thousandths, for a progress
+    /// bar: listing up to 50, then the agent, from 600 on its second try. Shares as rough as a
+    /// sweep's ([`sweep::Progress::thousandths`]); the agent's is shown as
+    /// [`open_ended`](Self::open_ended), paced by [`expected_duration`].
+    pub fn thousandths(&self) -> usize {
+        match self {
+            Self::Listing => 0,
+            Self::Agent { attempt: 1, .. } => 50,
+            Self::Agent { .. } => 600,
+        }
+    }
+
+    /// Whether the step this event starts has no known length: the agent's run.
+    pub fn open_ended(&self) -> bool {
+        matches!(self, Self::Agent { .. })
+    }
+}
+
+/// When no review has kept how long it took: about what one of 25 items took on 2026-12-14
+/// (1 min 42 s), rounded up.
+const DEFAULT_DURATION: SignedDuration = SignedDuration::from_secs(120);
+
+/// How long the next review is expected to take, for its progress bar: as long as the newest
+/// plan took, from its start to its validation, kept between 20 seconds and 30 minutes, or
+/// [`DEFAULT_DURATION`] without one. A plan says nothing about a review that failed, so a
+/// guess is all it is.
+pub fn expected_duration(data_dir: &DataDir) -> SignedDuration {
+    let took = crate::apply::latest_plan(data_dir)
+        .ok()
+        .flatten()
+        .and_then(|saved| {
+            let plan = saved.plan();
+            plan.finished
+                .map(|finished| finished.duration_since(plan.reviewed))
+        });
+    match took {
+        Some(took) => took.clamp(SignedDuration::from_secs(20), SignedDuration::from_mins(30)),
+        None => DEFAULT_DURATION,
     }
 }
 
@@ -203,6 +254,7 @@ pub fn review(
 ) -> Result<Option<Plan>, ReviewError> {
     let _lock = Lock::acquire(&data_dir.sweeps_dir())?;
     let reviewed = Timestamp::now();
+    progress(ReviewProgress::Listing);
     let open = open_items(data_dir, config)?;
     if open.iter().all(|t| t.items.is_empty()) {
         return Ok(None);
@@ -610,6 +662,7 @@ fn plan(
     }
     Plan {
         reviewed,
+        finished: Some(Timestamp::now()),
         agent,
         model: model.map(|m| m.as_str().to_owned()),
         summary: answer.summary,
@@ -824,6 +877,62 @@ mod tests {
         assert_eq!(keys, [key(1), key(2)]);
         assert_eq!(plan.items[0].name, "curl 8.1.2");
         assert_eq!(plan.with(Decision::Fix).count(), 1);
+    }
+
+    #[test]
+    fn progress_moves_forward_and_marks_the_agent_open_ended() {
+        let agent = |attempt| ReviewProgress::Agent {
+            agent: AgentKind::Claude,
+            attempt,
+            items: 25,
+        };
+        let steps = [ReviewProgress::Listing, agent(1), agent(2)];
+        let at: Vec<usize> = steps.iter().map(ReviewProgress::thousandths).collect();
+        assert_eq!(at, [0, 50, 600]);
+        let open: Vec<bool> = steps.iter().map(ReviewProgress::open_ended).collect();
+        assert_eq!(open, [false, true, true]);
+        assert_eq!(ReviewProgress::Listing.to_string(), "listing what is open");
+        assert_eq!(agent(1).to_string(), "claude is reviewing 25 items");
+    }
+
+    #[test]
+    fn the_next_review_is_expected_to_take_as_long_as_the_last_plan() {
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(home.path().to_owned());
+        assert_eq!(
+            expected_duration(&data_dir),
+            DEFAULT_DURATION,
+            "no review yet"
+        );
+
+        let save = |stamp: &str, took: Option<i64>| {
+            let reviewed: Timestamp = "2026-12-14T11:37:38Z".parse().unwrap();
+            let mut plan = plan(
+                reviewed,
+                AgentKind::Claude,
+                None,
+                validate(&answer(&[]), &[]).unwrap(),
+                Vec::new(),
+            );
+            plan.finished = took.map(|s| reviewed + SignedDuration::from_secs(s));
+            let dir = data_dir.reviews_dir().join(stamp);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("plan.json"), serde_json::to_string(&plan).unwrap()).unwrap();
+        };
+        save("20261214T113738Z", Some(102));
+        assert_eq!(expected_duration(&data_dir), SignedDuration::from_secs(102));
+        save("20261214T120000Z", Some(3));
+        assert_eq!(
+            expected_duration(&data_dir),
+            SignedDuration::from_secs(20),
+            "the newest plan counts, kept to at least 20 seconds"
+        );
+        save("20261214T130000Z", None);
+        assert_eq!(
+            expected_duration(&data_dir),
+            DEFAULT_DURATION,
+            "a plan written before the finish was kept"
+        );
     }
 
     #[test]

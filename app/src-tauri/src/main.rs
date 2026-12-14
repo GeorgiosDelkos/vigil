@@ -196,8 +196,18 @@ enum StatusView {
         step_started: Timestamp,
     },
     Reviewing {
-        started: Timestamp,
+        /// Its current step, one line.
+        step: String,
+        /// How far it is, from 0 to 100, as its steps measure it.
+        percent: usize,
+        /// Whether the agent runs, so the popover moves the bar on from `percent` towards 100
+        /// at the pace `expected_secs` sets, with its own clock.
+        open_ended: bool,
+        /// How long the whole review is expected to take, in seconds.
+        expected_secs: u64,
         stopping: bool,
+        started: Timestamp,
+        step_started: Timestamp,
     },
     Fixing {
         title: String,
@@ -291,7 +301,23 @@ impl StatusView {
                 run,
                 finished,
             },
-            Status::Reviewing { started, stopping } => Self::Reviewing { started, stopping },
+            Status::Reviewing {
+                step,
+                thousandths,
+                open_ended,
+                expected,
+                stopping,
+                started,
+                step_started,
+            } => Self::Reviewing {
+                step,
+                percent: thousandths / 10,
+                open_ended,
+                expected_secs: expected.as_secs().max(1).unsigned_abs(),
+                stopping,
+                started,
+                step_started,
+            },
             // Applying a plan shows as a fix does: one step per run.
             Status::Applying {
                 labels,

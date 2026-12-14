@@ -15,6 +15,7 @@ import {
   type Status,
   type TargetLine,
 } from "./overview.ts";
+import { reviewPercent, type Reviewing } from "./progress.ts";
 import { since } from "./time.ts";
 
 type Sweeping = Extract<Status, { state: "sweeping" }>;
@@ -26,7 +27,7 @@ export type OrbitActions = {
   readonly onTarget: (key: string) => void;
   /** Opens the review's plan. */
   readonly onPlan: () => void;
-  /** Starts a review of what is open. */
+  /** Starts a review of what is open, from the main view's button. */
   readonly onReview: () => void;
   readonly onSweep: () => void;
   readonly onCancel: () => void;
@@ -35,10 +36,14 @@ export type OrbitActions = {
   readonly onError: (error: string) => void;
 };
 
-/** What the spiral shows for this overview. */
-export function sceneOf(overview: Overview): Scene {
+/** What the spiral shows for this overview; a review's progress is `reviewed`, from 0 to 100,
+ * which moves with the clock while its agent runs. */
+export function sceneOf(overview: Overview, reviewed = 0): Scene {
   if (overview.status.state === "sweeping") {
     return { mood: "progress", progress: overview.status.percent / 100 };
+  }
+  if (overview.status.state === "reviewing") {
+    return { mood: "progress", progress: reviewed / 100 };
   }
   if (overview.items.length > 0) {
     return { mood: "findings", lit: overview.items.map(neon) };
@@ -57,6 +62,13 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
   const failed = () => (props.overview.status.state === "failed" ? props.overview.status : null);
   const reviewing = () =>
     props.overview.status.state === "reviewing" ? props.overview.status : null;
+  const reviewed = () => {
+    const r = reviewing();
+    return r === null ? 0 : reviewPercent(r, props.now);
+  };
+  // What a review would look at: what is open, with no plan waiting for the user.
+  const reviewable = () =>
+    !props.overview.busy && props.overview.plan === null && props.overview.items.length > 0;
 
   return (
     <section class="orbit" classList={{ green: clear() }}>
@@ -70,40 +82,56 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
       <div class="orbit-top">
         <b>Vigil</b>
         <span class="orbit-when">
-          <Show when={sweeping()} fallback={swept(props.overview, props.now)}>
-            {(s) => `sweeping ${s().current ?? ""}`}
-          </Show>
+          <Switch fallback={swept(props.overview, props.now)}>
+            <Match when={sweeping()}>{(s) => `sweeping ${s().current ?? ""}`}</Match>
+            <Match when={reviewing()}>reviewing what is open</Match>
+          </Switch>
         </span>
-        <Menu
-          onSettings={props.actions.onSettings}
-          onReview={props.actions.onReview}
-          onError={props.actions.onError}
-        />
+        <Menu onSettings={props.actions.onSettings} onError={props.actions.onError} />
       </div>
       <Show when={failed()}>{(f) => <p class="banner bad">{f().error}</p>}</Show>
       <div class="stage">
-        <Spiral scene={sceneOf(props.overview)} />
+        <Spiral scene={sceneOf(props.overview, reviewed())} />
         <button
           type="button"
           class="centre"
           title="Show details"
           onClick={() => props.actions.onList()}
         >
-          <Centre overview={props.overview} sweeping={sweeping()} />
+          <Centre
+            overview={props.overview}
+            sweeping={sweeping()}
+            reviewing={reviewing()}
+            reviewed={reviewed()}
+          />
           <span class="sr-only">Show details</span>
         </button>
       </div>
       {/* No card for the most urgent finding: the owner decided on 2026-11-11 that the main view
           shows the targets only, and a target's row leads to its findings and their fixes. */}
       <Switch>
-        <Match when={sweeping()}>{(s) => <Progress status={s()} now={props.now} />}</Match>
+        <Match when={sweeping()}>
+          {(s) => (
+            <Progress
+              label="Sweep progress"
+              percent={s().percent}
+              step={s().step}
+              line={`target ${s().position} of ${s().total} · started ${since(s().started, props.now)} ago`}
+            />
+          )}
+        </Match>
         <Match when={reviewing()}>
           {(r) => (
-            <p class="orbit-hint">
-              {r().stopping
-                ? "Stopping the review…"
-                : `Reviewing what is open · started ${since(r().started, props.now)} ago`}
-            </p>
+            <Progress
+              label="Review progress"
+              percent={reviewed()}
+              step={r().step}
+              line={
+                r().stopping
+                  ? "Stopping the review…"
+                  : `${r().step} · started ${since(r().started, props.now)} ago`
+              }
+            />
           )}
         </Match>
         <Match when={!props.overview.busy && props.overview.plan}>
@@ -125,6 +153,27 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
               </span>
             </button>
           )}
+        </Match>
+        <Match when={reviewable()}>
+          <button
+            type="button"
+            class="recent glass review"
+            onClick={() => props.actions.onReview()}
+          >
+            <span class="glow" style={{ "--c": "var(--n-violet)" }} />
+            <span>
+              <b>Review what is open</b>
+              <small>
+                {props.overview.items.length === 1
+                  ? "1 item"
+                  : `${props.overview.items.length} items`}{" "}
+                · the agent plans what to fix, dismiss or leave
+              </small>
+            </span>
+            <span class="go" aria-hidden="true">
+              ›
+            </span>
+          </button>
         </Match>
         <Match when={clear()}>
           <button type="button" class="recent glass" onClick={() => props.actions.onList()}>
@@ -160,10 +209,22 @@ function swept(overview: Overview, now: Date): string {
   return overview.last_swept === null ? "" : `swept ${since(overview.last_swept, now)} ago`;
 }
 
-function Centre(props: { overview: Overview; sweeping: Sweeping | null }) {
+function Centre(props: {
+  overview: Overview;
+  sweeping: Sweeping | null;
+  reviewing: Reviewing | null;
+  reviewed: number;
+}) {
   const o = () => props.overview;
   return (
     <Switch>
+      <Match when={props.reviewing}>
+        <span class="n percent">
+          {props.reviewed}
+          <small>%</small>
+        </span>
+        <span class="l">reviewing</span>
+      </Match>
       <Match when={props.sweeping}>
         {(s) => (
           <>
@@ -206,24 +267,22 @@ function Centre(props: { overview: Overview; sweeping: Sweeping | null }) {
   );
 }
 
-function Progress(props: { status: Sweeping; now: Date }) {
+/** A sweep's or a review's bar under the vortex, with one line on where it is. */
+function Progress(props: { label: string; percent: number; step: string; line: string }) {
   return (
     <div class="progress">
       <div
         class="neon-bar"
         role="progressbar"
-        aria-label="Sweep progress"
+        aria-label={props.label}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={props.status.percent}
-        aria-valuetext={`${props.status.percent}%, ${props.status.step}`}
+        aria-valuenow={props.percent}
+        aria-valuetext={`${props.percent}%, ${props.step}`}
       >
-        <i style={{ width: `${props.status.percent}%` }} />
+        <i style={{ width: `${props.percent}%` }} />
       </div>
-      <p>
-        target {props.status.position} of {props.status.total} · started{" "}
-        {since(props.status.started, props.now)} ago
-      </p>
+      <p>{props.line}</p>
     </div>
   );
 }

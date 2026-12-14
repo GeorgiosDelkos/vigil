@@ -49,7 +49,21 @@ export type Status =
       readonly step_started: string;
     }
   /** The agent is reviewing what is open, to plan what to fix. */
-  | { readonly state: "reviewing"; readonly started: string; readonly stopping: boolean }
+  | {
+      readonly state: "reviewing";
+      /** Its current step, one line: "claude is reviewing 25 items". */
+      readonly step: string;
+      /** How far its steps put it, from 0 to 100. */
+      readonly percent: number;
+      /** Whether the agent runs, so the bar moves on at the pace `expected_secs` sets
+       * (`reviewPercent`). */
+      readonly open_ended: boolean;
+      /** How long the whole review is expected to take, in seconds: as long as the last. */
+      readonly expected_secs: number;
+      readonly stopping: boolean;
+      readonly started: string;
+      readonly step_started: string;
+    }
   | FixedStatus
   /** What failed and why, one line as Rust words it: "Last sweep: ..." or "Last fix: ...". */
   | { readonly state: "failed"; readonly error: string };
