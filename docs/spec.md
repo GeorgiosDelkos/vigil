@@ -1425,7 +1425,9 @@ Built in step 9a (2026-11-06):
   unreadable file is never "All clear" (decided 2026-11-12): the headline reads "Not fully
   checked" when nothing is open, its row says "not fully checked", its screen's subtitle names
   what was not checked ("132 components checked · swept 1 h ago · not fully checked: pipx"),
-  and the main view's vortex is not green. No box at the top says it again (the owner's
+  and the main view's vortex is not green. Nor is a Mac with a target never swept (2026-12-14):
+  the headline reads "Not fully swept" and the target's row "not swept yet", as the HTML
+  report says how many were not swept. No box at the top says it again (the owner's
   decision, 2026-11-13, replacing the amber banner of 2026-11-12); the HTML report still lists
   it under "Not fully checked". A failure never hides an open critical or high (the
   owner's rule, clarified 2026-11-11): the icon stays red or orange, and the tooltip ("Vigil:

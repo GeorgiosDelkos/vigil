@@ -290,6 +290,7 @@ pub enum TargetKind {
 /// The popover's content for the targets' latest findings.
 pub fn popover_view(latest: Vec<Latest>) -> PopoverView {
     let last_swept = latest.iter().filter_map(|t| t.swept).max();
+    let unswept = latest.iter().any(|t| t.swept.is_none());
     let dismissed = latest.iter().map(|t| t.dismissed).sum();
     let mut targets = Vec::new();
     let mut fixed = Vec::new();
@@ -337,10 +338,13 @@ pub fn popover_view(latest: Vec<Latest>) -> PopoverView {
         counts: Counts::of(&all),
         headline: if clear && warning.is_some() {
             "Not fully checked".to_owned()
+        } else if clear && unswept {
+            // A target never swept is unknown, as what a failed source would find is.
+            "Not fully swept".to_owned()
         } else {
             headline(needs_you, all.len(), reported.len(), last_swept)
         },
-        all_clear: clear && warning.is_none(),
+        all_clear: clear && warning.is_none() && !unswept,
         warning,
         first_sweep_hint: last_swept
             .is_none()
@@ -1298,6 +1302,12 @@ mod tests {
         assert_eq!(view.target_count, "0 targets");
         let swept = popover_view(vec![target("mac", Some(1), Vec::new(), 0)]);
         assert!(swept.all_clear);
+        let partly = popover_view(vec![
+            target("mac", Some(1), Vec::new(), 0),
+            target("o/r", None, Vec::new(), 0),
+        ]);
+        assert!(!partly.all_clear, "a target was never swept");
+        assert_eq!(partly.headline, "Not fully swept");
         assert_eq!(swept.first_sweep_hint, None);
         assert_eq!(swept.target_count, "1 target");
         let open = popover_view(vec![target(

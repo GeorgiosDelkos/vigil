@@ -215,7 +215,7 @@ function Overview(props: {
           Open config.toml
         </button>
         <button type="button" class="foot-btn" disabled={props.looking} onClick={props.onLook}>
-          <span class={props.looking ? "spin" : "still"}>
+          <span class={props.looking ? "turning" : "still"}>
             <Icon name="sweep" />
           </span>
           {props.looking ? "Looking…" : "Look again"}
