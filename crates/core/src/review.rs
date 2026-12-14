@@ -55,6 +55,8 @@ use crate::sweep;
 use crate::sweep::Lock;
 use crate::sweep::SweepError;
 use crate::sweep::plain;
+use crate::usage::Job;
+use crate::usage::Ledger;
 
 /// The one file the review agent writes in its bundle.
 const DECISIONS: &str = "decisions.json";
@@ -281,6 +283,7 @@ pub fn review(
     write(bundle.join("items.json"), &input)?;
 
     let run = Run {
+        data_dir,
         dir: &dir,
         agent,
         located: &located,
@@ -445,6 +448,7 @@ struct Decided {
 /// Where and how the review agent runs.
 #[derive(Clone, Copy)]
 struct Run<'a> {
+    data_dir: &'a DataDir,
     /// The review folder.
     dir: &'a Path,
     agent: AgentKind,
@@ -460,6 +464,7 @@ fn judge(
     progress: &mut dyn FnMut(ReviewProgress),
 ) -> Result<Decided, ReviewError> {
     let Run {
+        data_dir,
         dir,
         agent,
         located,
@@ -479,7 +484,12 @@ fn judge(
         });
         let log = dir.join(format!("agent-{attempt}.log"));
         let command = agent.restricted_command(located, &bundle, &prompt, DECISIONS)?;
-        let status = match agent.run(&command, &log, cancel) {
+        let ledger = Ledger {
+            data_dir,
+            job: Job::Review,
+            target: "all",
+        };
+        let status = match agent.run(&command, &log, cancel, &ledger) {
             Err(AgentError::Cancelled { .. }) => return Err(ReviewError::Cancelled),
             run => run?,
         };

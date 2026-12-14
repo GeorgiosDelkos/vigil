@@ -76,6 +76,8 @@ use crate::server;
 use crate::sweep;
 use crate::sweep::Lock;
 use crate::sweep::SweepError;
+use crate::usage::Job;
+use crate::usage::Ledger;
 
 /// Ends the heredoc that carries a command to a server's `sh`. Quoted, so this Mac's shell
 /// expands nothing in the command; a confirmed command is one line, and one that is exactly
@@ -664,7 +666,12 @@ pub fn run_fix(
         dir: dir.clone(),
         keys: vec![finding.key],
     });
-    let ran = run_agent(&plan.setup, &dir, cancel);
+    let ledger = Ledger {
+        data_dir,
+        job: Job::Fix,
+        target: &finding.target,
+    };
+    let ran = run_agent(&plan.setup, &dir, cancel, &ledger);
     progress(FixProgress::Recording);
     let repo = finding.target.strip_prefix("github:");
     let (mut outcome, mut summary, mut pull_request) = match ran
@@ -801,12 +808,15 @@ struct Ran {
 /// Runs `setup`'s agent with full access in `dir`, with the one-line prompt pointing at
 /// `PROMPT.md` there, until it exits or `cancel` stops it. A repository fix's agent gets
 /// [`repo::ENV`], with git hooks and package lifecycle scripts off.
-fn run_agent(setup: &Setup, dir: &Path, cancel: &Cancel) -> Ran {
+fn run_agent(setup: &Setup, dir: &Path, cancel: &Cancel, ledger: &Ledger<'_>) -> Ran {
     let mut command = setup.agent.fix_command(&setup.located, dir, PROMPT_LINE);
     if matches!(setup.place, Place::Repo(_)) {
         command.envs(repo::ENV);
     }
-    match setup.agent.run(&command, &dir.join(AGENT_LOG), cancel) {
+    match setup
+        .agent
+        .run(&command, &dir.join(AGENT_LOG), cancel, ledger)
+    {
         Ok(status) => Ran {
             exit_code: status.code(),
             stopped: None,
@@ -1162,7 +1172,12 @@ pub fn run_fix_all(
         dir: dir.clone(),
         keys: plan.items.iter().map(FixAllItem::key).collect(),
     });
-    let ran = run_agent(&plan.setup, &dir, cancel);
+    let ledger = Ledger {
+        data_dir,
+        job: Job::FixAll,
+        target: &plan.target,
+    };
+    let ran = run_agent(&plan.setup, &dir, cancel, &ledger);
     progress(FixProgress::Recording);
     let mut results = read_results(&dir.join(RESULTS_FILE));
     let finished = Timestamp::now();

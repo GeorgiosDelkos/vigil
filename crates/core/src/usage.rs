@@ -1,0 +1,399 @@
+//! What agent runs cost, as the agent reports it, kept one line per run in
+//! `state/usage.jsonl` so it outlives sweep retention and fix folders (spec, "Agent usage").
+//!
+//! Only Claude Code reports it for now: run with `--output-format json`, its whole stdout is one
+//! JSON object with the final message in `result` and the tokens and cost beside it. Its text
+//! mode prints only that final message too, so taking `result` back out keeps the log as it
+//! was. The other CLIs' JSON modes stream events instead of their readable progress; they are
+//! not switched.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::io::Write;
+use std::path::Path;
+
+use jiff::SignedDuration;
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::agent::AgentKind;
+use crate::paths;
+use crate::paths::DataDir;
+
+/// The ledger's name in the state folder.
+const LEDGER: &str = "usage.jsonl";
+
+/// The most of an agent log read for its result: 16 MiB. Arbitrary, far above a final message;
+/// a longer log keeps its text and records nothing.
+const LOG_LIMIT: u64 = 16 << 20;
+
+/// Which job an agent run was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Job {
+    /// A sweep of one target.
+    Sweep,
+    /// A review of every open item.
+    Review,
+    /// A fix of one item.
+    Fix,
+    /// A Fix all of one target.
+    FixAll,
+}
+
+impl Job {
+    /// The name the ledger and `vigil usage` give it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sweep => "sweep",
+            Self::Review => "review",
+            Self::Fix => "fix",
+            Self::FixAll => "fix_all",
+        }
+    }
+}
+
+/// Where a run's usage is recorded, and for what.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ledger<'a> {
+    pub(crate) data_dir: &'a DataDir,
+    pub(crate) job: Job,
+    /// `mac`, `github:owner/name`, `server:name`, or `all` for a review.
+    pub(crate) target: &'a str,
+}
+
+/// Tokens and cost of one model in one run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    /// Input tokens read neither from nor into the prompt cache.
+    pub input: u64,
+    /// Output tokens, thinking included.
+    pub output: u64,
+    /// Input tokens read from the prompt cache.
+    pub cache_read: u64,
+    /// Input tokens written to the prompt cache.
+    pub cache_write: u64,
+    /// The cost the agent computed, in US dollars, at list price.
+    pub cost_usd: f64,
+}
+
+impl ModelUsage {
+    fn add(&mut self, other: &Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.cost_usd += other.cost_usd;
+    }
+}
+
+/// One ledger line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    /// When the run ended.
+    pub at: Timestamp,
+    /// What it was for.
+    pub job: Job,
+    /// See [`Ledger::target`].
+    pub target: String,
+    /// The agent CLI.
+    pub agent: String,
+    /// Model turns.
+    pub turns: u64,
+    /// How long it ran, in milliseconds.
+    pub duration_ms: u64,
+    /// Whether the agent reported an error.
+    pub error: bool,
+    /// Usage by model id.
+    pub models: BTreeMap<String, ModelUsage>,
+}
+
+/// The part of Claude Code's `--output-format json` result read here (Claude Code 2.1.346).
+#[derive(Debug, Deserialize)]
+struct ClaudeResult {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    num_turns: u64,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default, rename = "modelUsage")]
+    model_usage: BTreeMap<String, ClaudeModelUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeModelUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    #[serde(default, rename = "costUSD")]
+    cost_usd: f64,
+}
+
+/// After a Claude Code run: finds its JSON result in `log`, puts the final message back in its
+/// place so the log reads as in text mode, and records the usage in `ledger`. Best effort: a
+/// log without a result (the run was stopped, or a stand-in agent wrote text) stays as it is,
+/// and a ledger that cannot be written loses that run's line, not the run.
+pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
+    let Ok(bytes) = paths::read_capped(log, LOG_LIMIT) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let Some((at, result)) = text.lines().enumerate().find_map(|(i, line)| {
+        let result: ClaudeResult = serde_json::from_str(line).ok()?;
+        (result.kind == "result").then_some((i, result))
+    }) else {
+        return;
+    };
+    let mut readable: Vec<&str> = text.lines().collect();
+    let message = result.result.as_deref().unwrap_or_default();
+    readable[at] = message;
+    let mut readable = readable.join("\n");
+    readable.push('\n');
+    drop(paths::replace_file(log, &readable));
+
+    let models = result
+        .model_usage
+        .into_iter()
+        .map(|(model, u)| {
+            let usage = ModelUsage {
+                input: u.input_tokens,
+                output: u.output_tokens,
+                cache_read: u.cache_read_input_tokens,
+                cache_write: u.cache_creation_input_tokens,
+                cost_usd: u.cost_usd,
+            };
+            (model, usage)
+        })
+        .collect();
+    let entry = Entry {
+        at: Timestamp::now(),
+        job: ledger.job,
+        target: ledger.target.to_owned(),
+        agent: AgentKind::Claude.to_string(),
+        turns: result.num_turns,
+        duration_ms: result.duration_ms,
+        error: result.is_error,
+        models,
+    };
+    drop(append(ledger.data_dir, &entry));
+}
+
+/// Appends `entry` to the ledger in one write, so lines from the app and the CLI at once do not
+/// interleave.
+fn append(data_dir: &DataDir, entry: &Entry) -> io::Result<()> {
+    let dir = data_dir.state_dir();
+    fs::create_dir_all(&dir)?;
+    let mut line = serde_json::to_string(entry).map_err(io::Error::other)?;
+    line.push('\n');
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(LEDGER))?
+        .write_all(line.as_bytes())
+}
+
+/// The ledger's runs from `since` on, summed by job and model.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Summary {
+    /// Runs counted.
+    pub runs: usize,
+    /// Each job's runs and usage by model.
+    pub jobs: BTreeMap<Job, JobUsage>,
+    /// Lines that could not be read.
+    pub unreadable: usize,
+}
+
+/// One job's part of a [`Summary`].
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct JobUsage {
+    /// Runs of it.
+    pub runs: usize,
+    /// Usage by model id.
+    pub models: BTreeMap<String, ModelUsage>,
+}
+
+/// Sums the ledger's runs of the last `days` days. No ledger is no runs.
+///
+/// # Errors
+///
+/// Fails when the ledger exists but cannot be read.
+pub fn summary(data_dir: &DataDir, days: u16) -> io::Result<Summary> {
+    let since = Timestamp::now() - SignedDuration::from_hours(24 * i64::from(days));
+    summary_since(data_dir, since)
+}
+
+/// Sums the ledger's runs that ended at `since` or later.
+fn summary_since(data_dir: &DataDir, since: Timestamp) -> io::Result<Summary> {
+    let text = match fs::read_to_string(data_dir.state_dir().join(LEDGER)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut summary = Summary::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+            summary.unreadable += 1;
+            continue;
+        };
+        if entry.at < since {
+            continue;
+        }
+        summary.runs += 1;
+        let job = summary.jobs.entry(entry.job).or_default();
+        job.runs += 1;
+        for (model, usage) in &entry.models {
+            job.models.entry(model.clone()).or_default().add(usage);
+        }
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn ledger(data_dir: &DataDir) -> Ledger<'_> {
+        Ledger {
+            data_dir,
+            job: Job::Sweep,
+            target: "mac",
+        }
+    }
+
+    fn result(message: &str) -> String {
+        json!({
+            "type": "result", "subtype": "success", "is_error": false, "num_turns": 7,
+            "duration_ms": 1200, "result": message, "total_cost_usd": 0.5,
+            "credential_expires_at": "2026-12-26T20:37:42.539Z",
+            "modelUsage": {"claude-opus-5-5": {
+                "inputTokens": 10, "outputTokens": 200, "cacheReadInputTokens": 3000,
+                "cacheCreationInputTokens": 400, "costUSD": 0.5, "contextWindow": 1_000_000
+            }}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_result_becomes_the_message_and_a_ledger_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent-1.log");
+        let stderr = "warning: something on stderr";
+        fs::write(
+            &log,
+            format!("{stderr}\n{}\n", result("Wrote findings.json.\nDone.")),
+        )
+        .unwrap();
+
+        take_claude_result(&log, &ledger(&data_dir));
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("{stderr}\nWrote findings.json.\nDone.\n")
+        );
+        let ledger = fs::read_to_string(data_dir.state_dir().join(LEDGER)).unwrap();
+        assert!(
+            !ledger.contains("credential"),
+            "only the usage is kept: {ledger}"
+        );
+        let entry: Entry = serde_json::from_str(ledger.trim()).unwrap();
+        assert_eq!((entry.job, entry.target.as_str()), (Job::Sweep, "mac"));
+        assert_eq!(
+            (entry.turns, entry.duration_ms, entry.error),
+            (7, 1200, false)
+        );
+        assert_eq!(entry.agent, "claude");
+        assert_eq!(
+            entry.models["claude-opus-5-5"],
+            ModelUsage {
+                input: 10,
+                output: 200,
+                cache_read: 3000,
+                cache_write: 400,
+                cost_usd: 0.5,
+            }
+        );
+    }
+
+    #[test]
+    fn a_log_without_a_result_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent.log");
+        for text in ["plain text\n", "{\"type\": \"system\"}\n", ""] {
+            fs::write(&log, text).unwrap();
+            take_claude_result(&log, &ledger(&data_dir));
+            assert_eq!(fs::read_to_string(&log).unwrap(), text);
+        }
+        take_claude_result(&tmp.path().join("missing.log"), &ledger(&data_dir));
+        assert!(!data_dir.state_dir().join(LEDGER).exists());
+    }
+
+    #[test]
+    fn the_summary_sums_runs_since_a_time_by_job_and_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let usage = |output| ModelUsage {
+            output,
+            cost_usd: 1.0,
+            ..ModelUsage::default()
+        };
+        let entry = |at: &str, job, output| Entry {
+            at: at.parse().unwrap(),
+            job,
+            target: "mac".to_owned(),
+            agent: "claude".to_owned(),
+            turns: 1,
+            duration_ms: 1,
+            error: false,
+            models: BTreeMap::from([("m".to_owned(), usage(output))]),
+        };
+        assert_eq!(
+            summary_since(&data_dir, Timestamp::UNIX_EPOCH).unwrap(),
+            Summary::default(),
+            "no ledger is no runs"
+        );
+        for e in [
+            entry("2026-01-01T00:00:00Z", Job::Sweep, 1),
+            entry("2026-02-01T00:00:00Z", Job::Sweep, 2),
+            entry("2026-02-01T00:00:00Z", Job::Sweep, 3),
+            entry("2026-02-02T00:00:00Z", Job::Review, 4),
+        ] {
+            append(&data_dir, &e).unwrap();
+        }
+        let path = data_dir.state_dir().join(LEDGER);
+        let mut ledger = fs::read_to_string(&path).unwrap();
+        ledger.push_str("not json\n\n");
+        fs::write(&path, ledger).unwrap();
+
+        let sum = summary_since(&data_dir, "2026-02-01T00:00:00Z".parse().unwrap()).unwrap();
+        assert_eq!((sum.runs, sum.unreadable), (3, 1));
+        let sweep = &sum.jobs[&Job::Sweep];
+        assert_eq!(sweep.runs, 2);
+        assert_eq!(
+            sweep.models["m"],
+            ModelUsage {
+                output: 5,
+                cost_usd: 2.0,
+                ..ModelUsage::default()
+            }
+        );
+        assert_eq!(sum.jobs[&Job::Review].models["m"].output, 4);
+    }
+}

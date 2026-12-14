@@ -84,6 +84,8 @@ use crate::server;
 use crate::unchecked;
 use crate::unchecked::OsvUnchecked;
 use crate::unchecked::Unchecked;
+use crate::usage::Job;
+use crate::usage::Ledger;
 
 /// How often [`Lock::acquire`] tries, and how long it waits between tries. Arbitrary: 100 ms in
 /// all is far longer than starting a process takes, and nothing a user would notice.
@@ -764,7 +766,7 @@ impl Shared<'_> {
         };
         let known = bundle::write(&dir.join("bundle"), &contents, self.sources.kev)?;
 
-        let judged = self.judge(&dir, &known, progress);
+        let judged = self.judge(&dir, &collected.target, &known, progress);
         // A cancelled agent fails its run; that is no verdict to record.
         self.sources.cancel.check()?;
         let (verdict, failure) = match judged {
@@ -892,6 +894,7 @@ impl Shared<'_> {
     fn judge(
         &self,
         dir: &Path,
+        target: &str,
         known: &Known,
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<Verdict, String> {
@@ -912,7 +915,16 @@ impl Shared<'_> {
                 .sweep_command(self.located, &bundle, &prompt)
                 .map_err(|e| error_chain(&e))?;
             let status = agent
-                .run(&command, &log, self.sources.cancel)
+                .run(
+                    &command,
+                    &log,
+                    self.sources.cancel,
+                    &Ledger {
+                        data_dir: self.data_dir,
+                        job: Job::Sweep,
+                        target,
+                    },
+                )
                 .map_err(|e| error_chain(&e))?;
             let (problems, previous) = match findings::read(&findings_path) {
                 Ok(text) => match findings::validate(&text, known) {

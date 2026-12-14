@@ -48,6 +48,8 @@ use crate::login_shell;
 use crate::login_shell::END_MARK;
 use crate::login_shell::PATH_MARK;
 use crate::paths;
+use crate::usage;
+use crate::usage::Ledger;
 
 /// The one line every agent is given; the real instructions are in the bundle's `PROMPT.md`.
 pub(crate) const PROMPT_LINE: &str =
@@ -453,6 +455,7 @@ impl AgentKind {
         match self {
             Self::Claude => {
                 command.args(["-p", prompt, "--permission-mode", "bypassPermissions"]);
+                command.args(CLAUDE_JSON);
             }
             Self::Grok => {
                 command.args([
@@ -501,7 +504,8 @@ impl AgentKind {
     /// and stderr in `log`, and waits for it. It runs under the `cancel` module's watchdog, so
     /// it stops when this process ends, and `cancel` stops it and everything it started.
     /// Returns its exit status: what a failure means depends on whether it wrote its result
-    /// file, which is the caller's to check. There is no time limit: an agent can take many
+    /// file, which is the caller's to check. A Claude Code run's usage goes to `ledger`, and its
+    /// log is left as text (`usage::take_claude_result`). There is no time limit: an agent can take many
     /// minutes, and the user chose to let it run.
     ///
     /// # Errors
@@ -513,6 +517,7 @@ impl AgentKind {
         command: &Command,
         log: &Path,
         cancel: &Cancel,
+        ledger: &Ledger<'_>,
     ) -> Result<ExitStatus, AgentError> {
         // The watchdog shell always starts, so a binary that has gone is caught here; the
         // binary is the login shell's absolute path.
@@ -538,13 +543,18 @@ impl AgentKind {
                 source,
             })?;
         match cancel::watch(child, cancel) {
-            Ok(Ended::Exited(status)) => match cancel::not_run(status, &log_head(log)) {
-                Some(reason) => Err(AgentError::Start {
-                    agent: self,
-                    source: io::Error::other(reason),
-                }),
-                None => Ok(status),
-            },
+            Ok(Ended::Exited(status)) => {
+                if let Some(reason) = cancel::not_run(status, &log_head(log)) {
+                    return Err(AgentError::Start {
+                        agent: self,
+                        source: io::Error::other(reason),
+                    });
+                }
+                if self == Self::Claude {
+                    usage::take_claude_result(log, ledger);
+                }
+                Ok(status)
+            }
             Ok(Ended::Cancelled) => Err(AgentError::Cancelled { agent: self }),
             Err(source) => Err(AgentError::Watch {
                 agent: self,
@@ -587,6 +597,9 @@ fn set_up(command: &mut Command, located: &Located, dir: &Path) {
     command.env("HOMEBREW_FORBID_PACKAGES_FROM_PATHS", "1");
 }
 
+/// Claude Code's output as one JSON result with the tokens and cost, which `usage` reads.
+const CLAUDE_JSON: [&str; 2] = ["--output-format", "json"];
+
 /// Claude Code: reads anywhere but [`CREDENTIAL_PATHS`], writes only `findings.json`, and has no
 /// other tool. `--setting-sources ""` loads none of the user's, project or local settings, so
 /// their allow rules, hooks and plugins do not apply; `--tools` leaves only the file tools (no
@@ -597,6 +610,7 @@ fn set_up(command: &mut Command, located: &Located, dir: &Path) {
 /// `~/.claude/settings.json` (an `env` block for Bedrock, an `apiKeyHelper`) do not reach sweeps.
 fn claude_sweep_args(command: &mut Command, prompt: &str, output: &str) {
     command.args(["-p", prompt, "--permission-mode", "dontAsk"]);
+    command.args(CLAUDE_JSON);
     command.args(["--setting-sources", "", "--strict-mcp-config"]);
     // `Write` creates `findings.json`; `Edit` rules govern it too.
     command.args(["--tools", "Read,Glob,Grep,Edit,Write"]);
@@ -812,6 +826,16 @@ pub enum AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::DataDir;
+    use crate::usage::Job;
+
+    fn test_ledger(data_dir: &DataDir) -> Ledger<'_> {
+        Ledger {
+            data_dir,
+            job: Job::Sweep,
+            target: "mac",
+        }
+    }
 
     const ALL: [AgentKind; 5] = [
         AgentKind::Claude,
@@ -900,7 +924,14 @@ mod tests {
         let expected: [(AgentKind, &[&str]); 5] = [
             (
                 AgentKind::Claude,
-                &["-p", "P", "--permission-mode", "bypassPermissions"],
+                &[
+                    "-p",
+                    "P",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--output-format",
+                    "json",
+                ],
             ),
             (
                 AgentKind::Grok,
@@ -970,6 +1001,8 @@ mod tests {
             "P",
             "--permission-mode",
             "dontAsk",
+            "--output-format",
+            "json",
             "--setting-sources",
             "",
             "--strict-mcp-config",
@@ -1375,13 +1408,15 @@ mod tests {
              echo \"MANIFEST=${CARGO_MANIFEST_DIR-unset}\"",
         );
         let log = tmp.path().join("agent.log");
+        let data_dir = DataDir::new(tmp.path());
+        let ledger = test_ledger(&data_dir);
         let sweep = |binary: &Path| {
             AgentKind::Gemini
                 .sweep_command(&Located::at(binary), tmp.path(), "P")
                 .unwrap()
         };
         AgentKind::Gemini
-            .run(&sweep(&ok), &log, &Cancel::new())
+            .run(&sweep(&ok), &log, &Cancel::new(), &ledger)
             .unwrap();
         let text = fs::read_to_string(&log).unwrap();
         let bundle = tmp.path().canonicalize().unwrap();
@@ -1396,15 +1431,46 @@ mod tests {
 
         let fail = script(tmp.path(), "fail", "exit 3");
         let status = AgentKind::Gemini
-            .run(&sweep(&fail), &log, &Cancel::new())
+            .run(&sweep(&fail), &log, &Cancel::new(), &ledger)
             .unwrap();
         assert_eq!(status.code(), Some(3));
 
         let missing = tmp.path().join("missing");
         let err = AgentKind::Gemini
-            .run(&sweep(&missing), &log, &Cancel::new())
+            .run(&sweep(&missing), &log, &Cancel::new(), &ledger)
             .unwrap_err();
         assert!(matches!(err, AgentError::Start { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_claude_run_records_its_usage_and_keeps_its_log_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = r#"{"type":"result","result":"Fixed it.","num_turns":2,"modelUsage":{"m":{"outputTokens":5}}}"#;
+        let agent = script(tmp.path(), "agent", &format!("echo '{result}'"));
+        let data_dir = DataDir::new(tmp.path().join("data"));
+        let log = tmp.path().join("agent.log");
+        for kind in [AgentKind::Gemini, AgentKind::Claude] {
+            kind.run(
+                &kind.fix_command(&Located::at(&agent), tmp.path(), "P"),
+                &log,
+                &Cancel::new(),
+                &test_ledger(&data_dir),
+            )
+            .unwrap();
+            let text = fs::read_to_string(&log).unwrap();
+            let ledger = data_dir.state_dir().join("usage.jsonl");
+            if kind == AgentKind::Claude {
+                assert_eq!(text, "Fixed it.\n");
+                assert!(
+                    fs::read_to_string(ledger)
+                        .unwrap()
+                        .contains(r#""output":5"#)
+                );
+            } else {
+                assert_eq!(text.trim(), result, "only Claude Code's output is read");
+                assert!(!ledger.exists());
+            }
+        }
     }
 
     #[test]
@@ -1423,6 +1489,7 @@ mod tests {
                 &AgentKind::Claude.fix_command(&Located::at(&swap), tmp.path(), "P"),
                 &tmp.path().join("agent.log"),
                 &Cancel::new(),
+                &test_ledger(&DataDir::new(tmp.path())),
             )
             .unwrap();
         assert_eq!(status.code(), Some(0), "it ran, and the run returned");

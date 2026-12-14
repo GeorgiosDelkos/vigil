@@ -75,7 +75,7 @@ Core modules (one concept each):
   prompts/{sweep,sweep-github,sweep-server,fix,fix-all,review}.md
   prompts/<name>.default.md (the built-in prompt when it last differed from a copy the user edited)
   feeds/osv/<id>.json, feeds/nvd/<product>.json
-  state/.lock, state/dismissals.json, state/fixes.jsonl
+  state/.lock, state/dismissals.json, state/fixes.jsonl, state/usage.jsonl
   sweeps/.lock
   fixes/<utc-timestamp>-<key>/{PROMPT.md, fix.json, result.schema.json, agent.log, result.json}
   fixes/<utc-timestamp>-all/{PROMPT.md, fixes.json, result.schema.json, agent.log, results.jsonl}
@@ -1363,6 +1363,23 @@ started from, an edit of the current version looks the same as an edit of an old
 handled: a fix run does not update `fix.md` itself, the next sweep does; and an edit saved in
 the instant between the check and the rename is replaced.
 
+### Agent usage (decided 2026-12-14)
+
+To measure what each job costs before cutting it further, Claude Code runs (sweep, review,
+fix, Fix all) pass `--output-format json`: stdout is one JSON object with the final message in
+`result` and the run's tokens and cost per model in `modelUsage`. Its text mode prints only
+that final message too, so once the run exits Vigil puts `result` back in its place in the
+log, which reads as before, and appends one line to `state/usage.jsonl`: `at`, `job`
+(`sweep`, `review`, `fix`, `fix_all`), `target` (`all` for a review), `agent`, `turns`,
+`duration_ms`, `error`, and per model `input`, `output`, `cache_read`, `cache_write` and
+`cost_usd` (Claude Code's own list-price figure). Nothing else of the result is kept (it also
+carries a credential expiry and a session id). It is best effort: a log with no result line
+(a stopped run) is left as it is, and a ledger that cannot be written loses that line, never
+the run. The ledger is not pruned: a line is about 300 bytes. Codex, Gemini CLI, Grok and
+opencode stay in text mode, since their JSON modes replace the readable progress with an
+event stream; their runs are not counted. `vigil usage [--days 30] [--json]` sums the ledger
+by job and model.
+
 ### Bundle and findings (decided 2026-11-05)
 
 Each target's bundle folder holds:
@@ -1791,8 +1808,8 @@ The owner's decisions, and why:
 `vigil sweep [--target <id>]`, `findings [--json]`, `report [--open]`,
 `dismiss <key> --reason <text>`, `undismiss <key>`, `fix <key> [--yes]` (shows the fix and
 asks to confirm), `fix all <target> [--yes]` (every fixable item of a target in one run;
-see "Fix all"), `review [--json]` and `apply [--skip <key>]... [--yes]` (see "Review"). Same core, same
-files.
+see "Fix all"), `review [--json]` and `apply [--skip <key>]... [--yes]` (see "Review"), and
+`usage [--days <n>] [--json]` (see "Agent usage"). Same core, same files.
 
 - `sweep --target` takes a report name (`mac`, `github:<owner>/<name>`, `server:<name>`) of a
   configured target and sweeps only it; an unknown name fails before anything runs.
