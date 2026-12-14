@@ -272,6 +272,20 @@ fn chromium_profile(
     Ok(extensions)
 }
 
+/// The path naming the file or folder `name` in `folder`. A name that is not one file name
+/// (a `/` or `..` from a hand-edited record) is shown quoted instead of joined, so an
+/// extension's id cannot name another path, such as an app's.
+fn named(folder: &Path, name: &str) -> String {
+    let one = Path::new(name)
+        .components()
+        .eq([std::path::Component::Normal(name.as_ref())]);
+    if one {
+        text(&folder.join(name))
+    } else {
+        format!("{}/{name:?}", text(folder))
+    }
+}
+
 fn chromium_extension(
     browser: &'static str,
     profile: &Path,
@@ -314,7 +328,7 @@ fn chromium_extension(
         );
     }
     BrowserExtension {
-        path: text(&extensions.join(&id)),
+        path: named(&extensions, &id),
         kind: "browser_extension",
         browser,
         profile: profile_name.to_owned(),
@@ -434,14 +448,17 @@ fn firefox_profile(profile: &Path) -> Result<Vec<BrowserExtension>, InventoryErr
         })
         .filter_map(|addon| {
             let id = addon.id?;
-            let path = profile.join("extensions").join(format!("{id}.xpi"));
-            let loaded_from = addon.path.filter(|kept| Path::new(kept) != path);
+            let folder = profile.join("extensions");
+            let file = format!("{id}.xpi");
+            let loaded_from = addon
+                .path
+                .filter(|kept| Path::new(kept) != folder.join(&file));
             let (permissions, hosts) = match addon.user_permissions {
                 Some(granted) => (granted.permissions, granted.origins),
                 None => (Vec::new(), Vec::new()),
             };
             Some(BrowserExtension {
-                path: text(&path),
+                path: named(&folder, &file),
                 kind: "browser_extension",
                 browser: "Firefox",
                 profile: profile_name.clone(),
@@ -642,6 +659,24 @@ pub(super) mod tests {
         assert_eq!(found[1]["source"], "unpacked");
         assert_eq!(found[1]["enabled"], false);
         assert_eq!(found[1]["from_store"], Value::Null);
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_file_name_names_no_other_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("Google/Chrome/Default");
+        chromium(
+            &profile,
+            &json!({"../../x": {"location": 1, "path": "x/1"}}),
+        );
+        let firefox = tmp.path().join("Firefox/Profiles/p");
+        let addons = json!({"addons": [{"id": "../y", "type": "extension"}]});
+        write_json(&firefox.join("extensions.json"), &addons);
+        let (found, _) = found(tmp.path());
+        let paths: Vec<&str> = found.iter().map(|e| e["path"].as_str().unwrap()).collect();
+        let chrome = format!("{}/Extensions/\"../../x\"", profile.display());
+        let fox = format!("{}/extensions/\"../y.xpi\"", firefox.display());
+        assert_eq!(paths, [chrome, fox]);
     }
 
     #[test]
