@@ -1932,6 +1932,31 @@ mod tests {
     }
 
     #[test]
+    fn only_products_a_delta_would_ask_for_share_one() {
+        let day = SignedDuration::from_hours(24);
+        // Each case: a second product's cached CVEs, age and CPE answer, and whether it is due
+        // with the first, a day-old cache, so that the two share one request.
+        for (cves, ago, known, shared) in [
+            (&[][..], day, true, true),
+            (&[], SignedDuration::from_mins(5), true, false),
+            // NVD does not know it and nothing is cached: not asked for a week.
+            (&[], day, false, false),
+            // Cached CVEs are asked about whatever the dictionary says.
+            (&["CVE-U"], day, false, true),
+        ] {
+            let server = shared_server(nvd_now(SignedDuration::from_mins(1)), vec![(0, vec![])]);
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = Cache::new(tmp.path().to_owned());
+            cached(&cache, "a", &[], day, true);
+            cached(&cache, "b", cves, ago, known);
+            let feeds = feeds(&server, tmp.path(), NvdAccess::Anonymous);
+            feeds.nvd_prepare(&[&product("a"), &product("b")], &|| false);
+            let case = format!("{cves:?} {ago} {known}");
+            assert_eq!(server.requests().len(), usize::from(shared), "{case}");
+        }
+    }
+
+    #[test]
     fn a_shared_delta_ends_at_the_earlier_clock() {
         // NVD's clock an hour ahead: coverage ends at the local end of the window.
         let server = shared_server(nvd_now(SignedDuration::from_hours(-1)), vec![(0, vec![])]);
