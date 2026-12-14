@@ -303,7 +303,7 @@ other users can write to or that belongs to another user. It also holds:
 | `sweeps/<time>/<target>/bundle/` | What the agent read, and the `findings.json` it wrote |
 | `sweeps/<time>/<target>/agent-<n>.log` | The agent's output, one log per attempt |
 | `fixes/<time>-<key>/` | A running fix's prompt, the agent's log and its result; deleted once the run is recorded |
-| `reviews/<time>/` | The newest review: what the agent read (`bundle/`), its log, and `plan.json`, the plan Vigil validated |
+| `reviews/<time>/` | The newest review: what the agent read (`bundle/`), its log, `plan.json`, the plan Vigil validated, and `applied.json` once it is applied |
 | `state/dismissals.json` | Dismissed findings and issues, with reasons |
 | `state/fixes.jsonl` | Every fix run, one line each: what was fixed, by which agent, and how it ended |
 | `report.html` | The HTML report from `vigil report` or the app, replaced each time |
@@ -325,6 +325,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil undismiss <key>` | Show a dismissed finding or issue again |
 | `vigil fix <key> [--yes]` | Show a finding's fix, ask to confirm, and have the agent apply it |
 | `vigil review [--json]` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
+| `vigil apply [--skip <key>]... [--yes]` | Show the newest plan with every fix's exact commands, ask once, then dismiss and fix as it says; `--skip` leaves an item out. A plan is applied once, and refused after a newer sweep |
 
 Every command takes `--data-dir <dir>` to use another data folder. Ctrl-C cancels a sweep
 cleanly (exit code 130); a second Ctrl-C exits at once.

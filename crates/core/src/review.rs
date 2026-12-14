@@ -93,7 +93,7 @@ impl fmt::Display for Decision {
 }
 
 /// A plan the review agent wrote and Vigil validated.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Plan {
     /// When the review started.
     pub reviewed: Timestamp,
@@ -117,7 +117,7 @@ impl Plan {
 }
 
 /// A target a plan covers.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct PlanTarget {
     /// The target as configured: `mac`, `github:owner/name` or `server:name`.
     pub target: String,
@@ -126,7 +126,7 @@ pub struct PlanTarget {
 }
 
 /// One item of a plan.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PlanItem {
     /// Its lead finding's key: the key its fix runs.
     pub key: FindingKey,
@@ -253,17 +253,20 @@ pub fn review(
 }
 
 /// One target's open items, as the review sees them.
-struct TargetItems {
-    target: String,
-    swept: Timestamp,
+pub(crate) struct TargetItems {
+    pub(crate) target: String,
+    pub(crate) swept: Timestamp,
     /// Its newest sweep's bundle, for the agent to read the advisories and inventory.
     bundle: PathBuf,
-    items: Vec<Listed>,
+    pub(crate) items: Vec<Listed>,
 }
 
 /// The items to review on each configured target with a sweep: the open ones, without those
 /// whose fix opened a pull request still open. Fails when anything cannot be read.
-fn open_items(data_dir: &DataDir, config: &Config) -> Result<Vec<TargetItems>, ReviewError> {
+pub(crate) fn open_items(
+    data_dir: &DataDir,
+    config: &Config,
+) -> Result<Vec<TargetItems>, ReviewError> {
     let sweeps = data_dir.sweeps_dir();
     let mut all = Vec::new();
     for (target, dir_name) in sweep::configured_targets(config) {

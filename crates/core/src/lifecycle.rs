@@ -591,7 +591,7 @@ pub(crate) const CONFIRMED_DAYS: i64 = 30;
 
 /// What Vigil can do with a fix: the one rule for the popover's labels, Fix all, and whether a
 /// fix of one finding is planned at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FixKind {
     /// Vigil's agent carries it out: it has commands, or it is a repository's, where the agent
