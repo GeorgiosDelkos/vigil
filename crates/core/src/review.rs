@@ -954,6 +954,20 @@ mod tests {
     }
 
     #[test]
+    fn what_was_judged_leaves_out_the_sweep_folder_alone() {
+        let first = target(&[(1, FixKind::Run)]);
+        let judged = judged_input(&first, &first.items[0]);
+        assert_eq!(judged["key"], key(1));
+        assert_eq!(judged["severity"], "high");
+        assert!(judged.get("sweep_bundle").is_none(), "{judged}");
+        let mut next = target(&[(1, FixKind::Run)]);
+        next.bundle = PathBuf::from("/another-sweep");
+        assert_eq!(judged_input(&next, &next.items[0]), judged);
+        next.items[0].lead.evidence = "other".to_owned();
+        assert_ne!(judged_input(&next, &next.items[0]), judged);
+    }
+
+    #[test]
     fn items_decided_by_the_last_review_are_not_asked_about() {
         let open = [target(&[(1, FixKind::Run), (2, FixKind::Run)])];
         let reused = Reused::from([(fk(2), (Decision::Dismiss, "r".to_owned()))]);

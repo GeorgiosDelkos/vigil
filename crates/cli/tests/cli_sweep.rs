@@ -2152,6 +2152,11 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     let out = sandbox.cli("review-fix-every", &["review", "--json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 1);
+    assert!(
+        text(&out.stderr).contains("claude is reviewing 1 item\n"),
+        "{}",
+        text(&out.stderr)
+    );
     let asked = json_file(&review_dirs(&sandbox)[0].join("bundle/items.json"));
     assert_eq!(asked.as_array().unwrap().len(), 1, "{asked}");
     assert_eq!(asked[0]["key"], keys[0].as_str());
