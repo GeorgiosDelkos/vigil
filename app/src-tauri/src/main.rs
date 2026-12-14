@@ -41,7 +41,6 @@ use vigil_core::latest;
 use vigil_core::plan_fix;
 use vigil_core::plan_fix_all;
 use vigil_core::popover_view;
-use vigil_core::startup_disk;
 use vigil_core::target_label;
 use vigil_core::write_html_report;
 
@@ -394,9 +393,9 @@ const MAX_MARKED_TARGETS: usize = 12;
     reason = "Tauri hands command arguments over by value"
 )]
 fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
-    // diskutil takes about 0.3 seconds, so it runs while the reports are read, not after.
+    // diskutil takes about 0.3 seconds, so a reading due runs while the reports are read.
     thread::scope(|scope| {
-        let disk = scope.spawn(startup_disk);
+        let disk = scope.spawn(|| runner.startup_disk());
         let status = runner.status();
         let busy = status.is_busy();
         let (config, problem) = match runner.config() {

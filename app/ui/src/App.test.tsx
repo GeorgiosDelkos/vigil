@@ -88,6 +88,9 @@ function reportedFix(item: Listed): ReportedFix {
   };
 }
 
+/** How many times the popover has asked Rust for the overview. */
+const asks = () => invoke.mock.calls.filter(([command]) => command === "overview").length;
+
 const two = () =>
   overview({
     items: [
@@ -331,6 +334,36 @@ describe("the popover", () => {
     shown = two();
     handlers.get("changed")?.({ payload: null });
     expect(await screen.findByText("2 findings need you")).toBeTruthy();
+  });
+
+  it("asks once more, not once per change, for changes that come while it asks", async () => {
+    answer();
+    await openList();
+    expect(await screen.findByText("Sweep")).toBeTruthy();
+    const before = asks();
+    shown = two();
+    for (let i = 0; i < 5; i += 1) {
+      handlers.get("changed")?.({ payload: null });
+    }
+    expect(await screen.findByText("2 findings need you")).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asks() - before).toBe(2);
+  });
+
+  it("leaves changes for when the settings close", async () => {
+    answer({ settings_data: () => settingsView() });
+    await openList();
+    fireEvent.click(await screen.findByLabelText("Settings"));
+    fireEvent.click(screen.getByText("Settings…"));
+    expect(await screen.findByText("Done")).toBeTruthy();
+    const before = asks();
+    shown = two();
+    handlers.get("changed")?.({ payload: null });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asks()).toBe(before);
+    fireEvent.click(screen.getByText("Done"));
+    expect(await screen.findByText("2 findings need you")).toBeTruthy();
+    expect(asks()).toBe(before + 1);
   });
 
   it("shows a running sweep's place as Rust counts it", async () => {

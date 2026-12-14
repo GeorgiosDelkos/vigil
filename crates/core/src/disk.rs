@@ -38,7 +38,7 @@ const DISKUTIL_TIMEOUT: Duration = Duration::from_secs(3);
 /// The startup disk as the popover shows it. Its fields are private so that only
 /// `Disk::new` builds one, keeping the shares summing to 100; the app only serializes it. The
 /// byte counts are not sent: the UI shows only these strings and shares.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Disk {
     /// The startup volume's name: "Macintosh HD".
     name: String,

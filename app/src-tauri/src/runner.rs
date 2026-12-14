@@ -44,6 +44,7 @@ use vigil_core::Config;
 use vigil_core::Confirmed;
 use vigil_core::DataDir;
 use vigil_core::Decision;
+use vigil_core::Disk;
 use vigil_core::FixAllPlan;
 use vigil_core::FixPlan;
 use vigil_core::FixProgress;
@@ -91,7 +92,15 @@ pub(crate) struct Runner {
     data_dir: DataDir,
     home: PathBuf,
     shared: Mutex<Shared>,
+    /// The last startup-disk reading and when it was taken. Its own lock, so the 0.3 seconds
+    /// diskutil takes never hold up the status.
+    disk: Mutex<Option<(Instant, Option<Disk>)>>,
 }
+
+/// How long a startup-disk reading is shown before diskutil runs again: a minute. The popover
+/// asks for the overview on every step of a sweep, and diskutil takes about 0.3 seconds; free
+/// space changes slowly.
+const DISK_FRESH: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 struct Shared {
@@ -313,7 +322,26 @@ impl Runner {
                 previews: Previews::new(),
                 follow_up: Vec::new(),
             }),
+            disk: Mutex::new(None),
         }
+    }
+
+    /// The startup disk, read with diskutil at most once per [`DISK_FRESH`]. Callers at once
+    /// wait for one reading and share it.
+    pub(crate) fn startup_disk(&self) -> Option<Disk> {
+        self.disk_with(vigil_core::startup_disk)
+    }
+
+    fn disk_with(&self, read: impl FnOnce() -> Option<Disk>) -> Option<Disk> {
+        let mut cached = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, disk)) = &*cached
+            && at.elapsed() < DISK_FRESH
+        {
+            return disk.clone();
+        }
+        let disk = read();
+        *cached = Some((Instant::now(), disk.clone()));
+        disk
     }
 
     /// Keeps the plan a confirmation is about to show, and returns the number the UI sends
@@ -1164,6 +1192,24 @@ mod tests {
     /// A runner whose data directory is never read.
     fn nowhere() -> Runner {
         Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"))
+    }
+
+    #[test]
+    fn the_startup_disk_is_read_once_a_minute() {
+        let runner = nowhere();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            None
+        };
+        assert!(runner.disk_with(read).is_none());
+        assert!(runner.disk_with(read).is_none());
+        assert_eq!(reads.get(), 1, "the second ask uses the first reading");
+
+        *runner.disk.lock().unwrap() =
+            Some((Instant::now().checked_sub(DISK_FRESH).unwrap(), None));
+        runner.disk_with(read);
+        assert_eq!(reads.get(), 2, "a reading a minute old is read again");
     }
 
     /// A fix in its first moments.
