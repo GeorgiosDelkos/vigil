@@ -61,6 +61,11 @@ impl DataDir {
         self.root.join("fixes")
     }
 
+    /// Returns the folder holding the newest review of the open findings (see `review`).
+    pub(crate) fn reviews_dir(&self) -> PathBuf {
+        self.root.join("reviews")
+    }
+
     /// Returns the folder of user-editable prompt templates.
     pub(crate) fn prompts_dir(&self) -> PathBuf {
         self.root.join("prompts")

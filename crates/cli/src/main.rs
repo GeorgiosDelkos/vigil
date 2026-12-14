@@ -12,6 +12,7 @@ use vigil_core::Cancel;
 use vigil_core::Config;
 use vigil_core::Confirmed;
 use vigil_core::DataDir;
+use vigil_core::Decision;
 use vigil_core::Feeds;
 use vigil_core::FindingKey;
 use vigil_core::Fix;
@@ -28,7 +29,9 @@ use vigil_core::NvdAccess;
 use vigil_core::OsvQuery;
 use vigil_core::Outcome;
 use vigil_core::Package;
+use vigil_core::Plan;
 use vigil_core::Product;
+use vigil_core::ReviewError;
 use vigil_core::SshConn;
 use vigil_core::SweepError;
 use vigil_core::SweepsLock;
@@ -42,6 +45,7 @@ use vigil_core::plain;
 use vigil_core::plan_fix;
 use vigil_core::plan_fix_all;
 use vigil_core::report_markdown;
+use vigil_core::review;
 use vigil_core::run_fix;
 use vigil_core::run_fix_all;
 use vigil_core::sweep;
@@ -117,6 +121,17 @@ enum Command {
         /// Open the page in the default browser.
         #[arg(long)]
         open: bool,
+    },
+    /// Have the agent review every open item on every target and plan which to fix, which to
+    /// dismiss, and which to leave for you, each with a reason; print the plan.
+    ///
+    /// The review runs restricted, as a sweep does: it reads, and writes only its plan.
+    /// Nothing in the plan is done until it is applied. The plan is saved in the data
+    /// directory's reviews/ folder.
+    Review {
+        /// The plan as one JSON object instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Hide a finding or issue from reports, for a reason.
     ///
@@ -226,6 +241,7 @@ fn run() -> anyhow::Result<()> {
                 open_in_browser(&path)?;
             }
         }
+        Command::Review { json } => run_review(&data_dir, &load_config(&data_dir)?, json)?,
         Command::Dismiss { key, reason } => {
             dismiss(&data_dir, key, &reason)?;
             print(&format!(
@@ -301,6 +317,60 @@ fn run_sweep(data_dir: &DataDir, config: &Config, targets: Targets<'_>) -> anyho
         anyhow::bail!("sweep incomplete: {}", failures.join("; "));
     }
     Ok(())
+}
+
+/// Reviews the open items and prints the plan.
+fn run_review(data_dir: &DataDir, config: &Config, json: bool) -> anyhow::Result<()> {
+    let cancel = cancel_on_ctrl_c()?;
+    let plan = match review(data_dir, config, &mut |p| status(&p.to_string()), &cancel) {
+        Err(ReviewError::Cancelled) => {
+            status("the review was cancelled");
+            std::process::exit(130);
+        }
+        reviewed => reviewed?,
+    };
+    match (plan, json) {
+        (Some(plan), true) => print(&serde_json::to_string(&plan).context("write JSON")?),
+        (Some(plan), false) => print(&plan_text(&plan)),
+        (None, _) => status("nothing is open to review"),
+    }
+    Ok(())
+}
+
+/// The plan: its summary, then the items to fix, to dismiss and to leave, each with its target,
+/// severity, reason and key.
+fn plan_text(plan: &Plan) -> String {
+    let mut out = format!(
+        "{}
+",
+        plan.summary
+    );
+    for (decision, heading) in [
+        (Decision::Fix, "Fix"),
+        (Decision::Dismiss, "Dismiss"),
+        (Decision::Leave, "Leave for you"),
+    ] {
+        let items: Vec<_> = plan.with(decision).collect();
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{heading} ({}):\n", items.len()));
+        for item in items {
+            let exploited = if item.known_exploited {
+                ", exploited"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  {} on {} ({}{exploited}) [{}]\n    {}\n",
+                item.name, item.target, item.severity, item.key, item.reason
+            ));
+            if decision == Decision::Fix {
+                out.push_str(&format!("    fix: {}\n", item.fix));
+            }
+        }
+    }
+    out
 }
 
 /// Opens `path` with the default app for its type, as Finder would.

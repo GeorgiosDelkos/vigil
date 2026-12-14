@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "decisions.json",
+  "description": "A plan for every item in items.json: fix it, dismiss it, or leave it for the user.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "items"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "description": "One line for the user: what the plan does and anything they should know before approving it."
+    },
+    "items": {
+      "type": "array",
+      "description": "One entry for every item in items.json, each key exactly once.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "decision", "reason"],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "The item's key, exactly as in items.json."
+          },
+          "decision": {
+            "enum": ["fix", "dismiss", "leave"],
+            "description": "fix: run the item's fix (only when its fix_kind is run). dismiss: it does not affect this machine, or the risk is accepted. leave: the user should decide, or nothing can be done yet."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "One line: why, naming what you checked."
+          }
+        }
+      }
+    }
+  }
+}
