@@ -1,5 +1,6 @@
 //! Command-line interface to Vigil.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,6 +9,10 @@ use anyhow::Context as _;
 use clap::ArgGroup;
 use clap::Parser;
 use clap::Subcommand;
+use vigil_core::ApplyError;
+use vigil_core::ApplyPlan;
+use vigil_core::ApplyProgress;
+use vigil_core::Batch;
 use vigil_core::Cancel;
 use vigil_core::Config;
 use vigil_core::Confirmed;
@@ -41,11 +46,14 @@ use vigil_core::error_chain;
 use vigil_core::fix_all_outcome;
 use vigil_core::items;
 use vigil_core::latest;
+use vigil_core::latest_plan;
 use vigil_core::plain;
+use vigil_core::plan_apply;
 use vigil_core::plan_fix;
 use vigil_core::plan_fix_all;
 use vigil_core::report_markdown;
 use vigil_core::review;
+use vigil_core::run_apply;
 use vigil_core::run_fix;
 use vigil_core::run_fix_all;
 use vigil_core::sweep;
@@ -132,6 +140,20 @@ enum Command {
         /// The plan as one JSON object instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Show the newest review's plan, ask to approve it once, then dismiss what it dismisses
+    /// and run the fixes it fixes, target by target.
+    ///
+    /// Each fix runs with full access, as `fix` and `fix all` run them: on this Mac and a
+    /// server the target's fixes in one run, in a repository each as its own pull request. A
+    /// plan is applied once, and refused when a target was swept since the review.
+    Apply {
+        /// Leave this item out, by its key; may be given more than once.
+        #[arg(long, value_name = "KEY")]
+        skip: Vec<FindingKey>,
+        /// Apply without asking; for scripts that already showed the plan to the user.
+        #[arg(long)]
+        yes: bool,
     },
     /// Hide a finding or issue from reports, for a reason.
     ///
@@ -242,6 +264,14 @@ fn run() -> anyhow::Result<()> {
             }
         }
         Command::Review { json } => run_review(&data_dir, &load_config(&data_dir)?, json)?,
+        Command::Apply { skip, yes } => {
+            apply(
+                &data_dir,
+                &load_config(&data_dir)?,
+                &skip.into_iter().collect(),
+                yes,
+            )?;
+        }
         Command::Dismiss { key, reason } => {
             dismiss(&data_dir, key, &reason)?;
             print(&format!(
@@ -371,6 +401,167 @@ fn plan_text(plan: &Plan) -> String {
         }
     }
     out
+}
+
+/// Shows the newest plan as it would be applied, asks once, and applies it.
+fn apply(
+    data_dir: &DataDir,
+    config: &Config,
+    skip: &BTreeSet<FindingKey>,
+    yes: bool,
+) -> anyhow::Result<()> {
+    let saved = latest_plan(data_dir)?.ok_or(ApplyError::NoPlan)?;
+    let apply = plan_apply(data_dir, config, &saved, skip)?;
+    print(&apply_text(saved.plan(), &apply, skip));
+    let confirmed = confirm(
+        yes,
+        &format!(
+            "Apply the plan: dismiss {} and run {} with full access? [y/N]",
+            plural(apply.dismissals().len(), "item"),
+            plural(apply.fixes(), "fix"),
+        ),
+    )?;
+    let applied = match run_apply(
+        data_dir,
+        &apply,
+        confirmed,
+        &mut |p| match p {
+            ApplyProgress::Dismissing { count } => {
+                status(&format!("dismissing {}", plural(count, "item")));
+            }
+            ApplyProgress::Run {
+                index,
+                count,
+                target,
+            } => status(&format!("fix run {index} of {count}: {target}")),
+            ApplyProgress::Fix(_) => {}
+        },
+        &cancel_on_ctrl_c()?,
+    ) {
+        Err(ApplyError::Cancelled) => {
+            status("applying the plan was cancelled");
+            std::process::exit(130);
+        }
+        applied => applied?,
+    };
+    let mut out = String::new();
+    if !applied.dismissed.is_empty() {
+        out.push_str(&format!(
+            "dismissed {}\n",
+            plural(applied.dismissed.len(), "finding")
+        ));
+    }
+    for run in &applied.runs {
+        let outcome = run
+            .outcome
+            .map_or_else(|| "not run".to_owned(), |o| o.to_string());
+        out.push_str(&format!("{}: {outcome}: {}\n", run.target, run.summary));
+    }
+    print(&out);
+    let failed = applied
+        .runs
+        .iter()
+        .filter(|r| r.outcome != Some(Outcome::Fixed))
+        .count();
+    if failed > 0 {
+        anyhow::bail!(
+            "{} of {} did not finish; sweep to see where things stand",
+            plural(failed, "fix run"),
+            applied.runs.len()
+        );
+    }
+    if !applied.runs.is_empty() {
+        status("sweep the fixed targets to confirm the fixes");
+    }
+    Ok(())
+}
+
+/// What applying `plan` does, as `apply` would carry it out: the dismissals with their
+/// reasons, each fix run with its destination, agent and exact commands, and the items left
+/// alone.
+fn apply_text(plan: &Plan, apply: &ApplyPlan, skip: &BTreeSet<FindingKey>) -> String {
+    let mut text = format!(
+        "The plan of the review at {} by {}: {}\n",
+        plan.reviewed, plan.agent, plan.summary
+    );
+    if !apply.dismissals().is_empty() {
+        text.push_str(&format!("\nDismiss {}:\n", apply.dismissals().len()));
+        for item in apply.dismissals() {
+            text.push_str(&format!(
+                "  {} on {} [{}]: {}\n",
+                item.name, item.target, item.key, item.reason
+            ));
+        }
+    }
+    for batch in apply.batches() {
+        match batch {
+            Batch::All(plan) => {
+                text.push_str(&format!(
+                    "\nFix {} on {}, with {}, in order, in one run:\n",
+                    plan.items().len(),
+                    plan.destination(),
+                    plan.agent_and_model()
+                ));
+                for (n, item) in plan.items().iter().enumerate() {
+                    text.push_str(&format!(
+                        "{}. {} ({}): {}",
+                        n + 1,
+                        item.name(),
+                        item.key(),
+                        fix_text(item.fix())
+                    ));
+                }
+                for note in plan.notes() {
+                    text.push_str(&format!("{note}\n"));
+                }
+            }
+            Batch::One(plan) => {
+                text.push_str(&format!(
+                    "\nFix {} on {}, with {}: {}",
+                    plan.key(),
+                    plan.destination(),
+                    plan.agent_and_model(),
+                    fix_text(plan.fix())
+                ));
+                for note in plan.notes() {
+                    text.push_str(&format!("{note}\n"));
+                }
+            }
+        }
+    }
+    let left: Vec<_> = plan
+        .with(Decision::Leave)
+        .chain(plan.items.iter().filter(|i| skip.contains(&i.key)))
+        .collect();
+    if !left.is_empty() {
+        text.push_str(&format!("\nNot touched ({}):\n", left.len()));
+        for item in left {
+            let why = if skip.contains(&item.key) {
+                "left out"
+            } else {
+                &item.reason
+            };
+            text.push_str(&format!(
+                "  {} on {} [{}]: {why}\n",
+                item.name, item.target, item.key
+            ));
+        }
+    }
+    text
+}
+
+/// "1 fix", "3 fixes", "2 items".
+fn plural(n: usize, noun: &str) -> String {
+    let plural = if noun.ends_with('x') {
+        format!("{noun}es")
+    } else {
+        format!("{noun}s")
+    };
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {plural}")
+    }
 }
 
 /// Opens `path` with the default app for its type, as Finder would.

@@ -104,6 +104,12 @@ case "$CLAUDE_FAKE_MODE:$n" in
       {"key": "%s", "decision": "fix", "reason": "redis listens on all addresses"},
       {"key": "%s", "decision": "dismiss", "reason": "openssl is patched"}]}\n' \
       "$1" "$2" > decisions.json ;;
+  review-fix-every:*)
+    entries=""
+    for k in $(grep '^    "key": "' items.json | cut -d'"' -f4); do
+      entries="$entries${entries:+,}{\"key\": \"$k\", \"decision\": \"fix\", \"reason\": \"in range\"}"
+    done
+    printf '{"summary": "Fix every item.", "items": [%s]}\n' "$entries" > decisions.json ;;
   review:*)
     set -- $(grep '^    "key": "' items.json | cut -d'"' -f4)
     printf '{"summary": "Fix 1, dismiss 1.", "items": [
@@ -2030,4 +2036,198 @@ fn a_review_that_writes_no_plan_fails_and_keeps_its_log() {
     let dir = &review_dirs(&sandbox)[0];
     assert!(dir.join("agent-1.log").is_file());
     assert!(!dir.join("plan.json").exists());
+}
+
+/// Runs `vigil apply` with `args`, the fake agent in `mode`, answering `answer`.
+fn apply(sandbox: &Sandbox, mode: &str, args: &[&str], answer: &str) -> Output {
+    let mut child = sandbox
+        .command(mode)
+        .arg("apply")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the test binary was built by cargo");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(answer.as_bytes())
+        .expect("the CLI reads its answer");
+    child.wait_with_output().expect("the CLI finishes")
+}
+
+/// The dismissals in the data folder.
+fn dismissals(sandbox: &Sandbox) -> serde_json::Value {
+    fs::read_to_string(sandbox.path().join("data/state/dismissals.json"))
+        .map_or(serde_json::Value::Null, |text| {
+            serde_json::from_str(&text).expect("dismissals.json is JSON")
+        })
+}
+
+#[test]
+fn apply_shows_the_plan_asks_once_dismisses_and_fixes_then_refuses_a_second_time() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let keys = web_keys(&sandbox);
+    assert!(sandbox.cli("review", &["review"]).status.success());
+    let runs = sandbox.runs();
+
+    let declined = apply(&sandbox, "fix-all-first", &[], "n\n");
+    assert!(!declined.status.success());
+    let stdout = text(&declined.stdout);
+    assert!(
+        stdout.contains("by claude: Fix 1, dismiss 1.\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "\nDismiss 1:\n  server/system.json on server:web [{}]: openssl is patched\n",
+            keys[1]
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\nFix 1 on the server web, through `ssh "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            ", with claude, in order, in one run:\n1. server/listening.txt ({}): close redis\n  - \
+             bind it locally\n  $ sudo systemctl stop redis\n",
+            keys[0]
+        )),
+        "{stdout}"
+    );
+    let stderr = text(&declined.stderr);
+    assert!(
+        stderr.contains("Apply the plan: dismiss 1 item and run 1 fix with full access? [y/N]"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("not confirmed; nothing was run"),
+        "{stderr}"
+    );
+    assert_eq!(sandbox.runs(), runs, "the agent did not run");
+    assert_eq!(dismissals(&sandbox), serde_json::Value::Null);
+
+    let out = apply(&sandbox, "fix-all-first", &[], "y\n");
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(stdout.contains("dismissed 1 finding\n"), "{stdout}");
+    assert!(
+        stdout.contains("server:web: fixed: 1 of 1 fixed"),
+        "{stdout}"
+    );
+    assert!(text(&out.stderr).contains("fix run 1 of 1: server:web"));
+    assert_eq!(
+        dismissals(&sandbox)[&keys[1]]["reason"],
+        "the review: openssl is patched"
+    );
+    let [record] = &sandbox.fixes()[..] else {
+        panic!("one fix recorded")
+    };
+    assert_eq!(record["key"], keys[0].as_str());
+    assert_eq!(record["outcome"], "fixed");
+    let applied = json_file(&review_dirs(&sandbox)[0].join("applied.json"));
+    assert_eq!(applied["dismissed"][0], keys[1].as_str());
+    assert_eq!(applied["runs"][0]["outcome"], "fixed");
+    assert!(applied["finished"].is_string());
+
+    let again = apply(&sandbox, "fix-all-first", &["--yes"], "");
+    assert!(!again.status.success());
+    assert!(text(&again.stderr).contains("this plan was applied already"));
+}
+
+#[test]
+fn apply_refuses_a_plan_a_sweep_overtook_and_without_a_plan() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let none = apply(&sandbox, "ok", &["--yes"], "");
+    assert!(!none.status.success());
+    assert!(text(&none.stderr).contains("there is no plan; run a review first"));
+
+    assert!(sandbox.cli("review", &["review"]).status.success());
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(sandbox.sweep("server-issues").status.success());
+    let runs = sandbox.runs();
+    let out = apply(&sandbox, "fix-all-first", &["--yes"], "");
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("the plan is out of date: server:web was swept again since the review"),
+        "{stderr}"
+    );
+    assert_eq!(sandbox.runs(), runs);
+    assert_eq!(dismissals(&sandbox), serde_json::Value::Null);
+}
+
+#[test]
+fn apply_leaves_out_skipped_items() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let keys = web_keys(&sandbox);
+    assert!(sandbox.cli("review", &["review"]).status.success());
+    let runs = sandbox.runs();
+
+    let unknown = apply(&sandbox, "ok", &["--skip", "0123456789abcdef", "--yes"], "");
+    assert!(!unknown.status.success());
+    assert!(text(&unknown.stderr).contains("0123456789abcdef is not an item of the plan"));
+
+    let both = apply(
+        &sandbox,
+        "ok",
+        &["--skip", &keys[0], "--skip", &keys[1], "--yes"],
+        "",
+    );
+    assert!(!both.status.success());
+    assert!(text(&both.stderr).contains("the plan has nothing to fix or dismiss"));
+
+    let out = apply(&sandbox, "ok", &["--skip", &keys[0]], "y\n");
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        stdout.contains(&format!(
+            "Not touched (1):\n  server/listening.txt on server:web [{}]: left out\n",
+            keys[0]
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("in one run"), "{stdout}");
+    assert_eq!(sandbox.runs(), runs, "no fix ran");
+    assert!(dismissals(&sandbox)[&keys[1]].is_object());
+    assert!(!sandbox.path().join("data/state/fixes.jsonl").exists());
+}
+
+#[test]
+fn apply_fixes_a_repository_item_as_its_own_pull_request() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    assert!(sandbox.sweep("issue").status.success());
+    let key = sandbox.issue_key("github-o--r");
+    assert!(
+        sandbox
+            .cli("review-fix-every", &["review"])
+            .status
+            .success()
+    );
+
+    let out = apply(&sandbox, "fix", &["--yes"], "");
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        stdout.contains(&format!(
+            "\nFix {key} on the GitHub repository o/r, as a pull request, with claude: s\n"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("github:o/r: fixed: pinned the action (https://github.com/o/r/pull/7)"),
+        "{stdout}"
+    );
+    let [record] = &sandbox.fixes()[..] else {
+        panic!("one fix recorded")
+    };
+    assert_eq!(record["key"], key.as_str());
+    assert_eq!(record["pull_request"], "https://github.com/o/r/pull/7");
 }

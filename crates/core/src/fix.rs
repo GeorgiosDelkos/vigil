@@ -34,6 +34,7 @@
 mod repo;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -124,6 +125,11 @@ impl FixPlan {
     /// Where the agent will work, as the user should read it before confirming.
     pub fn destination(&self) -> &str {
         &self.setup.destination
+    }
+
+    /// The key of the finding it fixes.
+    pub fn key(&self) -> FindingKey {
+        self.finding.key
     }
 
     /// When the sweep that found it started.
@@ -827,6 +833,9 @@ pub struct FixAllPlan {
     setup: Setup,
     /// Never empty, all from one report: [`plan_fix_all`] refuses anything else.
     items: Vec<FixAllItem>,
+    /// Whether it takes only some of the items ([`plan_fix_some`]): the check before the run
+    /// then compares only those.
+    only: bool,
 }
 
 impl FixAllPlan {
@@ -893,7 +902,10 @@ impl FixAllPlan {
     /// named; anything that changed is reported as the batch's change, so the next step said is
     /// to look at the whole list again.
     fn check_unchanged(&self, data_dir: &DataDir) -> Result<(), FixError> {
-        let now = fixable(data_dir, &self.target, &self.dir_name)?;
+        let mut now = fixable(data_dir, &self.target, &self.dir_name)?;
+        if self.only {
+            now.retain(|(key, _)| self.items.iter().any(|item| item.finding.key == *key));
+        }
         let first_difference = self
             .items
             .iter()
@@ -1015,6 +1027,34 @@ pub fn plan_fix_all(
     config: &Config,
     target: &str,
 ) -> Result<FixAllPlan, FixError> {
+    plan_batch(data_dir, config, target, None)
+}
+
+/// Plans a Fix all of only the items of `target` led by `keys`, as [`plan_fix_all`] plans every
+/// one: for a review's plan, which fixes some items and leaves others. The items run in the
+/// order the popover ranks them, whatever the order of `keys`, and the check before the run
+/// compares only them.
+///
+/// # Errors
+///
+/// As [`plan_fix_all`], and [`FixError::NotInFixAll`] for a key that does not lead an item Fix
+/// all takes on `target` now.
+pub fn plan_fix_some(
+    data_dir: &DataDir,
+    config: &Config,
+    target: &str,
+    keys: &BTreeSet<FindingKey>,
+) -> Result<FixAllPlan, FixError> {
+    plan_batch(data_dir, config, target, Some(keys))
+}
+
+/// [`plan_fix_all`], or [`plan_fix_some`] with `only`.
+fn plan_batch(
+    data_dir: &DataDir,
+    config: &Config,
+    target: &str,
+    only: Option<&BTreeSet<FindingKey>>,
+) -> Result<FixAllPlan, FixError> {
     if target.starts_with("github:") {
         return Err(FixError::FixAllRepository {
             target: target.to_owned(),
@@ -1026,8 +1066,20 @@ pub fn plan_fix_all(
         .ok_or_else(|| FixError::NotATarget {
             target: target.to_owned(),
         })?;
-    let items = fixable(data_dir, target, &dir_name)?
+    let listed = fixable(data_dir, target, &dir_name)?;
+    if let Some(key) = only
         .into_iter()
+        .flatten()
+        .find(|key| !listed.iter().any(|(k, _)| k == *key))
+    {
+        return Err(FixError::NotInFixAll {
+            key: *key,
+            target: target.to_owned(),
+        });
+    }
+    let items = listed
+        .into_iter()
+        .filter(|(key, _)| only.is_none_or(|only| only.contains(key)))
         .map(|(key, name)| match plan_finding(data_dir, key) {
             Ok(finding) => Ok(FixAllItem { name, finding }),
             Err(why) => Err(FixError::Item {
@@ -1047,6 +1099,7 @@ pub fn plan_fix_all(
         dir_name,
         setup,
         items,
+        only: only.is_some(),
     };
     plan.check_one_report()?;
     Ok(plan)
@@ -1657,6 +1710,17 @@ pub enum FixError {
         /// The target.
         target: String,
     },
+    /// A key given to [`plan_fix_some`] that leads no item Fix all takes on its target now.
+    #[error(
+        "{key} is not an open item with a fix to run on {target} any more: a sweep, fix or \
+         dismissal changed it"
+    )]
+    NotInFixAll {
+        /// The key.
+        key: FindingKey,
+        /// The target.
+        target: String,
+    },
     /// The report's target is no longer in config.toml.
     #[error("{target} is not in config.toml any more; add it back to fix it")]
     UnknownTarget {
@@ -2010,7 +2074,42 @@ mod tests {
                     finding: finding_of(key, report.to_owned()),
                 })
                 .collect(),
+            only: false,
         }
+    }
+
+    #[test]
+    fn a_fix_of_some_items_checks_only_those() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let [a, b, c] = [
+            FindingKey::new(&["a"]),
+            FindingKey::new(&["b"]),
+            FindingKey::new(&["c"]),
+        ];
+        let report = save_report_of(
+            &data_dir,
+            "20261105T000000Z",
+            "2026-11-05T00:00:00Z",
+            &[a, b, c],
+        );
+        let some = FixAllPlan {
+            only: true,
+            ..fix_all_of(&[a, c], &report)
+        };
+        some.check_unchanged(&data_dir).unwrap();
+        let all = fix_all_of(&[a, c], &report);
+        assert!(
+            matches!(all.check_unchanged(&data_dir), Err(FixError::Item { .. })),
+            "a whole Fix all must take b too"
+        );
+        lifecycle::dismiss(&data_dir, b, "accepted").unwrap();
+        some.check_unchanged(&data_dir).unwrap();
+        lifecycle::dismiss(&data_dir, c, "accepted").unwrap();
+        assert!(matches!(
+            some.check_unchanged(&data_dir),
+            Err(FixError::Item { .. })
+        ));
     }
 
     #[test]

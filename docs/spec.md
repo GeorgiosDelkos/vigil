@@ -83,7 +83,7 @@ Core modules (one concept each):
   sweeps/<utc-timestamp>[-n]/<target>/{bundle/, agent-1.log, agent-2.log, report.json, report.md}
     (<target> is `mac`, `github-<owner>--<name>` or `server-<name>`)
   reviews/<utc-timestamp>[-n]/{bundle/{PROMPT.md, items.json, decisions.schema.json,
-    decisions.json}, agent-1.log, agent-2.log, plan.json}
+    decisions.json}, agent-1.log, agent-2.log, plan.json, applied.json}
     (only the newest review with a plan is kept; see "Review")
 ```
 
@@ -1095,6 +1095,25 @@ of the targets a plan fixed once it has run; (4) docs. Decided with the owner:
   with full access over SSH, and nothing changes before the user approves.
 - One agent at a time: the review holds `sweeps/.lock` throughout.
 
+Applying a plan (step 2, `apply`):
+
+- What the user approves is what runs: `plan_apply` checks the plan against the current
+  reports and plans every fix as Fix and Fix all do, so the approval shows each fix's
+  destination, agent and exact commands, and the dismissals with their reasons.
+- A plan made before a target's newest sweep is refused whole ("the plan is out of date"), as
+  is one whose item to fix or dismiss is no longer open: its decisions were made on another
+  report. The user runs a review again.
+- The user can leave items out (`--skip <key>`, the app's untick). `leave` and left-out items
+  are not touched; a plan left with nothing to do is refused.
+- Dismissals first, each finding of the item with the reason "the review: <reason>". Then the
+  fixes, target by target in the plan's order: on this Mac and servers one Fix all of only the
+  plan's items (`plan_fix_some`, whose check under the lock compares only those keys), in a
+  repository each fix on its own as its own pull request. Each run keeps its own checks under
+  the sweeps lock and records to `state/fixes.jsonl` as always. A failed run does not stop the
+  next target's; a cancel stops after the current run.
+- Applied once: `applied.json` is written in the review folder before anything changes, and
+  records what was dismissed and each run's outcome when it ends; a second apply is refused.
+
 ### Agent adapters
 
 One `match` on `AgentKind` builds the `Command` (headless flag, permission flags, prompt as an
@@ -1681,7 +1700,8 @@ The owner's decisions, and why:
 `vigil sweep [--target <id>]`, `findings [--json]`, `report [--open]`,
 `dismiss <key> --reason <text>`, `undismiss <key>`, `fix <key> [--yes]` (shows the fix and
 asks to confirm), `fix all <target> [--yes]` (every fixable item of a target in one run;
-see "Fix all"), `review [--json]` (see "Review"). Same core, same files.
+see "Fix all"), `review [--json]` and `apply [--skip <key>]... [--yes]` (see "Review"). Same core, same
+files.
 
 - `sweep --target` takes a report name (`mac`, `github:<owner>/<name>`, `server:<name>`) of a
   configured target and sweeps only it; an unknown name fails before anything runs.

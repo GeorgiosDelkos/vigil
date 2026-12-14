@@ -9,6 +9,7 @@
 //! State lives in plain files under a [`DataDir`], configured by [`Config`].
 
 mod agent;
+mod apply;
 mod bundle;
 mod cancel;
 mod config;
@@ -37,6 +38,16 @@ mod unchecked;
 
 pub use crate::agent::AgentError;
 pub use crate::agent::AgentKind;
+pub use crate::apply::Applied;
+pub use crate::apply::AppliedRun;
+pub use crate::apply::ApplyError;
+pub use crate::apply::ApplyPlan;
+pub use crate::apply::ApplyProgress;
+pub use crate::apply::Batch;
+pub use crate::apply::SavedPlan;
+pub use crate::apply::latest_plan;
+pub use crate::apply::plan_apply;
+pub use crate::apply::run_apply;
 pub use crate::bundle::BundleError;
 pub use crate::cancel::Cancel;
 pub use crate::cancel::clean_up_interrupted;
@@ -93,6 +104,7 @@ pub use crate::fix::Outcome;
 pub use crate::fix::fix_all_outcome;
 pub use crate::fix::plan_fix;
 pub use crate::fix::plan_fix_all;
+pub use crate::fix::plan_fix_some;
 pub use crate::fix::run_fix;
 pub use crate::fix::run_fix_all;
 pub use crate::html_report::write_html_report;
