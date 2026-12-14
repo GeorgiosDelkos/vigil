@@ -1268,7 +1268,7 @@ mod tests {
             title: "CVE-1 in sqlite 3.45".to_owned(),
             found: Timestamp::UNIX_EPOCH,
             target: "mac".to_owned(),
-            agent: AgentKind::Grok,
+            agent: Some(AgentKind::Grok),
             started: Timestamp::UNIX_EPOCH,
             finished: Timestamp::UNIX_EPOCH,
             exit_code: Some(0),

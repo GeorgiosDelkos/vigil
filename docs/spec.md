@@ -1135,6 +1135,27 @@ In the app (step 3):
   rows together. Closing them sweeps the targets it fixed, so the fixes are confirmed without
   replacing results the user is still reading.
 
+### Marking a fix done by hand (decided 2026-12-14)
+
+The owner updated Chrome by hand after a sweep found it out of date and asked to say so in
+Vigil instead of waiting for the next sweep. "I fixed it…" in an item's detail (`vigil fixed
+<key> [--note]`) records the open item that holds the key as fixed (`marked.rs`):
+
+- Every finding of the item, a component's advisories included, since updating the
+  component is what fixes them, each as a line in `state/fixes.jsonl` as a fix run writes
+  it: outcome `fixed`, `confirmed: "marked"`, no agent (`null`) and no exit code, and the
+  user's note, one plain line of at most 500 bytes, as the summary ("you marked it fixed"
+  without one). A marked run counts as a fix with no exit code to check.
+- So the lifecycle treats it as any reported fix: the item shows "Fixed · the next sweep
+  confirms it" and leaves the open counts; a sweep that no longer finds it confirms it and
+  lists it among the fixes of the last 30 days; one that still finds it marks it "Still found
+  after a fix", open again, and it can be marked again.
+- Only an item open now can be marked: a key that is dismissed, already reported fixed, no
+  longer found, or not in a configured target's newest report is refused. Nothing runs, so
+  nothing is asked, and the next sweep is the check; it does not hold the sweeps lock.
+- It is offered on every item, also a component whose fix Vigil cannot run, which had no
+  buttons before: that is the case it is for.
+
 ### Agent adapters
 
 One `match` on `AgentKind` builds the `Command` (headless flag, permission flags, prompt as an

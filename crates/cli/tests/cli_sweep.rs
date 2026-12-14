@@ -1258,6 +1258,68 @@ fn dismissals_hold_across_sweeps_and_changes_are_counted() {
     assert_eq!(folders[0].1, ["github-o--r", "mac"], "{folders:?}");
 }
 
+#[test]
+fn an_item_marked_fixed_by_hand_waits_for_the_next_sweep_to_confirm_it() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    assert!(sandbox.sweep("issue").status.success());
+    let key = sandbox.issue_key("github-o--r");
+
+    let bad = sandbox.run(&["fixed", &key, "--note", "pinned\u{1b}[31m"]);
+    assert!(!bad.status.success());
+    assert!(
+        text(&bad.stderr).contains("the note is not one line"),
+        "{}",
+        text(&bad.stderr)
+    );
+    let history = sandbox.path().join("data/state/fixes.jsonl");
+    assert!(!history.exists(), "nothing recorded");
+
+    let out = sandbox.run(&["fixed", &key, "--note", "pinned the action by hand"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(
+        said.contains("on github:o/r fixed (1 finding); the next sweep confirms it"),
+        "{said}"
+    );
+    let fixes = sandbox.fixes();
+    assert_eq!(fixes.len(), 1, "{fixes:?}");
+    let record = &fixes[0];
+    assert_eq!(record["key"], key.as_str());
+    assert_eq!(record["target"], "github:o/r");
+    assert_eq!(record["outcome"], "fixed");
+    assert_eq!(record["confirmed"], "marked");
+    assert_eq!(record["summary"], "pinned the action by hand");
+    assert!(
+        record["agent"].is_null() && record["exit_code"].is_null(),
+        "{record}"
+    );
+    assert_eq!(sandbox.fix_folders(), 0, "nothing ran");
+    let listed = text(&sandbox.run(&["findings"]).stdout);
+    assert!(listed.contains("1 fix reported"), "{listed}");
+
+    let again = sandbox.run(&["fixed", &key]);
+    assert!(!again.status.success());
+    assert!(text(&again.stderr).contains(&format!("{key} is not open")));
+
+    // The next sweep still finds it: the fix did not hold, and it is open again.
+    assert!(sandbox.sweep("issue").status.success());
+    let json = text(&sandbox.run(&["findings", "--json"]).stdout);
+    let open = &jsonl(&json)[1]["open"];
+    assert_eq!(open[0]["key"], key.as_str(), "{json}");
+    assert_eq!(open[0]["fix_state"]["state"], "not_held", "{json}");
+
+    // Marked again, and a sweep that no longer finds it confirms the fix.
+    assert!(sandbox.run(&["fixed", &key]).status.success());
+    assert_eq!(sandbox.fixes()[1]["summary"], "you marked it fixed");
+    assert!(sandbox.sweep("ok").status.success());
+    let json = text(&sandbox.run(&["findings", "--json"]).stdout);
+    assert_eq!(jsonl(&json)[1]["open"], serde_json::json!([]), "{json}");
+    assert!(
+        json.contains("you marked it fixed"),
+        "listed as a confirmed fix: {json}"
+    );
+}
+
 /// Checks that `env`, a repository fix agent's environment, turns git hooks and package
 /// lifecycle scripts off.
 fn assert_hooks_and_scripts_off(env: &str) {

@@ -63,7 +63,9 @@ It sweeps three kinds of target in one pass:
   "Fixed · the next sweep confirms it", and leaves the open counts; until a sweep confirms it,
   Vigil says "1 fix to confirm" rather than all clear. One that opened a pull request stays
   open as "Pull request open". A later sweep that no longer finds the problem confirms the
-  fix; one that still finds it marks it "Still found after a fix" and counts it as open.
+  fix; one that still finds it marks it "Still found after a fix" and counts it as open. Fixed
+  something yourself, such as an app updated from its own menu? "I fixed it" marks the item,
+  every advisory of it, and the next sweep checks it the same way.
 - **A plan instead of a click per fix.** After a scheduled sweep, the agent reviews what is
   open a second time, reading the advisories itself, and plans what to fix, what to dismiss
   and what to leave for you, each with a reason. The main view says "Plan ready"; the plan
@@ -368,6 +370,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil findings [--json]` | Each target's open findings, with their keys |
 | `vigil report [--open]` | Write `report.html`, a dark page with every finding in full, print its path, and open it in the browser |
 | `vigil dismiss <key> --reason <text>` | Hide a finding or issue, for a reason; a finding returns if its advisory changes |
+| `vigil fixed <key> [--note <text>]` | Mark a finding fixed by hand, with every advisory of its component; the next sweep confirms it, or shows it again as still found |
 | `vigil undismiss <key>` | Show a dismissed finding or issue again |
 | `vigil fix <key> [--yes]` | Show a finding's fix, ask to confirm, and have the agent apply it |
 | `vigil review [--json]` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
