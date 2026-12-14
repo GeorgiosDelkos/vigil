@@ -1073,7 +1073,8 @@ The owner asked that the user not have to click Fix on each finding: after a swe
 reviews what is open and proposes what to fix, and one button carries the plan out. Built in
 steps: (1) the review and `vigil review`; (2) applying a plan, `vigil apply`; (3) the app's plan
 screen and Approve, a review after each scheduled sweep (a setting turns it off), and a sweep
-of the targets a plan fixed once it has run; (4) docs. Decided with the owner:
+of the targets a plan fixed once it has run; (4) docs. Built 2026-12-14 in PRs #101 to #103,
+with the docs in #103. Decided with the owner:
 
 - A separate agent run, not part of the sweep: a second, independent look over every target
   at once, which can be run again without sweeping.
@@ -1753,6 +1754,10 @@ files.
   terminal escapes.
 - Sweep runs have no timeout and no transcript (user's choice). `agent-<attempt>.log` captures
   stdout and stderr only.
+- A review reads the same untrusted text as a sweep and could be steered to plan a wrong
+  dismissal or fix. It runs restricted, its plan is validated like findings, and nothing in
+  it runs before the user approves it with every dismissal's reason and every fix's commands
+  in view; items can be unticked, and a dismissal undone with `undismiss`.
 - Agent cost: sequential per-target runs; feed pre-filtering keeps context small.
 
 ## Implementation order
@@ -1775,7 +1780,9 @@ toml, reqwest, clap, zip) before adding them.
    step 7.
 9. Tauri app: tray, popover, notifications, autostart, scheduler (PR 11, 9a); finding details
    and fix confirmation in a window (9b).
-10. Later: signing + notarization in CI once an Apple Developer account is available.
+10. Review and plan: `vigil review` (PR #101), `vigil apply` (PR #102), the app's plan screen,
+    review after scheduled sweeps and docs (PR #103).
+11. Later: signing + notarization in CI once an Apple Developer account is available.
 
 ## Verification
 
@@ -1789,5 +1796,6 @@ toml, reqwest, clap, zip) before adding them.
   `mutants` (decided 2026-11-17: about 2 hours per shard on CI against 18 minutes locally).
 - End to end: `vigil sweep` against this Mac with a real agent and a test repo;
   then `cargo tauri dev`, run a sweep from the tray, confirm icon state, notification,
-  report files, and a fix plan + apply on a deliberately outdated Homebrew formula.
+  report files, and a fix plan + apply on a deliberately outdated Homebrew formula; then a
+  review of what is open, its plan applied from the app, and the follow-up sweep.
 - Zero warnings: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, oxlint/tsc.
