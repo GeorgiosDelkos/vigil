@@ -1306,24 +1306,38 @@ fn create_sweep_dir(sweeps: &Path, started: Timestamp) -> Result<PathBuf, SweepE
 }
 
 /// Creates `<parent>/<stamp>`, or `<stamp>-2` and so on when that exists: a run never reuses
-/// an earlier run's folder, whose files it would mix with its own.
+/// an earlier run's folder, whose files it would mix with its own. Numbering goes on after the
+/// highest number of `stamp` there, not from the first free one: runs are ordered by their
+/// folder names, and once an earlier run's `<stamp>` was removed with the oldest folders, a
+/// later run there would sort before `<stamp>-2` (seen in a test, 2026-12-14).
 pub(crate) fn create_unique_dir(parent: &Path, stamp: &str) -> Result<PathBuf, SweepError> {
-    let mut last = None;
-    for n in 1..=SAME_SECOND_LIMIT {
-        let name = if n == 1 {
-            stamp.to_owned()
-        } else {
-            format!("{stamp}-{n}")
-        };
-        let path = parent.join(name);
+    let number = |name: &str| match name.strip_prefix(stamp)? {
+        "" => Some(1),
+        rest => rest.strip_prefix('-')?.parse::<u32>().ok(),
+    };
+    let first = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| number(entry.ok()?.file_name().to_str()?))
+        .max()
+        .map_or(1, |highest| highest + 1);
+    let name = |n: u32| match n {
+        1 => parent.join(stamp),
+        n => parent.join(format!("{stamp}-{n}")),
+    };
+    for n in first..=SAME_SECOND_LIMIT {
+        let path = name(n);
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some((path, e)),
+            // Made since the folder was read: the next one, then.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => return Err(SweepError::Write { path, source }),
         }
     }
-    let (path, source) = last.expect("the loop runs at least once");
-    Err(SweepError::Write { path, source })
+    Err(SweepError::Write {
+        path: name(SAME_SECOND_LIMIT),
+        source: io::ErrorKind::AlreadyExists.into(),
+    })
 }
 
 /// The API key from the Keychain, or anonymous access with a note when it cannot be read. Read
@@ -3503,6 +3517,14 @@ mod tests {
             matches!(&err, SweepError::Write { source, .. } if source.kind() == exists),
             "{err:?}"
         );
+
+        // Numbering goes on after the highest, even once the plain name is free again.
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("20261105T100000Z-2")).unwrap();
+        fs::create_dir(tmp.path().join("20261105T100000Z-x")).unwrap();
+        fs::create_dir(tmp.path().join("20261105T100001Z-9")).unwrap();
+        let next = create_sweep_dir(tmp.path(), at).unwrap();
+        assert_eq!(next, tmp.path().join("20261105T100000Z-3"));
 
         // Any other failure stops at the first name instead of trying the next.
         let missing = tmp.path().join("missing");
