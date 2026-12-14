@@ -445,8 +445,9 @@ pub struct FixRecord {
     pub found: Timestamp,
     /// Where the fix ran.
     pub target: String,
-    /// The agent that ran it.
-    pub agent: AgentKind,
+    /// The agent that ran it; `None` for a fix the user marked done by hand
+    /// ([`crate::mark_fixed`]).
+    pub agent: Option<AgentKind>,
     /// When it started.
     pub started: Timestamp,
     /// When it finished.
@@ -508,13 +509,15 @@ struct ResultLine {
 }
 
 /// How the user confirmed a fix, kept in its record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confirmed {
     /// The user answered yes to the question.
     Asked,
     /// A script passed `--yes`, having shown the fix itself.
     YesFlag,
+    /// The user fixed it themselves and marked it fixed; no agent ran ([`crate::mark_fixed`]).
+    Marked,
 }
 
 /// What a fix is doing, for a progress display. The steps come in this order.
@@ -701,7 +704,7 @@ pub fn run_fix(
         title: finding.title.clone(),
         found: finding.found,
         target: finding.target.clone(),
-        agent: plan.setup.agent,
+        agent: Some(plan.setup.agent),
         started,
         finished: Timestamp::now(),
         exit_code: ran.exit_code,
@@ -1183,7 +1186,7 @@ pub fn run_fix_all(
                 title: finding.title.clone(),
                 found: finding.found,
                 target: plan.target.clone(),
-                agent: plan.setup.agent,
+                agent: Some(plan.setup.agent),
                 started,
                 finished,
                 exit_code: ran.exit_code,
@@ -1619,12 +1622,18 @@ pub(crate) struct Run {
     outcome: Outcome,
     pub(crate) summary: String,
     pub(crate) pull_request: Option<String>,
+    /// Missing in records written before it was kept, all of them confirmed fixes that ran.
+    #[serde(default)]
+    confirmed: Option<Confirmed>,
 }
 
 impl Run {
     /// Whether the run counts as a fix: the agent reported `fixed` and exited 0, as `vigil
-    /// fix` requires to call it a success.
+    /// fix` requires to call it a success, or the user marked it fixed, with no agent to exit.
     pub(crate) fn succeeded(&self) -> bool {
+        if self.confirmed == Some(Confirmed::Marked) {
+            return self.outcome == Outcome::Fixed;
+        }
         succeeded(self.outcome, self.exit_code)
     }
 }
@@ -1651,7 +1660,7 @@ pub(crate) fn runs(data_dir: &DataDir) -> Result<Vec<Run>, StateError> {
 /// Appends `records` to `state/fixes.jsonl`, one line each, in one write under the state lock.
 /// A last line cut short by a crash gets its line break first, so the new record is not glued
 /// onto it; the folder is synced too, as the dismissals writer does.
-fn append(data_dir: &DataDir, records: &[FixRecord]) -> Result<(), FixError> {
+pub(crate) fn append(data_dir: &DataDir, records: &[FixRecord]) -> Result<(), FixError> {
     let lines: String = records
         .iter()
         .map(|record| serde_json::to_string(record).expect("a fix record serializes") + "\n")
@@ -2871,7 +2880,7 @@ mod tests {
             title: "t".to_owned(),
             found: Timestamp::UNIX_EPOCH,
             target: "mac".to_owned(),
-            agent: AgentKind::Claude,
+            agent: Some(AgentKind::Claude),
             started: Timestamp::UNIX_EPOCH,
             finished: Timestamp::UNIX_EPOCH,
             exit_code: Some(0),

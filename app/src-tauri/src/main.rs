@@ -91,6 +91,7 @@ fn main() {
             close_fix,
             fix_log,
             dismiss,
+            mark_fixed,
             plan::plan_preview,
             plan::review_now,
             open_full_disk_access,
@@ -650,6 +651,24 @@ fn dismiss(app: AppHandle, key: String, reason: String) -> Result<(), String> {
         .map_err(|e: ParseFindingKeyError| e.to_string())?;
     let runner = app.state::<Runner>();
     vigil_core::dismiss(runner.data_dir(), key, &reason).map_err(|e| error_chain(&e))?;
+    runner::changed(&app);
+    Ok(())
+}
+
+/// Marks the open item that holds `key` fixed by the user, every finding of it, with what they
+/// did in `note` (`vigil_core::mark_fixed`); the next sweep confirms it.
+#[tauri::command(async)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri hands command arguments over by value"
+)]
+fn mark_fixed(app: AppHandle, key: String, note: String) -> Result<(), String> {
+    let key: FindingKey = key
+        .parse()
+        .map_err(|e: ParseFindingKeyError| e.to_string())?;
+    let runner = app.state::<Runner>();
+    let config = runner.config()?;
+    vigil_core::mark_fixed(runner.data_dir(), &config, key, &note).map_err(|e| error_chain(&e))?;
     runner::changed(&app);
     Ok(())
 }

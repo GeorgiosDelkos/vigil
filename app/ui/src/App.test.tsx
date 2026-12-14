@@ -608,7 +608,7 @@ describe("the popover", () => {
         finding("c", { name: "curl" }),
       ],
     };
-    answer();
+    answer({ mark_fixed: () => null });
     await openList();
 
     const tags = (name: string) =>
@@ -642,12 +642,32 @@ describe("the popover", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
 
-    // A component's advisories are dismissed below, so no empty row of buttons is left.
+    // A component's advisories are dismissed below; the user can still say they fixed it.
     fireEvent.click(row("ffmpeg"));
     await screen.findByRole("heading", { level: 2 });
     expect(screen.queryByRole("button", { name: "Fix…" })).toBeNull();
-    expect(document.querySelector(".detail > .dacts")).toBeNull();
+    const actions = document.querySelector(".detail > .dacts");
+    expect([...(actions?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toEqual([
+      "I fixed it…",
+    ]);
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
+
+    // Marked fixed with a note: the whole component, and the detail closes.
+    fireEvent.click(row("ffmpeg"));
+    await screen.findByRole("heading", { level: 2 });
+    fireEvent.click(screen.getByRole("button", { name: "I fixed it…" }));
+    expect(
+      screen.getByText(/^Every advisory of it shows as fixed until the next sweep/),
+    ).toBeTruthy();
+    fireEvent.input(screen.getByLabelText("What did you do? (optional)"), {
+      target: { value: "Built ffmpeg from source" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Mark fixed" }));
+    expect(invoke).toHaveBeenCalledWith("mark_fixed", {
+      key: "f1",
+      note: "Built ffmpeg from source",
+    });
+    await vi.waitFor(() => expect(screen.queryByRole("heading", { level: 2 })).toBeNull());
 
     fireEvent.click(row("curl"));
     await screen.findByRole("heading", { level: 2 });

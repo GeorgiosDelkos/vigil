@@ -848,6 +848,7 @@ function Detail(props: {
   // another finding the lead, and Run fix must still run the fix shown.
   const [preview, setPreview] = createSignal<{ key: string; shown: FixPreview } | null>(null);
   const [dismissing, setDismissing] = createSignal(false);
+  const [marking, setMarking] = createSignal(false);
   const askFix = () => {
     const key = lead().key;
     invoke<FixPreview>("fix_preview", { key })
@@ -871,6 +872,12 @@ function Detail(props: {
     const last = single();
     invoke("dismiss", { key, reason })
       .then(() => last && props.onBack())
+      .catch((e: unknown) => props.onError(String(e)));
+  };
+  // Marks the whole item, every advisory of a component: it leaves the open list, so back.
+  const markFixed = (note: string) => {
+    invoke("mark_fixed", { key: lead().key, note })
+      .then(() => props.onBack())
       .catch((e: unknown) => props.onError(String(e)));
   };
 
@@ -969,8 +976,10 @@ function Detail(props: {
               onCancel={() => setDismissing(false)}
             />
           </Match>
-          {/* Nothing for a component Vigil does not fix: its advisories are dismissed below. */}
-          <Match when={unrun(props.item) === null || single()}>
+          <Match when={marking()}>
+            <MarkFixedForm many={!single()} onMark={markFixed} onCancel={() => setMarking(false)} />
+          </Match>
+          <Match when={true}>
             <div class="dacts">
               {/* Rust refuses to plan a fix with nothing to run, so none is offered. */}
               <Show when={unrun(props.item) === null}>
@@ -984,6 +993,10 @@ function Detail(props: {
                   Dismiss…
                 </button>
               </Show>
+              {/* For what the user fixed themselves, such as an app updated from its menu. */}
+              <button type="button" class="btn" onClick={() => setMarking(true)}>
+                I fixed it…
+              </button>
             </div>
           </Match>
         </Switch>
@@ -1055,6 +1068,43 @@ function Advisory(props: { finding: Finding; onDismiss: (reason: string) => void
         </div>
       </details>
     </li>
+  );
+}
+
+/** Asks what the user did, optionally, and marks the item fixed: every advisory of it when it
+ * holds `many`. The next sweep is the check. */
+function MarkFixedForm(props: {
+  many: boolean;
+  onMark: (note: string) => void;
+  onCancel: () => void;
+}) {
+  const [note, setNote] = createSignal("");
+  const submit = (event: SubmitEvent) => {
+    event.preventDefault();
+    props.onMark(note());
+  };
+  return (
+    <form class="confirm" onSubmit={submit}>
+      <label for="fixed-note">What did you do? (optional)</label>
+      <input
+        id="fixed-note"
+        value={note()}
+        onInput={(e) => setNote(e.currentTarget.value)}
+        placeholder="Updated it from its About window"
+      />
+      <p class="note">
+        {props.many ? "Every advisory of it shows" : "It shows"} as fixed until the next sweep
+        checks it; if that sweep still finds it, it is open again.
+      </p>
+      <div class="dacts">
+        <button type="submit" class="btn primary">
+          Mark fixed
+        </button>
+        <button type="button" class="btn" onClick={() => props.onCancel()}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }
 

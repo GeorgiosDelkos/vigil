@@ -47,6 +47,7 @@ use vigil_core::fix_all_outcome;
 use vigil_core::items;
 use vigil_core::latest;
 use vigil_core::latest_plan;
+use vigil_core::mark_fixed;
 use vigil_core::plain;
 use vigil_core::plan_apply;
 use vigil_core::plan_fix;
@@ -166,6 +167,17 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Mark a finding or issue fixed by hand, with its whole component: you fixed it yourself.
+    ///
+    /// It is recorded as a reported fix, "fixed, the next sweep confirms it", and leaves the
+    /// open counts; a sweep that still finds it shows it again as still found after a fix.
+    Fixed {
+        /// The key of the finding, or of any advisory of the component.
+        key: FindingKey,
+        /// What you did, one line.
+        #[arg(long, default_value = "")]
+        note: String,
+    },
     /// Show a dismissed finding or issue again from the next sweep on.
     Undismiss {
         /// The finding's key.
@@ -276,6 +288,20 @@ fn run() -> anyhow::Result<()> {
             dismiss(&data_dir, key, &reason)?;
             print(&format!(
                 "dismissed {key}; it is left out of reports from the next sweep"
+            ));
+        }
+        Command::Fixed { key, note } => {
+            let marked = mark_fixed(&data_dir, &load_config(&data_dir)?, key, &note)?;
+            let count = marked.keys.len();
+            print(&format!(
+                "marked {} on {} fixed ({}); the next sweep confirms it",
+                marked.name,
+                marked.target,
+                if count == 1 {
+                    "1 finding".to_owned()
+                } else {
+                    format!("{count} findings")
+                }
             ));
         }
         Command::Fix { key, yes, all } => {
