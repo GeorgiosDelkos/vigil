@@ -1373,9 +1373,13 @@ log, which reads as before, and appends one line to `state/usage.jsonl`: `at`, `
 (`sweep`, `review`, `fix`, `fix_all`), `target` (`all` for a review), `agent`, `turns`,
 `duration_ms`, `error`, and per model `input`, `output`, `cache_read`, `cache_write` and
 `cost_usd` (Claude Code's own list-price figure). Nothing else of the result is kept (it also
-carries a credential expiry and a session id). It is best effort: a log with no result line
-(a stopped run) is left as it is, and a ledger that cannot be written loses that line, never
-the run. The ledger is not pruned: a line is about 300 bytes. Codex, Gemini CLI, Grok and
+carries a credential expiry and a session id). An error result without `result`
+(`error_max_turns`, `error_during_execution`) leaves its subtype and `errors` in the log
+instead, so a failed run still says why. Only the result's line changes, in place: the log is
+rewritten only as a regular file (no link, no FIFO, which a full-access fix agent could leave),
+and other lines stay byte for byte. It is best effort: a log with no result line (a stopped
+run), or over 16 MiB, is left as it is, and a ledger that cannot be written loses that line,
+never the run; `vigil usage` counts ledger lines it cannot read and skips them. The ledger is not pruned: a line is about 300 bytes. Codex, Gemini CLI, Grok and
 opencode stay in text mode, since their JSON modes replace the readable progress with an
 event stream; their runs are not counted. `vigil usage [--days 30] [--json]` sums the ledger
 by job and model.

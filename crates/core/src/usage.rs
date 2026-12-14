@@ -26,7 +26,7 @@ use crate::paths::DataDir;
 const LEDGER: &str = "usage.jsonl";
 
 /// The most of an agent log read for its result: 16 MiB. Arbitrary, far above a final message;
-/// a longer log keeps its text and records nothing.
+/// a longer log is left as it is and records nothing.
 const LOG_LIMIT: u64 = 16 << 20;
 
 /// Which job an agent run was for.
@@ -117,7 +117,13 @@ struct ClaudeResult {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    subtype: Option<String>,
+    #[serde(default)]
     result: Option<String>,
+    /// Why a run failed, where an error result has no `result` (`error_max_turns`,
+    /// `error_during_execution`; Agent SDK result types).
+    #[serde(default)]
+    errors: Vec<serde_json::Value>,
     #[serde(default)]
     is_error: bool,
     #[serde(default)]
@@ -148,22 +154,26 @@ struct ClaudeModelUsage {
 /// log without a result (the run was stopped, or a stand-in agent wrote text) stays as it is,
 /// and a ledger that cannot be written loses that run's line, not the run.
 pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
-    let Ok(bytes) = paths::read_capped(log, LOG_LIMIT) else {
+    let Ok(bytes) = paths::read_capped(log, LOG_LIMIT + 1) else {
         return;
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let Some((at, result)) = text.lines().enumerate().find_map(|(i, line)| {
-        let result: ClaudeResult = serde_json::from_str(line).ok()?;
-        (result.kind == "result").then_some((i, result))
+    if bytes.len() as u64 > LOG_LIMIT {
+        return;
+    }
+    let mut start = 0;
+    let Some((line, result)) = bytes.split(|b| *b == b'\n').find_map(|line| {
+        let at = start;
+        start += line.len() + 1;
+        let result: ClaudeResult = serde_json::from_slice(line).ok()?;
+        (result.kind == "result").then_some((at..at + line.len(), result))
     }) else {
         return;
     };
-    let mut readable: Vec<&str> = text.lines().collect();
-    let message = result.result.as_deref().unwrap_or_default();
-    readable[at] = message;
-    let mut readable = readable.join("\n");
-    readable.push('\n');
-    drop(paths::replace_file(log, &readable));
+    // Only the result's line changes; whatever else the log holds stays byte for byte.
+    let mut readable = bytes[..line.start].to_vec();
+    readable.extend_from_slice(message(&result).as_bytes());
+    readable.extend_from_slice(&bytes[line.end..]);
+    drop(paths::overwrite_regular(log, &readable));
 
     let models = result
         .model_usage
@@ -190,6 +200,25 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
         models,
     };
     drop(append(ledger.data_dir, &entry));
+}
+
+/// What a text-mode run would have printed: the final message, or for an error result without
+/// one its subtype and errors, so a failed run's log still says why.
+fn message(result: &ClaudeResult) -> String {
+    if let Some(message) = &result.result {
+        return message.clone();
+    }
+    let errors: Vec<String> = result
+        .errors
+        .iter()
+        .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned))
+        .collect();
+    let subtype = result.subtype.as_deref().unwrap_or("no result");
+    if errors.is_empty() {
+        subtype.to_owned()
+    } else {
+        format!("{subtype}: {}", errors.join("; "))
+    }
 }
 
 /// Appends `entry` to the ledger in one write, so lines from the app and the CLI at once do not
@@ -238,14 +267,17 @@ pub fn summary(data_dir: &DataDir, days: u16) -> io::Result<Summary> {
 
 /// Sums the ledger's runs that ended at `since` or later.
 fn summary_since(data_dir: &DataDir, since: Timestamp) -> io::Result<Summary> {
-    let text = match fs::read_to_string(data_dir.state_dir().join(LEDGER)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let bytes = match fs::read(data_dir.state_dir().join(LEDGER)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
     let mut summary = Summary::default();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+    for line in bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+    {
+        let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
             summary.unreadable += 1;
             continue;
         };
@@ -332,6 +364,64 @@ mod tests {
     }
 
     #[test]
+    fn only_the_result_line_changes_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent-1.log");
+        let mut bytes = b"bad \xff byte\r\n".to_vec();
+        bytes.extend_from_slice(result("Done.").as_bytes());
+        bytes.extend_from_slice(b"\nafter, no newline");
+        fs::write(&log, &bytes).unwrap();
+        take_claude_result(&log, &ledger(&data_dir));
+        assert_eq!(
+            fs::read(&log).unwrap(),
+            b"bad \xff byte\r\nDone.\nafter, no newline"
+        );
+    }
+
+    #[test]
+    fn an_error_result_without_a_message_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent.log");
+        let error = json!({"type": "result", "subtype": "error_max_turns", "is_error": true,
+            "errors": ["Reached the turn limit", {"code": 7}]});
+        let bare = json!({"type": "result", "subtype": "error_during_execution"});
+        for (result, says) in [
+            (
+                error,
+                "error_max_turns: Reached the turn limit; {\"code\":7}\n",
+            ),
+            (bare, "error_during_execution\n"),
+        ] {
+            fs::write(&log, format!("{result}\n")).unwrap();
+            take_claude_result(&log, &ledger(&data_dir));
+            assert_eq!(fs::read_to_string(&log).unwrap(), says);
+        }
+        let ledger = fs::read_to_string(data_dir.state_dir().join(LEDGER)).unwrap();
+        assert!(ledger.contains(r#""error":true"#), "{ledger}");
+    }
+
+    #[test]
+    fn a_log_past_the_limit_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent.log");
+        let padding = usize::try_from(LOG_LIMIT).unwrap() + 1 - result("x").len() - 1;
+        let text = format!("{}\n{}", result("x"), "p".repeat(padding));
+        assert_eq!(text.len() as u64, LOG_LIMIT + 1);
+        fs::write(&log, &text).unwrap();
+        take_claude_result(&log, &ledger(&data_dir));
+        assert_eq!(fs::read(&log).unwrap().len() as u64, LOG_LIMIT + 1);
+        assert!(!data_dir.state_dir().join(LEDGER).exists());
+
+        let at_limit = &text[..text.len() - 1];
+        fs::write(&log, at_limit).unwrap();
+        take_claude_result(&log, &ledger(&data_dir));
+        assert!(fs::read_to_string(&log).unwrap().starts_with("x\n"));
+    }
+
+    #[test]
     fn a_log_without_a_result_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(tmp.path());
@@ -380,10 +470,16 @@ mod tests {
         let path = data_dir.state_dir().join(LEDGER);
         let mut ledger = fs::read_to_string(&path).unwrap();
         ledger.push_str("not json\n\n");
+        let mut ledger = ledger.into_bytes();
+        ledger.extend_from_slice(b"{\"cut\xe2\x82\n");
         fs::write(&path, ledger).unwrap();
 
         let sum = summary_since(&data_dir, "2026-02-01T00:00:00Z".parse().unwrap()).unwrap();
-        assert_eq!((sum.runs, sum.unreadable), (3, 1));
+        assert_eq!(
+            (sum.runs, sum.unreadable),
+            (3, 2),
+            "a line cut mid-character too"
+        );
         let sweep = &sum.jobs[&Job::Sweep];
         assert_eq!(sweep.runs, 2);
         assert_eq!(
