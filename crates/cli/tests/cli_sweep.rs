@@ -2121,6 +2121,16 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     assert_eq!(plan["items"][0]["decision"], "fix");
     assert_eq!(plan["items"][1]["decision"], "dismiss");
     assert_eq!(plan["items"][1]["findings"][0], keys[1].as_str());
+}
+
+#[test]
+fn a_review_asks_only_about_items_that_changed_since_the_last() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let keys = web_keys(&sandbox);
+    assert!(sandbox.cli("review", &["review"]).status.success());
+    let dirs = review_dirs(&sandbox);
+    let plan = json_file(&dirs[0].join("plan.json"));
 
     // A second review of the same items keeps the decisions without asking the agent (one
     // that would crash), keeps only its own folder, and prints the plan as JSON when asked.
