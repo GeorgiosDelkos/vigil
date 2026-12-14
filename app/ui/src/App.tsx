@@ -129,10 +129,30 @@ export function App() {
   // Whether the review's plan shows, over the main view or the list.
   const [planOpen, setPlanOpen] = createSignal(false);
 
+  // Asks Rust again, one request at a time: a sweep says "changed" at every step, and each ask
+  // reads every report, so asks that come while one runs make one more once it returns.
+  let asking = false;
+  let askAgain = false;
+  const reload = () => {
+    if (asking) {
+      askAgain = true;
+      return;
+    }
+    asking = true;
+    const done = () => {
+      asking = false;
+      if (askAgain) {
+        askAgain = false;
+        reload();
+      }
+    };
+    void Promise.resolve(refetch()).then(done, done);
+  };
+
   // Registered synchronously, so Solid runs the cleanup; the listener resolves later.
   const unlisten = listen("changed", () => {
     setNow(new Date());
-    void refetch();
+    reload();
   });
   onCleanup(() => void unlisten.then((stop) => stop()));
   const tick = setInterval(() => setNow(new Date()), 30_000);
@@ -142,7 +162,7 @@ export function App() {
   const poll = setInterval(() => {
     if (overview()?.status.state === "fixing") {
       setNow(new Date());
-      void refetch();
+      reload();
     }
   }, 4_000);
   onCleanup(() => clearInterval(poll));
@@ -218,7 +238,7 @@ export function App() {
                 now={now()}
                 onClose={() => {
                   setSettings(undefined);
-                  void refetch();
+                  reload();
                 }}
               />
             </Match>
