@@ -4,7 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
 import { advisory, component, finding, overview, settingsView } from "./fixtures.ts";
 import { sceneOf } from "./Orbit.tsx";
-import type { FixRunItem, Listed, Overview, ReportedFix, Status } from "./overview.ts";
+import type {
+  ApplyPreview,
+  FixRunItem,
+  Listed,
+  Overview,
+  PlanView,
+  ReportedFix,
+  Status,
+} from "./overview.ts";
 
 const invoke = vi.hoisted(() => vi.fn());
 const handlers = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
@@ -2142,5 +2150,152 @@ describe("an update", () => {
     render(() => <App />);
     expect(await screen.findByText("Choose an agent to start")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Restart to update" })).toBeNull();
+  });
+});
+
+/** A plan that fixes openssl on This Mac, dismisses zlib and leaves lodash. */
+function plan(changes: Partial<PlanView> = {}): PlanView {
+  return {
+    reviewed: new Date(Date.now() - 5 * 60_000).toISOString(),
+    agent: "Claude Code",
+    summary: "Fix 1, dismiss 1, leave 1: a major upgrade.",
+    stale: false,
+    fix: 1,
+    dismiss: 1,
+    leave: 1,
+    items: [
+      {
+        key: "00000000000000a1",
+        name: "openssl 3.0.1",
+        target: "This Mac",
+        severity: "high",
+        known_exploited: true,
+        decision: "fix",
+        reason: "3.0.1 is in range; 3.0.15 fixes it",
+        fix: "Upgrade openssl",
+        fix_kind: "run",
+      },
+      {
+        key: "00000000000000b2",
+        name: "zlib 1.3",
+        target: "This Mac",
+        severity: "low",
+        known_exploited: false,
+        decision: "dismiss",
+        reason: "the affected function is not built",
+        fix: "Upgrade zlib",
+        fix_kind: "run",
+      },
+      {
+        key: "00000000000000c3",
+        name: "lodash 3.10",
+        target: "me/app",
+        severity: "medium",
+        known_exploited: false,
+        decision: "leave",
+        reason: "a major upgrade",
+        fix: "Upgrade lodash to 4",
+        fix_kind: "run",
+      },
+    ],
+    ...changes,
+  };
+}
+
+function applyPreview(number: number, skip: readonly string[]): ApplyPreview {
+  return {
+    preview: number,
+    confirm: skip.includes("00000000000000b2") ? "Apply: fix 1" : "Apply: fix 1, dismiss 1",
+    dismissals: skip.includes("00000000000000b2")
+      ? []
+      : [
+          {
+            key: "00000000000000b2",
+            name: "zlib 1.3",
+            target: "This Mac",
+            reason: "the affected function is not built",
+          },
+        ],
+    runs: [
+      {
+        destination: "this Mac",
+        agent: "claude",
+        items: [
+          {
+            key: "00000000000000a1",
+            name: "openssl 3.0.1",
+            summary: "Upgrade openssl",
+            steps: ["Check nothing pins openssl"],
+            commands: ["brew upgrade openssl"],
+          },
+        ],
+        notes: [],
+      },
+    ],
+  };
+}
+
+describe("the review's plan", () => {
+  it("opens from the main view, shows every fix it runs, and applies the plan shown", async () => {
+    shown = { ...two(), plan: plan() };
+    let asked = 0;
+    answer({
+      plan_preview: (args) => applyPreview(++asked, (args as { skip: string[] }).skip),
+      fix: () => null,
+    });
+    render(() => <App />);
+    fireEvent.click(await screen.findByText("Plan ready: fix 1, dismiss 1"));
+    expect(await screen.findByText("Fix 1, dismiss 1, leave 1: a major upgrade.")).toBeTruthy();
+    for (const [group, name, reason] of [
+      ["Fix", "openssl 3.0.1", "3.0.1 is in range; 3.0.15 fixes it"],
+      ["Dismiss", "zlib 1.3", "the affected function is not built"],
+      ["Left for you", "lodash 3.10", "a major upgrade"],
+    ] as const) {
+      const list = screen.getByRole("list", { name: group });
+      expect(within(list).getByText(name)).toBeTruthy();
+      expect(within(list).getByText(reason)).toBeTruthy();
+    }
+    // What is left for the user has no tick: approving never touches it.
+    expect(screen.queryByLabelText("Left for you lodash 3.10")).toBeNull();
+    expect(invoke).toHaveBeenCalledWith("plan_preview", { skip: [] });
+    expect(await screen.findByLabelText("Commands for openssl 3.0.1")).toBeTruthy();
+    expect(screen.getByText("Check nothing pins openssl")).toBeTruthy();
+
+    // Unticking asks Rust again, and the button runs the newer preview.
+    fireEvent.click(screen.getByLabelText("Dismiss zlib 1.3"));
+    expect(invoke).toHaveBeenLastCalledWith("plan_preview", { skip: ["00000000000000b2"] });
+    fireEvent.click(await screen.findByText("Apply: fix 1"));
+    expect(invoke).toHaveBeenCalledWith("fix", { preview: 2 });
+    expect((screen.getByText("Apply: fix 1") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("cannot apply a plan a sweep overtook, and reviews again", async () => {
+    shown = { ...two(), plan: plan({ stale: true }) };
+    answer({ review_now: () => null });
+    render(() => <App />);
+    fireEvent.click(await screen.findByText("Plan out of date"));
+    expect(await screen.findByText(/A sweep ran since this review/)).toBeTruthy();
+    expect(invoke).not.toHaveBeenCalledWith("plan_preview", expect.anything());
+    expect(screen.queryByLabelText("Fix openssl 3.0.1")).toBeNull();
+    expect(screen.queryByText(/^Apply/)).toBeNull();
+    fireEvent.click(screen.getByText("Review again"));
+    expect(invoke).toHaveBeenCalledWith("review_now");
+  });
+
+  it("shows a running review, which can be cancelled, and starts one from the menu", async () => {
+    shown = {
+      ...two(),
+      busy: true,
+      status: { state: "reviewing", started: new Date().toISOString(), stopping: false },
+    };
+    answer({ cancel_sweep: () => null, review_now: () => null });
+    await openList();
+    expect(await screen.findByText("Checking each finding and its fix")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(invoke).toHaveBeenCalledWith("cancel_sweep");
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByText("Review what is open"));
+    expect(invoke).toHaveBeenCalledWith("review_now");
   });
 });

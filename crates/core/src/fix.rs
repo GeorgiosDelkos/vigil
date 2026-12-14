@@ -132,6 +132,11 @@ impl FixPlan {
         self.finding.key
     }
 
+    /// The finding's one-line title, as the fix history names it.
+    pub fn title(&self) -> &str {
+        &self.finding.title
+    }
+
     /// When the sweep that found it started.
     pub fn found(&self) -> Timestamp {
         self.finding.found
@@ -1314,6 +1319,63 @@ impl FixRun {
             items,
             summary,
             log,
+        }
+    }
+
+    /// Several runs as one, for a plan applied run by run: every run's rows in order, one
+    /// summary line over all of them, and the logs one after another, each under the `heading`
+    /// given with its run ("This Mac").
+    pub fn joined(runs: Vec<(String, Self)>) -> Self {
+        let mut items = Vec::new();
+        let mut text = String::new();
+        let mut notes = Vec::new();
+        for (heading, run) in runs {
+            items.extend(run.items);
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "== {} ==\n{}",
+                sweep::plain(&heading),
+                run.log.text
+            ));
+            notes.extend(
+                run.log
+                    .note
+                    .map(|n| format!("{}: {n}", sweep::plain(&heading))),
+            );
+        }
+        let summary = run_summary(&items);
+        Self {
+            items,
+            summary,
+            log: LogTail {
+                text,
+                note: (!notes.is_empty()).then(|| notes.join(" ")),
+            },
+        }
+    }
+
+    /// The rows of items whose run did not start, each with no result and `why`.
+    pub fn not_run(names: Vec<String>, why: &str) -> Self {
+        let items: Vec<FixRunItem> = names
+            .into_iter()
+            .map(|name| FixRunItem {
+                name: sweep::plain(&name),
+                state: Outcome::Unknown,
+                state_label: "not run",
+                summary: sweep::plain(why),
+                pull_request: None,
+            })
+            .collect();
+        let summary = run_summary(&items);
+        Self {
+            items,
+            summary,
+            log: LogTail {
+                text: String::new(),
+                note: None,
+            },
         }
     }
 

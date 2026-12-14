@@ -8,7 +8,8 @@
 [models]
 
 # Sweep automatically every N hours (every_hours = 24). Leave it unset to sweep only on
-# demand.
+# demand. After each scheduled sweep the agent reviews what is open and plans what to fix,
+# dismiss or leave, for you to approve; review = false turns that off.
 [schedule]
 
 # How far back the first advisory download goes: "all", or a date like "2025-01-31".

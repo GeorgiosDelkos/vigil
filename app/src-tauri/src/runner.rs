@@ -35,10 +35,14 @@ use tauri::AppHandle;
 use tauri::Emitter as _;
 use tauri::Manager as _;
 use tauri_plugin_notification::NotificationExt as _;
+use vigil_core::ApplyError;
+use vigil_core::ApplyPlan;
+use vigil_core::ApplyProgress;
 use vigil_core::Cancel;
 use vigil_core::Config;
 use vigil_core::Confirmed;
 use vigil_core::DataDir;
+use vigil_core::Decision;
 use vigil_core::FixAllPlan;
 use vigil_core::FixPlan;
 use vigil_core::FixProgress;
@@ -46,12 +50,15 @@ use vigil_core::FixRun;
 use vigil_core::LogTail;
 use vigil_core::Progress;
 use vigil_core::Report;
+use vigil_core::ReviewError;
 use vigil_core::SweepError;
 use vigil_core::Targets;
 use vigil_core::alerts;
 use vigil_core::clean_up_interrupted;
 use vigil_core::error_chain;
 use vigil_core::last_sweep_started;
+use vigil_core::review;
+use vigil_core::run_apply;
 use vigil_core::run_fix;
 use vigil_core::run_fix_all;
 use vigil_core::sweep;
@@ -100,6 +107,9 @@ struct Shared {
     updates: Updates,
     /// The plan of the last confirmation shown, which Run fix or Fix all runs.
     previews: Previews<Previewed>,
+    /// The targets an applied plan fixed, swept once the user closes its results, so the next
+    /// sweep confirms the fixes without replacing the results they are reading.
+    follow_up: Vec<String>,
 }
 
 /// A plan a confirmation showed.
@@ -107,6 +117,8 @@ struct Shared {
 pub(crate) enum Previewed {
     One(FixPlan),
     All(FixAllPlan),
+    /// A review's plan, as its approval showed it.
+    Apply(ApplyPlan),
 }
 
 /// The plan of the last confirmation shown, under its number. One at a time: the popover shows
@@ -190,6 +202,26 @@ pub(crate) enum Status {
         /// When the current step started.
         step_started: Timestamp,
     },
+    /// The agent is reviewing what is open, to plan what to fix (`vigil_core::review`).
+    Reviewing {
+        /// When it started.
+        started: Timestamp,
+        /// Whether the user cancelled it, and it is stopping.
+        stopping: bool,
+    },
+    /// An approved plan is being applied: its dismissals, then one fix run per target.
+    Applying {
+        /// Its steps' labels, in order ([`ApplyPlan::labels`]).
+        labels: Vec<String>,
+        /// The step that runs.
+        at: usize,
+        /// The agent's last line of output while a fix runs.
+        activity: Option<String>,
+        /// When it started.
+        started: Timestamp,
+        /// When the current step started.
+        step_started: Timestamp,
+    },
     /// A confirmed fix is running.
     Fixing {
         /// What it fixes, one line.
@@ -234,7 +266,13 @@ pub(crate) enum Status {
 impl Status {
     /// Whether a sweep or a fix runs.
     pub(crate) fn is_busy(&self) -> bool {
-        matches!(self, Self::Sweeping { .. } | Self::Fixing { .. })
+        matches!(
+            self,
+            Self::Sweeping { .. }
+                | Self::Fixing { .. }
+                | Self::Reviewing { .. }
+                | Self::Applying { .. }
+        )
     }
 }
 
@@ -260,6 +298,7 @@ impl Runner {
                 quit: Quit::No,
                 updates: Updates::default(),
                 previews: Previews::new(),
+                follow_up: Vec::new(),
             }),
         }
     }
@@ -299,6 +338,8 @@ impl Runner {
         match shared.status {
             Status::Sweeping { .. } => return Err("a sweep is running"),
             Status::Fixing { .. } => return Err("a fix is running"),
+            Status::Reviewing { .. } => return Err("a review is running"),
+            Status::Applying { .. } => return Err("a plan is being applied"),
             // A new sweep or fix replaces the last fix's results.
             Status::Idle | Status::Fixed { .. } | Status::Failed { .. } => {}
         }
@@ -310,12 +351,15 @@ impl Runner {
         Ok(shared.cancel.clone())
     }
 
-    /// Sets the status back to idle if a fix's results show, in one step under the lock.
-    fn close_results(&self) {
+    /// Sets the status back to idle if a fix's results show, in one step under the lock, and
+    /// returns the targets an applied plan left to sweep.
+    fn close_results(&self) -> Vec<String> {
         let mut shared = self.lock();
         if matches!(shared.status, Status::Fixed { .. }) {
             shared.status = Status::Idle;
+            return std::mem::take(&mut shared.follow_up);
         }
+        Vec::new()
     }
 
     /// The end of the last fix's `agent.log`, while its results show. The run read it before
@@ -400,21 +444,93 @@ impl Runner {
 ///
 /// Fails when a sweep or a fix started from the app is already running.
 pub(crate) fn start(app: &AppHandle) -> Result<(), &'static str> {
+    start_sweep(app, None, false)
+}
+
+/// Starts a sweep of `only` those targets, or of every target, on its own thread; with
+/// `then_review`, a review of what is open follows a sweep that got a verdict for every target
+/// (`[schedule] review`, for scheduled sweeps).
+fn start_sweep(
+    app: &AppHandle,
+    only: Option<Vec<String>>,
+    then_review: bool,
+) -> Result<(), &'static str> {
     let runner = app.state::<Runner>();
     // Read once: the targets shown as pending are the ones the sweep takes, so its place and
     // percentage cannot disagree with an edit made while it starts.
     let config = runner.config();
-    let pending = config.as_ref().map(target_names).unwrap_or_default();
+    let pending = match &only {
+        Some(targets) => targets.clone(),
+        None => config.as_ref().map(target_names).unwrap_or_default(),
+    };
     let cancel = runner.claim(sweeping(pending, Timestamp::now()))?;
     changed(app);
     let app = app.clone();
     thread::spawn(move || {
         // A panic in the sweep would otherwise leave the status at sweeping for good, and
         // every later start would be refused.
-        let status = panic::catch_unwind(AssertUnwindSafe(|| run(&app, config, &cancel)))
-            .unwrap_or_else(|_| Status::Failed {
-                error: "Last sweep: the sweep stopped unexpectedly".to_owned(),
-            });
+        let status = panic::catch_unwind(AssertUnwindSafe(|| {
+            run(&app, config, only.as_deref(), &cancel)
+        }))
+        .unwrap_or_else(|_| Status::Failed {
+            error: "Last sweep: the sweep stopped unexpectedly".to_owned(),
+        });
+        let review = then_review && matches!(status, Status::Idle) && !cancel.is_cancelled();
+        app.state::<Runner>().set(status);
+        changed(&app);
+        if review {
+            // Refused only when something started meanwhile; the next scheduled sweep tries
+            // again.
+            start_review(&app).ok();
+        }
+    });
+    Ok(())
+}
+
+/// Starts a review of every open item on its own thread (`vigil_core::review`). It reads only,
+/// so the user can cancel it. A plan it writes waits in the popover for the user's approval,
+/// and a notification says so.
+///
+/// # Errors
+///
+/// Fails when a sweep, review or fix is running.
+pub(crate) fn start_review(app: &AppHandle) -> Result<(), &'static str> {
+    let runner = app.state::<Runner>();
+    let config = runner.config();
+    let cancel = runner.claim(Status::Reviewing {
+        started: Timestamp::now(),
+        stopping: false,
+    })?;
+    changed(app);
+    let app = app.clone();
+    thread::spawn(move || {
+        let status = panic::catch_unwind(AssertUnwindSafe(|| {
+            let runner = app.state::<Runner>();
+            let config = config?;
+            match review(runner.data_dir(), &config, &mut |_| {}, &cancel) {
+                Ok(Some(plan)) => {
+                    let fix = plan.with(Decision::Fix).count();
+                    let dismiss = plan.with(Decision::Dismiss).count();
+                    if fix + dismiss > 0 {
+                        // Best effort, as for a sweep's notification.
+                        drop(
+                            app.notification()
+                                .builder()
+                                .title(format!("A plan is ready: fix {fix}, dismiss {dismiss}"))
+                                .body(plan.summary.clone())
+                                .show(),
+                        );
+                    }
+                    Ok(Status::Idle)
+                }
+                Ok(None) | Err(ReviewError::Cancelled) => Ok(Status::Idle),
+                Err(e) => Err(error_chain(&e)),
+            }
+        }))
+        .unwrap_or_else(|_| Err("the review stopped unexpectedly".to_owned()));
+        let status = status.unwrap_or_else(|error| Status::Failed {
+            error: format!("Last review: {error}"),
+        });
         app.state::<Runner>().set(status);
         changed(&app);
     });
@@ -448,8 +564,10 @@ fn sweeping(pending: Vec<String>, now: Timestamp) -> Status {
 pub(crate) fn cancel_sweep(app: &AppHandle) -> Result<(), &'static str> {
     let runner = app.state::<Runner>();
     let mut shared = runner.lock();
-    let Status::Sweeping { stopping, .. } = &mut shared.status else {
-        return Err("no sweep is running");
+    let (Status::Sweeping { stopping, .. } | Status::Reviewing { stopping, .. }) =
+        &mut shared.status
+    else {
+        return Err("no sweep or review is running");
     };
     *stopping = true;
     shared.cancel.cancel();
@@ -499,20 +617,40 @@ pub(crate) fn must_wait_to_quit(app: &AppHandle) -> bool {
 
 /// Runs one sweep with the config `start` read, and returns the status it leaves: idle when it
 /// was cancelled.
-fn run(app: &AppHandle, config: Result<Config, String>, cancel: &Cancel) -> Status {
+fn run(
+    app: &AppHandle,
+    config: Result<Config, String>,
+    only: Option<&[String]>,
+    cancel: &Cancel,
+) -> Status {
     let runner = app.state::<Runner>();
     let swept = config.and_then(|config| {
         let mut progress = |p: Progress<'_>| {
             advance(&mut runner.lock().status, &p);
             changed(app);
         };
-        match sweep(
-            runner.data_dir(),
-            &config,
-            Targets::All,
-            &mut progress,
-            cancel,
-        ) {
+        let swept = match only {
+            None => sweep(
+                runner.data_dir(),
+                &config,
+                Targets::All,
+                &mut progress,
+                cancel,
+            ),
+            // One target at a time, as a sweep of every target goes.
+            Some(targets) => targets.iter().try_fold(Vec::new(), |mut all, target| {
+                let reports = sweep(
+                    runner.data_dir(),
+                    &config,
+                    Targets::Only(target),
+                    &mut progress,
+                    cancel,
+                )?;
+                all.extend(reports);
+                Ok(all)
+            }),
+        };
+        match swept {
             Err(SweepError::Cancelled) => Ok(None),
             swept => swept.map(Some).map_err(|e| error_chain(&e)),
         }
@@ -603,8 +741,120 @@ pub(crate) fn start_fix(app: &AppHandle, preview: u64) -> Result<(), String> {
                 Ok(FixRun::all(&plan, records, log))
             });
         }
+        Previewed::Apply(plan) => start_apply(app, plan)?,
     }
     Ok(())
+}
+
+/// Applies the approved plan on its own thread: the status steps through
+/// [`ApplyPlan::labels`], and the fix runs' results then show as one [`Status::Fixed`]. Closing
+/// them sweeps the targets it fixed ([`close_fix`]). A plan that only dismissed goes back to
+/// idle, its items gone from the lists.
+fn start_apply(app: &AppHandle, plan: ApplyPlan) -> Result<(), &'static str> {
+    let runner = app.state::<Runner>();
+    let now = Timestamp::now();
+    let cancel = runner.claim(Status::Applying {
+        labels: plan.labels(),
+        at: 0,
+        activity: None,
+        started: now,
+        step_started: now,
+    })?;
+    changed(app);
+    let app = app.clone();
+    thread::spawn(move || {
+        let runner = app.state::<Runner>();
+        let done = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut progress = |p: ApplyProgress| {
+                advance_apply(&mut runner.lock().status, &plan, &p);
+                changed(&app);
+            };
+            run_apply(
+                runner.data_dir(),
+                &plan,
+                Confirmed::Asked,
+                &mut progress,
+                &cancel,
+            )
+        }))
+        .unwrap_or_else(|_| {
+            Err(ApplyError::Stale {
+                why: "applying stopped unexpectedly".to_owned(),
+            })
+        });
+        let mut shared = runner.lock();
+        shared.status = match done {
+            Ok((applied, Some(run))) => {
+                shared.follow_up = applied.runs.iter().map(|r| r.target.clone()).collect();
+                shared.follow_up.dedup();
+                Status::Fixed {
+                    title: applied_title(applied.dismissed.len(), plan.fixes()),
+                    place: places(
+                        &applied
+                            .runs
+                            .iter()
+                            .map(|r| r.target.as_str())
+                            .collect::<Vec<_>>(),
+                    ),
+                    run,
+                    finished: Timestamp::now(),
+                }
+            }
+            Ok((_, None)) | Err(ApplyError::Cancelled) => Status::Idle,
+            Err(e) => Status::Failed {
+                error: format!("Last plan: {}", error_chain(&e)),
+            },
+        };
+        drop(shared);
+        changed(&app);
+    });
+    Ok(())
+}
+
+/// The results' title of a plan that dismissed `dismissed` findings and ran `fixes` fixes.
+fn applied_title(dismissed: usize, fixes: usize) -> String {
+    let fixes = if fixes == 1 {
+        "1 fix".to_owned()
+    } else {
+        format!("{fixes} fixes")
+    };
+    match dismissed {
+        0 => format!("The plan: {fixes}"),
+        1 => format!("The plan: {fixes}, 1 finding dismissed"),
+        n => format!("The plan: {fixes}, {n} findings dismissed"),
+    }
+}
+
+/// The targets' labels, joined: "This Mac, web".
+fn places(targets: &[&str]) -> String {
+    let mut labels: Vec<&str> = targets.iter().map(|t| target_label(t)).collect();
+    labels.dedup();
+    labels.join(", ")
+}
+
+/// Moves an applying plan's status on by one progress event.
+fn advance_apply(status: &mut Status, plan: &ApplyPlan, progress: &ApplyProgress) {
+    let Status::Applying {
+        at,
+        activity,
+        step_started,
+        ..
+    } = status
+    else {
+        return;
+    };
+    match progress.step(plan) {
+        Some(step) => {
+            *at = step;
+            *activity = None;
+            *step_started = Timestamp::now();
+        }
+        None => {
+            if let ApplyProgress::Fix(fix) = progress {
+                *activity = fix.activity();
+            }
+        }
+    }
 }
 
 /// The status of a fix that has just been claimed. Claimed means started: its first step is
@@ -682,8 +932,12 @@ fn finished(status: &Status, done: Result<FixRun, String>) -> Status {
 /// Does nothing unless they show, so a second click, or one that lands after a sweep started,
 /// changes nothing.
 pub(crate) fn close_fix(app: &AppHandle) {
-    app.state::<Runner>().close_results();
+    let follow_up = app.state::<Runner>().close_results();
     changed(app);
+    if !follow_up.is_empty() {
+        // Refused only when something started meanwhile; the next sweep confirms the fixes.
+        start_sweep(app, Some(follow_up), false).ok();
+    }
 }
 
 /// The end of the last fix's `agent.log`, while its results show.
@@ -715,7 +969,11 @@ fn verdicts(reports: &[Report]) -> Status {
 fn schedule_failed(status: &mut Status, error: String) {
     match status {
         Status::Idle | Status::Failed { .. } => *status = Status::Failed { error },
-        Status::Sweeping { .. } | Status::Fixing { .. } | Status::Fixed { .. } => {}
+        Status::Sweeping { .. }
+        | Status::Fixing { .. }
+        | Status::Fixed { .. }
+        | Status::Reviewing { .. }
+        | Status::Applying { .. } => {}
     }
 }
 
@@ -771,7 +1029,7 @@ pub(crate) fn schedule(app: AppHandle) {
             if config.schedule.due(last, Timestamp::now()) {
                 // Refused only when a sweep or fix from the popover is running; this check is
                 // then skipped.
-                start(&app).ok();
+                start_sweep(&app, None, config.review_after_sweep).ok();
             }
         }
     });
@@ -942,6 +1200,65 @@ mod tests {
         runner.set(Status::Idle);
         runner.claim(sweep).unwrap();
         assert_eq!(runner.claim(fix_all()).unwrap_err(), "a sweep is running");
+    }
+
+    #[test]
+    fn a_review_or_a_plan_holds_the_runner_too() {
+        let runner = nowhere();
+        let reviewing = Status::Reviewing {
+            started: Timestamp::UNIX_EPOCH,
+            stopping: false,
+        };
+        runner.claim(reviewing.clone()).unwrap();
+        assert!(runner.status().is_busy());
+        let sweep = sweeping(Vec::new(), Timestamp::UNIX_EPOCH);
+        assert_eq!(
+            runner.claim(sweep.clone()).unwrap_err(),
+            "a review is running"
+        );
+        assert_eq!(runner.claim(fixing()).unwrap_err(), "a review is running");
+
+        runner.set(Status::Applying {
+            labels: vec!["dismissing 1 item".to_owned()],
+            at: 0,
+            activity: None,
+            started: Timestamp::UNIX_EPOCH,
+            step_started: Timestamp::UNIX_EPOCH,
+        });
+        assert_eq!(runner.claim(sweep).unwrap_err(), "a plan is being applied");
+        assert_eq!(
+            runner.claim(reviewing).unwrap_err(),
+            "a plan is being applied"
+        );
+    }
+
+    #[test]
+    fn closing_an_applied_plan_s_results_hands_over_its_targets_once() {
+        let runner = nowhere();
+        runner.set(Status::Fixed {
+            title: "t".to_owned(),
+            place: "This Mac".to_owned(),
+            run: partial_run(),
+            finished: Timestamp::UNIX_EPOCH,
+        });
+        runner.lock().follow_up = vec!["mac".to_owned(), "server:web".to_owned()];
+        assert_eq!(runner.close_results(), ["mac", "server:web"]);
+        assert!(matches!(runner.status(), Status::Idle));
+        assert!(runner.close_results().is_empty(), "only once");
+    }
+
+    #[test]
+    fn an_applied_plan_is_titled_by_what_it_did() {
+        assert_eq!(applied_title(0, 1), "The plan: 1 fix");
+        assert_eq!(
+            applied_title(1, 2),
+            "The plan: 2 fixes, 1 finding dismissed"
+        );
+        assert_eq!(
+            applied_title(3, 2),
+            "The plan: 2 fixes, 3 findings dismissed"
+        );
+        assert_eq!(places(&["mac", "mac", "github:o/r"]), "This Mac, o/r");
     }
 
     /// A single fix's record, ended `partial`.

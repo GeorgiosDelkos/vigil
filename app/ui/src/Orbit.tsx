@@ -24,6 +24,10 @@ export type OrbitActions = {
   readonly onList: () => void;
   /** Opens one target's findings, by its line's key. */
   readonly onTarget: (key: string) => void;
+  /** Opens the review's plan. */
+  readonly onPlan: () => void;
+  /** Starts a review of what is open. */
+  readonly onReview: () => void;
   readonly onSweep: () => void;
   readonly onCancel: () => void;
   readonly onReport: () => void;
@@ -51,6 +55,8 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
     props.overview.status.state === "sweeping" ? props.overview.status : null;
   const clear = () => sweeping() === null && props.overview.all_clear;
   const failed = () => (props.overview.status.state === "failed" ? props.overview.status : null);
+  const reviewing = () =>
+    props.overview.status.state === "reviewing" ? props.overview.status : null;
 
   return (
     <section class="orbit" classList={{ green: clear() }}>
@@ -68,7 +74,11 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
             {(s) => `sweeping ${s().current ?? ""}`}
           </Show>
         </span>
-        <Menu onSettings={props.actions.onSettings} onError={props.actions.onError} />
+        <Menu
+          onSettings={props.actions.onSettings}
+          onReview={props.actions.onReview}
+          onError={props.actions.onError}
+        />
       </div>
       <Show when={failed()}>{(f) => <p class="banner bad">{f().error}</p>}</Show>
       <div class="stage">
@@ -87,6 +97,35 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
           shows the targets only, and a target's row leads to its findings and their fixes. */}
       <Switch>
         <Match when={sweeping()}>{(s) => <Progress status={s()} now={props.now} />}</Match>
+        <Match when={reviewing()}>
+          {(r) => (
+            <p class="orbit-hint">
+              {r().stopping
+                ? "Stopping the review…"
+                : `Reviewing what is open · started ${since(r().started, props.now)} ago`}
+            </p>
+          )}
+        </Match>
+        <Match when={!props.overview.busy && props.overview.plan}>
+          {(plan) => (
+            <button type="button" class="recent glass" onClick={() => props.actions.onPlan()}>
+              <span class="glow" style={{ "--c": "var(--n-cyan)" }} />
+              <span>
+                <b>
+                  {plan().stale
+                    ? "Plan out of date"
+                    : `Plan ready: fix ${plan().fix}, dismiss ${plan().dismiss}`}
+                </b>
+                <small>
+                  by {plan().agent} · reviewed {since(plan().reviewed, props.now)} ago
+                </small>
+              </span>
+              <span class="go" aria-hidden="true">
+                ›
+              </span>
+            </button>
+          )}
+        </Match>
         <Match when={clear()}>
           <button type="button" class="recent glass" onClick={() => props.actions.onList()}>
             <span class="glow" style={{ "--c": "var(--n-green)" }} />
@@ -110,7 +149,7 @@ export function Orbit(props: { overview: Overview; now: Date; actions: OrbitActi
         sweeping={sweeping() !== null}
         onOpen={props.actions.onTarget}
       />
-      <Actions sweeping={sweeping()} actions={props.actions} />
+      <Actions sweeping={sweeping()} reviewing={reviewing()} actions={props.actions} />
       <Show when={props.overview.disk}>{(disk) => <DiskRow disk={disk()} />}</Show>
     </section>
   );
@@ -316,11 +355,15 @@ export function TargetFigures(props: {
   );
 }
 
-function Actions(props: { sweeping: Sweeping | null; actions: OrbitActions }) {
+function Actions(props: {
+  sweeping: Sweeping | null;
+  reviewing: { readonly stopping: boolean } | null;
+  actions: OrbitActions;
+}) {
   return (
     <div class="orbit-foot">
       <Show
-        when={props.sweeping}
+        when={props.sweeping ?? props.reviewing}
         fallback={
           <button type="button" class="orbit-btn" onClick={() => props.actions.onSweep()}>
             Sweep now

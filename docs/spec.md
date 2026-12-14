@@ -1073,7 +1073,8 @@ The owner asked that the user not have to click Fix on each finding: after a swe
 reviews what is open and proposes what to fix, and one button carries the plan out. Built in
 steps: (1) the review and `vigil review`; (2) applying a plan, `vigil apply`; (3) the app's plan
 screen and Approve, a review after each scheduled sweep (a setting turns it off), and a sweep
-of the targets a plan fixed once it has run; (4) docs. Decided with the owner:
+of the targets a plan fixed once it has run; (4) docs. Built 2026-12-14 in PRs #101 to #103,
+with the docs in #103. Decided with the owner:
 
 - A separate agent run, not part of the sweep: a second, independent look over every target
   at once, which can be run again without sweeping.
@@ -1113,6 +1114,26 @@ Applying a plan (step 2, `apply`):
   next target's; a cancel stops after the current run.
 - Applied once: `applied.json` is written in the review folder before anything changes, and
   records what was dismissed and each run's outcome when it ends; a second apply is refused.
+
+In the app (step 3):
+
+- A scheduled sweep that got a verdict for every target is followed by a review, unless
+  `[schedule] review = false` (Settings > Schedule > Review). Sweep now and the sweep after a
+  plan are not, so nothing loops. "Review what is open" in the menu starts one by hand. A
+  review is a busy state like a sweep (tray: sweeping icon, "reviewing what is open") and can
+  be cancelled, as it only reads. A plan with something to fix or dismiss raises a
+  notification: "A plan is ready: fix 3, dismiss 1".
+- The main view shows "Plan ready: fix N, dismiss M" (or "Plan out of date" once a target was
+  swept since) under the vortex, in no box; it opens the plan: the agent's summary, then Fix,
+  Dismiss and Left for you, each item with its reason. Fix and Dismiss items have a tick.
+- Below, what approving carries out, as `plan_apply` checked it: every fix run with its
+  destination, agent, steps and commands, and the dismissals. Unticking asks Rust again; the
+  button ("Apply: fix 3, dismiss 1") runs the plan kept under that preview's number, as Fix
+  and Fix all do. An out-of-date plan has no button, only Review again.
+- Applying shows in the fixing view, one step per run ("dismissing 1 item", "fixing 2 on This
+  Mac", "fixing <title>"), with no Cancel; its results show in the results view, every run's
+  rows together. Closing them sweeps the targets it fixed, so the fixes are confirmed without
+  replacing results the user is still reading.
 
 ### Agent adapters
 
@@ -1733,6 +1754,10 @@ files.
   terminal escapes.
 - Sweep runs have no timeout and no transcript (user's choice). `agent-<attempt>.log` captures
   stdout and stderr only.
+- A review reads the same untrusted text as a sweep and could be steered to plan a wrong
+  dismissal or fix. It runs restricted, its plan is validated like findings, and nothing in
+  it runs before the user approves it with every dismissal's reason and every fix's commands
+  in view; items can be unticked, and a dismissal undone with `undismiss`.
 - Agent cost: sequential per-target runs; feed pre-filtering keeps context small.
 
 ## Implementation order
@@ -1755,7 +1780,9 @@ toml, reqwest, clap, zip) before adding them.
    step 7.
 9. Tauri app: tray, popover, notifications, autostart, scheduler (PR 11, 9a); finding details
    and fix confirmation in a window (9b).
-10. Later: signing + notarization in CI once an Apple Developer account is available.
+10. Review and plan: `vigil review` (PR #101), `vigil apply` (PR #102), the app's plan screen,
+    review after scheduled sweeps and docs (PR #103).
+11. Later: signing + notarization in CI once an Apple Developer account is available.
 
 ## Verification
 
@@ -1769,5 +1796,6 @@ toml, reqwest, clap, zip) before adding them.
   `mutants` (decided 2026-11-17: about 2 hours per shard on CI against 18 minutes locally).
 - End to end: `vigil sweep` against this Mac with a real agent and a test repo;
   then `cargo tauri dev`, run a sweep from the tray, confirm icon state, notification,
-  report files, and a fix plan + apply on a deliberately outdated Homebrew formula.
+  report files, and a fix plan + apply on a deliberately outdated Homebrew formula; then a
+  review of what is open, its plan applied from the app, and the follow-up sweep.
 - Zero warnings: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, oxlint/tsc.

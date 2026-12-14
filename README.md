@@ -34,6 +34,7 @@ It sweeps three kinds of target in one pass:
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
 - [How a sweep works](#how-a-sweep-works)
+- [Review and plan](#review-and-plan)
 - [Safety model](#safety-model)
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
@@ -63,6 +64,12 @@ It sweeps three kinds of target in one pass:
   Vigil says "1 fix to confirm" rather than all clear. One that opened a pull request stays
   open as "Pull request open". A later sweep that no longer finds the problem confirms the
   fix; one that still finds it marks it "Still found after a fix" and counts it as open.
+- **A plan instead of a click per fix.** After a scheduled sweep, the agent reviews what is
+  open a second time, reading the advisories itself, and plans what to fix, what to dismiss
+  and what to leave for you, each with a reason. The main view says "Plan ready"; the plan
+  shows every fix's exact commands, you untick what you want to keep out, and one button
+  applies the rest. Closing its results sweeps the fixed targets to confirm the fixes. The
+  review only reads, like a sweep; `review = false` under `[schedule]` turns it off.
 - **Quiet until it matters.** The menu-bar icon turns red for an open critical finding,
   orange for a high one, and stays green otherwise, and a notification arrives only for new critical or high findings and issues.
 - **Files you own.** Configuration, reports, dismissals and fix history are plain TOML, JSON
@@ -127,12 +134,45 @@ Targets are swept one after another, each in its own folder under `sweeps/<time>
    the agent's evidence for each finding. New critical and high findings raise a
    notification.
 
+## Review and plan
+
+```mermaid
+flowchart LR
+    A[Sweep<br>reports] --> B[Review<br>restricted, read-only]
+    B --> C[plan.json<br>validated]
+    C --> D[Plan screen<br>untick, see commands]
+    D -->|one approval| E[Dismissals<br>and fixes]
+    E --> F[Sweep of the<br>fixed targets]
+```
+
+After a scheduled sweep, a second agent run reviews every open item on every target at once:
+
+1. **Items.** Vigil lists what the popover shows as open: a component with its findings, or an
+   issue. Fixes reported done or waiting in a pull request are left out. With nothing open,
+   no agent runs.
+2. **Decisions.** The agent reads the sweep's evidence and each target's bundle, checks the
+   advisories itself, and decides per item: `fix` (only where there is a fix to run),
+   `dismiss` (it does not apply, or the risk is small) or `leave` for you, each with a
+   one-line reason. Vigil validates the answer as strictly as a sweep's, with one retry, and
+   keeps it as the plan.
+3. **Approval.** The plan screen shows every fix the plan would run, with its destination,
+   agent and exact commands, as Fix and Fix all show them, and every dismissal with its
+   reason. Untick anything to keep it out; one button applies the rest.
+4. **Applying.** Dismissals first, then the fixes: one Fix all per Mac or server of only the
+   plan's items, and one pull request per repository fix. A plan is applied once, and a plan
+   that a newer sweep overtook is refused whole, so run the review again.
+5. **Confirming.** Closing the results sweeps the targets that were fixed.
+
+The review runs as restricted as a sweep and changes nothing. Nothing in a plan runs until
+you approve it. `vigil review` and `vigil apply` do the same from the command line, and
+`review = false` under `[schedule]` stops the review after scheduled sweeps.
+
 ## Safety model
 
 Advisory text, repository files and server output are all untrusted input, and a coding agent
 acts on what it reads. Vigil is built around that.
 
-| | Sweeps | Fixes |
+| | Sweeps and reviews | Fixes |
 |---|---|---|
 | **Agent permissions** | Restricted through each agent's own controls (see [Supported agents](#supported-agents)): reading is allowed except credential files (Codex cannot deny them, but has no network), writing is limited to the bundle folder, and there is no shell (Codex: only inside its sandbox), web, MCP or subagent tool | Full access, and only after you confirm that specific fix |
 | **Network** | No path out of the sweep run itself, apart from its own model provider. What the agent writes in `findings.json` is shown to you, and reaches a fix run only after you confirm that fix | As the agent needs |
@@ -163,6 +203,11 @@ full access. The app checks what it can around them:
   the agent names must be open from the run's branch into it, in the same repository; a change
   to files reported done needs that pull request. Otherwise the outcome is recorded as
   unknown, with why. Pushes to other branches and tags are not checked.
+- **A plan is approved, never run on its own.** A review is restricted like a sweep, but it
+  reads the same untrusted text, so a poisoned advisory could steer it to dismiss a real
+  finding. That is why approving a plan shows each dismissal with its reason, why any item can
+  be unticked, and why `vigil undismiss` brings one back. The fixes in a plan get the same
+  checks and the same full access as a fix you start yourself.
 - **Server fixes read the server.** A server fix runs the full-access agent on this Mac, and
   the agent reads what the server prints. A compromised server could try to steer it, so the
   confirmation says so; confirm only fixes you would run yourself.
@@ -270,6 +315,7 @@ claude = "opus"                  # optional, per agent; the agent's default othe
 
 [schedule]
 every_hours = 6                  # run by the menu-bar app; leave unset to sweep on demand
+review = true                    # after a scheduled sweep, plan what to fix (the default)
 
 [history]
 since = "all"                    # or a date such as "2025-01-31"
@@ -374,7 +420,8 @@ model each agent uses is set in Settings or in `[models]`.
 ## Project layout
 
 ```
-crates/core/      vigil-core   feeds, inventory, agents, sweep, findings, lifecycle, fixes
+crates/core/      vigil-core   feeds, inventory, agents, sweep, findings, lifecycle, fixes,
+                               reviews and plans
 crates/cli/       vigil        the command-line tool
 app/src-tauri/    vigil-app    the menu-bar app (Tauri 2)
 app/ui/                        the popover interface (SolidJS and TypeScript)
@@ -434,8 +481,8 @@ passes.
 ## Status
 
 Vigil is under active development. It is complete enough for daily use on one Mac:
-sweeps, findings, dismissals, confirmed fixes and fix history all work across the three
-target types. Next on the list:
+sweeps, findings, dismissals, confirmed fixes, fix history, and reviews whose plans apply
+with one approval all work across the three target types. Next on the list:
 
 - Lockfiles not read yet: `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `Pipfile.lock` and
   `go.sum`

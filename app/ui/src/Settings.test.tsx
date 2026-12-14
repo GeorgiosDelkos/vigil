@@ -430,7 +430,13 @@ describe("each section shows what Rust found", () => {
 describe("the schedule", () => {
   it("switches to manual and changes the hours and the date as typed", async () => {
     const automatic = settingsView({
-      schedule: { automatic: true, hours: 4, all_history: false, since: "2026-01-01" },
+      schedule: {
+        automatic: true,
+        hours: 4,
+        review: true,
+        all_history: false,
+        since: "2026-01-01",
+      },
     });
     answer({ settings_data: () => automatic, save: () => automatic });
     open("schedule");
@@ -459,6 +465,12 @@ describe("the schedule", () => {
     await vi.waitFor(() =>
       expect(invoke).toHaveBeenLastCalledWith("save", {
         setting: { kind: "history", since: "all" },
+      }),
+    );
+    fireEvent.click(screen.getByText("Off"));
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenLastCalledWith("save", {
+        setting: { kind: "review", after_sweep: false },
       }),
     );
   });

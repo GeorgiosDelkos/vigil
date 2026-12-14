@@ -22,12 +22,15 @@ import {
   type FixKind,
   type FixRunItem,
   type FixState,
+  type ApplyPreview,
+  type Decision,
   type FixAllPreview,
   type FixPreview,
   type Listed,
   type LogTail,
   type Overview,
   type PendingFix,
+  type PlanView,
   type ReportedFix,
   type Severity,
   type Status,
@@ -51,6 +54,7 @@ type View =
   | "settings"
   | "fixing"
   | "results"
+  | "plan"
   | "detail"
   | "target"
   | "orbit"
@@ -62,7 +66,7 @@ type View =
 
 function viewOf(
   o: Overview,
-  open: { settings: boolean; detail: boolean; target: boolean; screen: Screen },
+  open: { settings: boolean; plan: boolean; detail: boolean; target: boolean; screen: Screen },
 ): View {
   if (open.settings) {
     return "settings";
@@ -74,6 +78,9 @@ function viewOf(
   // Its results then stay until closed, over the screen it was started from.
   if (o.status.state === "fixed") {
     return "results";
+  }
+  if (open.plan && o.plan !== null) {
+    return "plan";
   }
   if (open.detail) {
     return "detail";
@@ -118,6 +125,8 @@ export function App() {
   const [error, setError] = createSignal<string | null>(null);
   // Settings open in the popover, at a section or at the list; `undefined` when closed.
   const [settings, setSettings] = createSignal<Section | null | undefined>(undefined);
+  // Whether the review's plan shows, over the main view or the list.
+  const [planOpen, setPlanOpen] = createSignal(false);
 
   // Registered synchronously, so Solid runs the cleanup; the listener resolves later.
   const unlisten = listen("changed", () => {
@@ -151,11 +160,15 @@ export function App() {
       ? null
       : viewOf(o, {
           settings: settings() !== undefined,
+          plan: planOpen(),
           detail: chosen() !== null,
           target: target() !== null,
           screen: screen(),
         });
   };
+  // A plan applied or replaced by none closes its screen, so a later plan does not open by
+  // itself.
+  createEffect(() => overview()?.plan === null && setPlanOpen(false));
   // A fix that starts clears an older error, so none sits over its steps or results.
   createEffect(on(view, (shows, was) => shows === "fixing" && was !== shows && setError(null)));
   const list = (at: Tab) => {
@@ -224,6 +237,20 @@ export function App() {
                 />
               )}
             </Match>
+            <Match when={view() === "plan" && o().plan}>
+              {(plan) => (
+                <>
+                  <Nav onBack={() => setPlanOpen(false)} />
+                  <PlanScreen
+                    plan={plan()}
+                    now={now()}
+                    busy={o().busy}
+                    onReview={() => run(() => invoke("review_now"))}
+                    onError={setError}
+                  />
+                </>
+              )}
+            </Match>
             <Match when={view() === "detail" && chosen()}>
               {(item) => (
                 <Detail
@@ -256,6 +283,8 @@ export function App() {
                 actions={{
                   onList: () => list(o().list_tab),
                   onTarget: setTargetKey,
+                  onPlan: () => setPlanOpen(true),
+                  onReview: () => run(() => invoke("review_now")),
                   onSweep: () => run(() => invoke("sweep_now")),
                   onCancel: () => run(() => invoke("cancel_sweep")),
                   onReport: () => run(() => invoke("open_report")),
@@ -1183,6 +1212,38 @@ function Busy(props: { status: Status; now: Date; onCancel: () => void }) {
           </section>
         )}
       </Match>
+      <Match when={props.status.state === "reviewing" ? props.status : null}>
+        {(r) => (
+          <section class="summary">
+            <div class="headline">
+              <div class="headline-text">
+                <h1>Reviewing</h1>
+                <p class="sub">what is open · started {ago(r().started, props.now)}</p>
+              </div>
+            </div>
+            <div class="group steps">
+              <div class="step now">
+                <span class="spin" />
+                <span class="step-text">
+                  <span class="step-name">Checking each finding and its fix</span>
+                  <span class="step-detail">The agent only reads; nothing changes.</span>
+                </span>
+                <span class="st">{since(r().started, props.now)}</span>
+              </div>
+            </div>
+            <div class="busy-foot">
+              <p class="hint">
+                {r().stopping
+                  ? "Stopping the agent…"
+                  : "You can close this; a notification says when the plan is ready."}
+              </p>
+              <button type="button" class="btn" disabled={r().stopping} onClick={props.onCancel}>
+                {r().stopping ? "Stopping…" : "Cancel"}
+              </button>
+            </div>
+          </section>
+        )}
+      </Match>
       <Match when={props.status.state === "fixing" ? props.status : null}>
         {(f) => {
           const current = () => f().steps.find((s) => s.state === "now");
@@ -1373,6 +1434,193 @@ function LogBlock(props: { tail: LogTail }) {
   );
 }
 
+/** How the plan's groups are headed. */
+const DECISION_HEADINGS: Readonly<Record<Decision, string>> = {
+  fix: "Fix",
+  dismiss: "Dismiss",
+  leave: "Left for you",
+};
+
+/** The review's plan: what it fixes, dismisses and leaves, each with the review agent's reason,
+ * then everything approving it carries out, as Rust checked and kept it. Unticking an item
+ * asks Rust again, so the button always runs what shows. A plan a later sweep overtook cannot
+ * be applied; Review again makes a new one. */
+function PlanScreen(props: {
+  plan: PlanView;
+  now: Date;
+  busy: boolean;
+  onReview: () => void;
+  onError: (error: string) => void;
+}) {
+  const [skip, setSkip] = createSignal<readonly string[]>([]);
+  const [shown, setShown] = createSignal<ApplyPreview | null>(null);
+  const [problem, setProblem] = createSignal<string | null>(null);
+  const [applying, setApplying] = createSignal(false);
+  // Asked again whenever the items change or the plan is replaced; an older answer that
+  // arrives late is dropped, so the button never runs a plan other than the one shown.
+  let asked = 0;
+  createEffect(
+    on([skip, () => props.plan.reviewed, () => props.plan.stale], ([left, , stale]) => {
+      const mine = ++asked;
+      setShown(null);
+      setProblem(null);
+      if (stale) {
+        return;
+      }
+      invoke<ApplyPreview>("plan_preview", { skip: [...left] })
+        .then((preview) => mine === asked && setShown(preview))
+        .catch((e: unknown) => mine === asked && setProblem(String(e)));
+    }),
+  );
+  const toggle = (key: string) =>
+    setSkip(skip().includes(key) ? skip().filter((k) => k !== key) : [...skip(), key]);
+  const apply = (preview: ApplyPreview) => {
+    setApplying(true);
+    invoke("fix", { preview: preview.preview }).catch((e: unknown) => {
+      setApplying(false);
+      props.onError(String(e));
+    });
+  };
+  const group = (decision: Decision) => props.plan.items.filter((i) => i.decision === decision);
+  return (
+    <>
+      <section class="summary">
+        <div class="headline">
+          <div class="headline-text">
+            <h1>Plan</h1>
+            <p class="sub">
+              by {props.plan.agent} · reviewed {ago(props.plan.reviewed, props.now)}
+            </p>
+          </div>
+        </div>
+        {/* The review agent's words: shown as text, never acted on. */}
+        <p class="fix-title">{props.plan.summary}</p>
+      </section>
+      <div class="pane plan" tabindex="0">
+        <Show when={props.plan.stale}>
+          <p class="note">
+            A sweep ran since this review, so the plan no longer matches what is open. Review again
+            for a new one.
+          </p>
+        </Show>
+        <For each={["fix", "dismiss", "leave"] as const}>
+          {(decision) => (
+            <Show when={group(decision).length > 0}>
+              <h2 class="label">
+                {DECISION_HEADINGS[decision]} ({group(decision).length})
+              </h2>
+              <ul class="group plan-items" aria-label={DECISION_HEADINGS[decision]}>
+                <For each={group(decision)}>
+                  {(item) => (
+                    <li class="plan-item">
+                      <Show
+                        when={decision !== "leave" && !props.plan.stale}
+                        fallback={<span class="plan-tick" />}
+                      >
+                        <input
+                          type="checkbox"
+                          class="plan-tick"
+                          aria-label={`${DECISION_HEADINGS[decision]} ${item.name}`}
+                          checked={!skip().includes(item.key)}
+                          disabled={applying()}
+                          onChange={() => toggle(item.key)}
+                        />
+                      </Show>
+                      <span class="plan-text">
+                        <span class="plan-name">
+                          <Glyph severity={item.severity} />
+                          {item.name}
+                          <small> · {item.target}</small>
+                          <Show when={item.known_exploited}>
+                            <small class="kev-text"> · exploited</small>
+                          </Show>
+                        </span>
+                        <span class="plan-reason">{item.reason}</span>
+                      </span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
+          )}
+        </For>
+        <Show when={problem()}>
+          {(p) => (
+            <p class="log-error" role="alert">
+              {p()}
+            </p>
+          )}
+        </Show>
+        <Show when={shown()}>
+          {(preview) => (
+            <section class="detail confirm" aria-label="What applying runs">
+              <Show when={preview().runs.length > 0}>
+                <p>
+                  Approving runs these fixes with full access, one run per target. If one fails, the
+                  others still run, and each is recorded on its own.
+                </p>
+              </Show>
+              <For each={preview().runs}>
+                {(run) => (
+                  <>
+                    <p>
+                      On <b>{run.destination}</b> with {run.agent}:
+                    </p>
+                    <ol class="fix-all-items">
+                      <For each={run.items}>
+                        {(item) => (
+                          <li>
+                            <h2>{item.name}</h2>
+                            <p class="fixline">
+                              <Icon name="wrench" />
+                              {item.summary}
+                            </p>
+                            <Steps steps={item.steps} label={`Steps for ${item.name}`} />
+                            <Commands
+                              commands={item.commands}
+                              label={`Commands for ${item.name}`}
+                            />
+                          </li>
+                        )}
+                      </For>
+                    </ol>
+                    <Notes notes={run.notes} />
+                  </>
+                )}
+              </For>
+              <Show when={preview().dismissals.length > 0}>
+                <p>
+                  Approving dismisses {preview().dismissals.length === 1 ? "this" : "these"}, with
+                  the review's reason; a dismissed finding returns if its advisory changes.
+                </p>
+              </Show>
+            </section>
+          )}
+        </Show>
+      </div>
+      <div class="results-foot">
+        <div class="dacts">
+          <button type="button" class="btn" disabled={props.busy} onClick={props.onReview}>
+            Review again
+          </button>
+          <Show when={shown()}>
+            {(preview) => (
+              <button
+                type="button"
+                class="btn primary"
+                disabled={props.busy || applying()}
+                onClick={() => apply(preview())}
+              >
+                {preview().confirm}
+              </button>
+            )}
+          </Show>
+        </div>
+      </div>
+    </>
+  );
+}
+
 function AllClear(props: { overview: Overview; now: Date; onTarget: (key: string) => void }) {
   const swept = () => props.overview.last_swept;
   const dismissed = () => props.overview.dismissed;
@@ -1423,7 +1671,11 @@ function Footer(props: {
         {props.overview?.agent ?? "no agent"} · {props.overview?.schedule ?? ""}
       </span>
       <span class="spacer" />
-      <Menu onSettings={props.onSettings} onError={props.onError} />
+      <Menu
+        onSettings={props.onSettings}
+        onReview={() => void invoke("review_now").catch((e: unknown) => props.onError(String(e)))}
+        onError={props.onError}
+      />
     </footer>
   );
 }

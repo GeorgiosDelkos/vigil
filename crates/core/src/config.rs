@@ -31,6 +31,9 @@ pub struct Config {
     pub agent: Option<AgentKind>,
     /// When sweeps run without a click.
     pub schedule: Schedule,
+    /// Whether a scheduled sweep is followed by a review of what is open (see `review`), so a
+    /// plan waits for the user's approval. On unless `[schedule] review = false`.
+    pub review_after_sweep: bool,
     /// How far back the first feed download goes.
     pub history: History,
     /// Absolute folders searched for lockfiles on this Mac.
@@ -51,6 +54,7 @@ impl Config {
         Self {
             agent: None,
             schedule: Schedule::Manual,
+            review_after_sweep: true,
             history: History::All,
             project_dirs: Vec::new(),
             repos: Vec::new(),
@@ -585,6 +589,7 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawSchedule {
     every_hours: Option<NonZeroU32>,
+    review: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -628,6 +633,7 @@ impl RawConfig {
             .schedule
             .every_hours
             .map_or(Schedule::Manual, Schedule::EveryHours);
+        let review_after_sweep = self.schedule.review.unwrap_or(true);
         let history = resolve_history(self.history.since.as_deref(), &mut problems);
         let project_dirs = resolve_project_dirs(self.mac.project_dirs, home, &mut problems);
         let repos = resolve_repos(self.github.repos, &mut problems);
@@ -640,6 +646,7 @@ impl RawConfig {
         Ok(Config {
             agent: self.agent,
             schedule,
+            review_after_sweep,
             history,
             project_dirs,
             repos,
@@ -1398,6 +1405,10 @@ mod tests {
         let config = Config::load_or_default(&path, Path::new("/home")).unwrap();
         assert_eq!(config.agent, None);
         assert_eq!(config.schedule, Schedule::Manual);
+        assert!(
+            config.review_after_sweep,
+            "a review follows a scheduled sweep by default"
+        );
         assert!(!path.exists(), "nothing is written");
         fs::write(&path, "agent = ").unwrap();
         assert!(matches!(

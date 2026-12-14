@@ -40,6 +40,11 @@ pub enum Setting {
         /// The interval in hours.
         every_hours: Option<u32>,
     },
+    /// Whether a review follows each scheduled sweep.
+    Review {
+        /// On or off.
+        after_sweep: bool,
+    },
     /// How far back the first advisory download goes: `all`, or a date like `2025-01-31`.
     History {
         /// The value of `since`.
@@ -169,6 +174,15 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
             match every_hours {
                 Some(hours) => schedule["every_hours"] = value(i64::from(*hours)),
                 None => drop(schedule.remove("every_hours")),
+            }
+        }
+        Setting::Review { after_sweep } => {
+            let schedule = table(doc, "schedule")?;
+            if *after_sweep {
+                // On is the default, so the file says only when it is off.
+                drop(schedule.remove("review"));
+            } else {
+                schedule["review"] = value(false);
             }
         }
         Setting::History { since } => {
@@ -488,6 +502,20 @@ mod tests {
     )]
     fn save(data_dir: &DataDir, setting: Setting) -> Result<Config, SaveSettingError> {
         save_setting(data_dir, Path::new("/home"), &setting)
+    }
+
+    #[test]
+    fn the_review_after_a_sweep_is_on_unless_turned_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let off = save(&data_dir, Setting::Review { after_sweep: false }).unwrap();
+        assert!(!off.review_after_sweep);
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert!(text.contains("[schedule]\nreview = false\n"), "{text}");
+        let on = save(&data_dir, Setting::Review { after_sweep: true }).unwrap();
+        assert!(on.review_after_sweep);
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert!(!text.contains("\nreview ="), "on is the default: {text}");
     }
 
     #[test]

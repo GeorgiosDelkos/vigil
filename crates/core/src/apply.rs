@@ -36,12 +36,15 @@ use crate::fix::FixError;
 use crate::fix::FixPlan;
 use crate::fix::FixProgress;
 use crate::fix::FixRecord;
+use crate::fix::FixRun;
 use crate::fix::Outcome;
 use crate::lifecycle;
 use crate::lifecycle::FindingKey;
 use crate::lifecycle::StateError;
 use crate::paths;
 use crate::paths::DataDir;
+use crate::popover;
+use crate::popover::target_label;
 use crate::review;
 use crate::review::Decision;
 use crate::review::Plan;
@@ -190,6 +193,22 @@ impl ApplyPlan {
     pub fn fixes(&self) -> usize {
         self.batches.iter().map(|b| b.keys().len()).sum()
     }
+
+    /// The labels of its steps, in order: dismissing, when it dismisses anything, then one per
+    /// fix run ("fixing 2 on this Mac", "fixing curl 8.1.2"). [`ApplyProgress::step`] says which
+    /// runs.
+    pub fn labels(&self) -> Vec<String> {
+        let dismissing = (!self.dismissals.is_empty()).then(|| {
+            format!(
+                "dismissing {}",
+                popover::plural(self.dismissals.len(), "item")
+            )
+        });
+        dismissing
+            .into_iter()
+            .chain(self.batches.iter().map(Batch::label))
+            .collect()
+    }
 }
 
 /// One fix run of an [`ApplyPlan`].
@@ -207,6 +226,25 @@ impl Batch {
         match self {
             Self::All(plan) => plan.target(),
             Self::One(plan) => plan.target(),
+        }
+    }
+
+    /// Its step's label: "fixing 2 on this Mac", or the one fix's title.
+    fn label(&self) -> String {
+        match self {
+            Self::All(plan) => match plan.items() {
+                [one] => format!("fixing {}", one.name()),
+                items => format!("fixing {} on {}", items.len(), target_label(plan.target())),
+            },
+            Self::One(plan) => format!("fixing {}", plan.title()),
+        }
+    }
+
+    /// The names of the items it fixes, as their rows name them.
+    fn names(&self) -> Vec<String> {
+        match self {
+            Self::All(plan) => plan.items().iter().map(|i| i.name().to_owned()).collect(),
+            Self::One(plan) => vec![plan.title().to_owned()],
         }
     }
 
@@ -238,6 +276,19 @@ pub enum ApplyProgress {
     },
     /// What the current fix run is doing.
     Fix(FixProgress),
+}
+
+impl ApplyProgress {
+    /// Which of `plan`'s [`ApplyPlan::labels`] runs; `None` for progress inside a fix run,
+    /// which stays on its run's step.
+    pub fn step(&self, plan: &ApplyPlan) -> Option<usize> {
+        let before = usize::from(!plan.dismissals.is_empty());
+        match self {
+            Self::Dismissing { .. } => Some(0),
+            Self::Run { index, .. } => Some(before + index - 1),
+            Self::Fix(_) => None,
+        }
+    }
 }
 
 /// Checks `saved` against the current reports and plans each of its fixes, leaving out the
@@ -401,7 +452,7 @@ pub fn run_apply(
     confirmed: Confirmed,
     progress: &mut dyn FnMut(ApplyProgress),
     cancel: &Cancel,
-) -> Result<Applied, ApplyError> {
+) -> Result<(Applied, Option<FixRun>), ApplyError> {
     if read_applied(&apply.dir)?.is_some() {
         return Err(ApplyError::Applied);
     }
@@ -439,6 +490,7 @@ pub fn run_apply(
     }
 
     let count = apply.batches.len();
+    let mut rows = Vec::new();
     for (i, batch) in apply.batches.iter().enumerate() {
         progress(ApplyProgress::Run {
             index: i + 1,
@@ -448,15 +500,27 @@ pub fn run_apply(
         let mut fix_progress = |p| progress(ApplyProgress::Fix(p));
         let ran = match batch {
             Batch::All(plan) => {
-                fix::run_fix_all(data_dir, plan, confirmed, &mut fix_progress, cancel)
-                    .map(|(records, _)| fix::fix_all_outcome(&records))
+                fix::run_fix_all(data_dir, plan, confirmed, &mut fix_progress, cancel).map(
+                    |(records, log)| {
+                        let outcome = fix::fix_all_outcome(&records);
+                        (outcome, FixRun::all(plan, records, log))
+                    },
+                )
             }
             Batch::One(plan) => fix::run_fix(data_dir, plan, confirmed, &mut fix_progress, cancel)
-                .map(|(record, _)| one_outcome(&record)),
+                .map(|(record, log)| (one_outcome(&record), FixRun::single(record, log))),
         };
+        let heading = target_label(batch.target()).to_owned();
         let (outcome, summary) = match ran {
-            Ok((outcome, summary)) => (Some(outcome), summary),
-            Err(e) => (None, plain(&error_chain(&e))),
+            Ok(((outcome, summary), run)) => {
+                rows.push((heading, run));
+                (Some(outcome), summary)
+            }
+            Err(e) => {
+                let why = plain(&error_chain(&e));
+                rows.push((heading, FixRun::not_run(batch.names(), &why)));
+                (None, why)
+            }
         };
         applied.runs.push(AppliedRun {
             target: batch.target().to_owned(),
@@ -471,7 +535,8 @@ pub fn run_apply(
     }
     applied.finished = Some(Timestamp::now());
     write_applied(&apply.dir, &applied)?;
-    Ok(applied)
+    let run = (!rows.is_empty()).then(|| FixRun::joined(rows));
+    Ok((applied, run))
 }
 
 /// One fix's outcome and summary, with its pull request.

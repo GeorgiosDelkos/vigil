@@ -188,6 +188,8 @@ pub struct ScheduleChoice {
     pub automatic: bool,
     /// The interval in hours, or the default while manual.
     pub hours: u32,
+    /// Whether a review of what is open follows each scheduled sweep.
+    pub review: bool,
     /// Whether the first download fetches every advisory.
     pub all_history: bool,
     /// The `since` date, or the default while `all`.
@@ -496,6 +498,7 @@ fn schedule_choice(config: &Config) -> ScheduleChoice {
     ScheduleChoice {
         automatic,
         hours,
+        review: config.review_after_sweep,
         all_history,
         since,
     }
