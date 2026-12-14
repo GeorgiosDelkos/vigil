@@ -69,6 +69,10 @@ const ARGV0: &str = "vigil-watchdog";
 ///   cancel's `SIGTERM` and keeps waiting until the program has exited.
 /// - `kill 0` signals the watchdog's own process group, where the program runs.
 /// - The program's exit status is the watchdog's (128 plus the signal for one killed by it).
+/// - Once the program has exited, the watchdog's stderr, the program's log, is closed: `sh`
+///   reports a background job killed by a signal (`line 11: 21166 Killed: 9 ( trap ...`) when
+///   it notices the guard died before its next command, which a CI run did (2026-12-14), and
+///   that would end up in the log after the program's last line.
 /// - The owner's pid could be reused by another process within the second between checks; the
 ///   watchdog would then wait for that one. Accepted: macOS has been seen to hand out pids in
 ///   increasing order (observed, not documented), so reuse that soon needs the range to wrap.
@@ -82,7 +86,8 @@ guard=$!
 trap '' TERM INT HUP
 wait "$child"
 status=$?
-kill -s KILL "$guard" 2>/dev/null
+exec 2>/dev/null
+kill -s KILL "$guard"
 exit "$status"
 "#;
 
