@@ -237,7 +237,7 @@ impl Product {
 
     /// Returns whether a CPE's `vendor` and `product` fields name this product: the same name,
     /// and the same vendor when this one has one.
-    pub(super) fn is_named_by(&self, vendor: &str, product: &str) -> bool {
+    pub(crate) fn is_named_by(&self, vendor: &str, product: &str) -> bool {
         self.name == product && self.vendor.as_deref().is_none_or(|v| v == vendor)
     }
 

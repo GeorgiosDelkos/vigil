@@ -17,12 +17,15 @@ use serde_json::json;
 
 use crate::feeds::Advisory;
 use crate::feeds::Kev;
+use crate::feeds::Product;
 use crate::feeds::Source;
 use crate::feeds::cache_key;
+use crate::feeds::cpe;
 use crate::findings::IssueScope;
 use crate::findings::Known;
 use crate::findings::SCHEMA;
 use crate::inventory::Component;
+use crate::inventory::Lookup;
 use crate::matching::Match;
 
 /// The longest summary kept in the index, in characters. Arbitrary: enough for the first
@@ -128,7 +131,15 @@ pub(crate) fn write(
         {
             set.insert(id.clone());
         }
-        let mut line = compact(advisory);
+        let products: Vec<&Product> = entry
+            .components
+            .keys()
+            .filter_map(|i| match &components.get(*i)?.lookup {
+                Lookup::Product(product) => Some(product),
+                Lookup::Package(_) => None,
+            })
+            .collect();
+        let mut line = compact(advisory, &products);
         line["known_exploited"] = json!(exploited);
         let components: Vec<Value> = entry
             .components
@@ -205,12 +216,13 @@ pub(crate) fn component_id(i: usize) -> String {
     format!("c{}", i + 1)
 }
 
-/// The index line for one advisory: the fields that decide whether it applies.
-fn compact(advisory: &Advisory) -> Value {
+/// The index line for one advisory: the fields that decide whether it applies. `products` are
+/// the NVD products of the components it is a candidate for.
+fn compact(advisory: &Advisory, products: &[&Product]) -> Value {
     let record: Value = serde_json::from_str(advisory.record.get()).unwrap_or(Value::Null);
     let (summary, severity, affected) = match advisory.source {
         Source::Osv => osv_fields(&record),
-        Source::Nvd => nvd_fields(&record),
+        Source::Nvd => nvd_fields(&record, products),
     };
     json!({
         "id": advisory.id,
@@ -263,7 +275,8 @@ fn osv_affected(affected: &Value) -> Value {
 /// preferring NVD's own `Primary` score over a vendor's `Secondary` one, and the
 /// configurations with their AND/OR structure. A CVE that needs a vulnerable product on a
 /// particular platform is not a plain version range, and flattening the matches would hide that.
-fn nvd_fields(record: &Value) -> (String, Value, Value) {
+/// Only what bears on `products` is kept (see [`nvd_configuration`]).
+fn nvd_fields(record: &Value, products: &[&Product]) -> (String, Value, Value) {
     let summary = record["descriptions"]
         .as_array()
         .and_then(|list| list.iter().find(|d| d["lang"] == "en"))
@@ -297,43 +310,114 @@ fn nvd_fields(record: &Value) -> (String, Value, Value) {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|config| {
-            let nodes: Vec<Value> = config["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(nvd_node)
-                .collect();
-            json!({"operator": config["operator"], "nodes": nodes})
-        })
+        .filter_map(|config| nvd_configuration(config, products))
         .collect();
     (summary, severity, Value::Array(configurations))
 }
 
-/// A configuration node with its CPE matches, without their database ids.
-fn nvd_node(node: &Value) -> Value {
-    let matches: Vec<Value> = node["cpeMatch"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|cpe| {
-            let mut kept = serde_json::Map::new();
-            for key in [
-                "vulnerable",
-                "criteria",
-                "versionStartIncluding",
-                "versionStartExcluding",
-                "versionEndIncluding",
-                "versionEndExcluding",
-            ] {
-                if !cpe[key].is_null() {
-                    kept.insert(key.to_owned(), cpe[key].clone());
-                }
-            }
-            Value::Object(kept)
+/// A configuration as the index shows it, or `None` when nothing in it can be why the CVE is a
+/// candidate: `feeds::cpe` counts a match that names one of `products` (or does not parse) when
+/// it is vulnerable, in a negated node, or unreadable, and so the configuration is kept then.
+///
+/// NVD lists every product a CVE was seen in, and one CVE can name a hundred releases of
+/// software this machine does not have (measured 2026-12-14: 69% of one Mac's index was CPE
+/// matches, two thirds of them single versions). So a match is kept when it names one of
+/// `products`, when it does not parse (it could), and, in a configuration that ANDs, when it is
+/// a platform condition (not vulnerable); the others are only counted, in `other_cpes`, and in
+/// such a configuration a node left with no match stays with its count, so no condition goes
+/// unmentioned. Matches that each name one version of the same product become one entry with a
+/// `versions` list, cut like OSV's at [`VERSIONS_LIMIT`]. With no products (never for an NVD
+/// candidate) every match counts as naming one.
+fn nvd_configuration(config: &Value, products: &[&Product]) -> Option<Value> {
+    let nodes = config["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+    let and = |v: &Value| v["operator"] == "AND";
+    let ands = and(config) || nodes.iter().any(and);
+    let mut counted = false;
+    let nodes: Vec<Value> = nodes
+        .iter()
+        .filter_map(|node| {
+            let (line, counts) = nvd_node(node, products, ands)?;
+            counted |= counts;
+            Some(line)
         })
         .collect();
-    json!({"operator": node["operator"], "negate": node["negate"], "cpeMatch": matches})
+    counted.then(|| json!({"operator": config["operator"], "nodes": nodes}))
+}
+
+/// A configuration node with the CPE matches [`nvd_configuration`] keeps, without their
+/// database ids, and whether one of them can make the CVE a candidate; `None` when it keeps
+/// none and is not a left-out condition of a configuration that ANDs.
+fn nvd_node(node: &Value, products: &[&Product], ands: bool) -> Option<(Value, bool)> {
+    const RANGE: [&str; 4] = [
+        "versionStartIncluding",
+        "versionStartExcluding",
+        "versionEndIncluding",
+        "versionEndExcluding",
+    ];
+    let negate = node["negate"] == true;
+    let mut kept: Vec<Value> = Vec::new();
+    // Each product part with the position of its `versions` entry in `kept`.
+    let mut lists: Vec<(&str, usize)> = Vec::new();
+    let mut others = 0_usize;
+    let mut counts = false;
+    for cpe in node["cpeMatch"].as_array().into_iter().flatten() {
+        let criteria = cpe["criteria"].as_str().unwrap_or_default();
+        let vulnerable = cpe["vulnerable"] == true;
+        let named = cpe::names_any(criteria, products);
+        let names = products.is_empty() || named.is_none_or(|named| named);
+        let platform = ands && !vulnerable;
+        if !names && !platform {
+            others += 1;
+            continue;
+        }
+        // A missing `vulnerable` makes the record unreadable to `feeds::cpe`, so unknown.
+        counts |= names && (cpe["vulnerable"] != false || negate || named.is_none());
+        if vulnerable
+            && !negate
+            && RANGE.iter().all(|key| cpe[key].is_null())
+            && let Some((product, version)) = cpe::single_version(criteria)
+        {
+            if let Some((_, at)) = lists.iter().find(|(p, _)| *p == product) {
+                if let Some(versions) = kept[*at]["versions"].as_array_mut() {
+                    versions.push(json!(version));
+                }
+            } else {
+                lists.push((product, kept.len()));
+                kept.push(json!({"vulnerable": true, "product": product, "versions": [version]}));
+            }
+            continue;
+        }
+        let mut fields = serde_json::Map::new();
+        for key in ["vulnerable", "criteria"].iter().chain(&RANGE) {
+            if !cpe[key].is_null() {
+                fields.insert((*key).to_owned(), cpe[key].clone());
+            }
+        }
+        kept.push(Value::Object(fields));
+    }
+    for (_, at) in lists {
+        let entry = &mut kept[at];
+        let count = entry["versions"].as_array().map_or(0, Vec::len);
+        if count > VERSIONS_LIMIT
+            && let Some(entry) = entry.as_object_mut()
+        {
+            entry.remove("versions");
+            entry.insert("versions_count".to_owned(), json!(count));
+            entry.insert(
+                "versions_note".to_owned(),
+                json!("too many to list here; read the record"),
+            );
+        }
+    }
+    if kept.is_empty() && !(ands && others > 0) {
+        return None;
+    }
+    let mut line =
+        json!({"operator": node["operator"], "negate": node["negate"], "cpeMatch": kept});
+    if others > 0 {
+        line["other_cpes"] = json!(others);
+    }
+    Some((line, counts))
 }
 
 fn truncate(text: &str) -> String {
@@ -462,7 +546,7 @@ mod tests {
     #[test]
     fn osv_index_line_keeps_ranges_and_short_version_lists() {
         let record = osv_record(&versions(1));
-        let line = compact(&advisory(Source::Osv, "GHSA-1", &["CVE-1"], &record));
+        let line = compact(&advisory(Source::Osv, "GHSA-1", &["CVE-1"], &record), &[]);
         assert_eq!(line["summary"], "Prototype pollution in lodash");
         assert_eq!(line["severity"], "HIGH");
         assert_eq!(line["aliases"], json!(["CVE-1"]));
@@ -476,12 +560,12 @@ mod tests {
         );
 
         let record = osv_record(&versions(VERSIONS_LIMIT));
-        let line = compact(&advisory(Source::Osv, "GHSA-1", &[], &record));
+        let line = compact(&advisory(Source::Osv, "GHSA-1", &[], &record), &[]);
         let listed = line["affected"][0]["versions"].as_array().unwrap();
         assert_eq!(listed.len(), VERSIONS_LIMIT);
 
         let record = osv_record(&versions(VERSIONS_LIMIT + 1));
-        let line = compact(&advisory(Source::Osv, "GHSA-1", &[], &record));
+        let line = compact(&advisory(Source::Osv, "GHSA-1", &[], &record), &[]);
         let affected = &line["affected"][0];
         assert!(affected.get("versions").is_none());
         assert_eq!(affected["versions_count"], VERSIONS_LIMIT + 1);
@@ -491,7 +575,10 @@ mod tests {
 
     #[test]
     fn nvd_index_line_keeps_structure_and_primary_score() {
-        let line = compact(&advisory(Source::Nvd, "CVE-2", &[], &nvd_record()));
+        let line = compact(
+            &advisory(Source::Nvd, "CVE-2", &[], &nvd_record()),
+            &[&openssl()],
+        );
         assert_eq!(line["summary"], "Overflow in openssl");
         assert_eq!(line["severity"]["score"], 9.8, "NVD's primary score");
         assert_eq!(line["severity"]["severity"], "CRITICAL");
@@ -509,27 +596,211 @@ mod tests {
         let only_secondary = json!({"metrics": {"cvssMetricV31": [
             {"type": "Secondary", "cvssData": {"baseScore": 5.0}}
         ]}});
-        let line = compact(&advisory(Source::Nvd, "CVE-3", &[], &only_secondary));
+        let line = compact(&advisory(Source::Nvd, "CVE-3", &[], &only_secondary), &[]);
         assert_eq!(line["severity"]["score"], 5.0);
+    }
+
+    fn openssl() -> Product {
+        "openssl:openssl".parse().unwrap()
+    }
+
+    #[test]
+    fn nvd_index_line_keeps_only_what_bears_on_the_candidates() {
+        let mut matches = vec![
+            json!({"vulnerable": true, "criteria": "cpe:2.3:a:sun:sunos:5.3:*:*:*:*:*:*:*"}),
+            json!({"vulnerable": true, "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+                   "versionEndExcluding": "1.0.0"}),
+            json!({"vulnerable": true, "criteria": "not a cpe"}),
+            json!({"vulnerable": true, "criteria": "cpe:2.3:a:openssl:openssl:-:*:*:*:*:*:*:*"}),
+            json!({"vulnerable": true,
+                   "criteria": "cpe:2.3:a:openssl:openssl:0.9:*:*:*:*:*:x64:*"}),
+        ];
+        for version in ["0.9.8:a", "0.9.8:*", "0.9.7:*"] {
+            matches.push(json!({"vulnerable": true,
+                "criteria": format!("cpe:2.3:a:openssl:openssl:{version}:*:*:*:*:*:*")}));
+        }
+        let record = json!({"configurations": [
+            {"nodes": [{"operator": "OR", "negate": false, "cpeMatch": matches}]},
+            {"nodes": [{"operator": "OR", "negate": false, "cpeMatch": [
+                {"vulnerable": true, "criteria": "cpe:2.3:o:hp:hp-ux:-:*:*:*:*:*:*:*"}
+            ]}]},
+            {"nodes": [{"operator": "OR", "negate": false, "cpeMatch": [
+                {"vulnerable": false, "criteria": "cpe:2.3:a:openssl:openssl:-:*:*:*:*:*:*:*"}
+            ]}]}
+        ]});
+        let line = compact(&advisory(Source::Nvd, "CVE-4", &[], &record), &[&openssl()]);
+        let configs = line["affected"].as_array().unwrap();
+        assert_eq!(
+            configs.len(),
+            1,
+            "configurations naming none vulnerable go: {line}"
+        );
+        let node = &configs[0]["nodes"][0];
+        assert_eq!(node["other_cpes"], 1, "sunos is counted, not listed");
+        assert_eq!(
+            node["cpeMatch"],
+            json!([
+                {"vulnerable": true, "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+                 "versionEndExcluding": "1.0.0"},
+                {"vulnerable": true, "criteria": "not a cpe"},
+                {"vulnerable": true, "criteria": "cpe:2.3:a:openssl:openssl:-:*:*:*:*:*:*:*"},
+                {"vulnerable": true,
+                 "criteria": "cpe:2.3:a:openssl:openssl:0.9:*:*:*:*:*:x64:*"},
+                {"vulnerable": true, "product": "cpe:2.3:a:openssl:openssl",
+                 "versions": ["0.9.8:a", "0.9.8", "0.9.7"]}
+            ])
+        );
+
+        let none = compact(&advisory(Source::Nvd, "CVE-4", &[], &record), &[]);
+        assert_eq!(
+            none["affected"].as_array().unwrap().len(),
+            2,
+            "with no products every configuration that could count stays"
+        );
+    }
+
+    #[test]
+    fn nvd_platform_conditions_stay_only_where_a_configuration_ands() {
+        let platform =
+            json!({"vulnerable": false, "criteria": "cpe:2.3:o:apple:macos:-:*:*:*:*:*:*:*"});
+        let vulnerable = json!({"vulnerable": true,
+            "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*", "versionEndExcluding": "3"});
+        let record = |operator: &str| {
+            json!({"configurations": [{"operator": operator, "nodes": [
+                {"operator": "OR", "negate": false, "cpeMatch": [vulnerable]},
+                {"operator": "OR", "negate": false, "cpeMatch": [platform]}
+            ]}]})
+        };
+        let line = compact(
+            &advisory(Source::Nvd, "CVE-5", &[], &record("AND")),
+            &[&openssl()],
+        );
+        assert_eq!(line["affected"][0]["nodes"][1]["cpeMatch"][0], platform);
+        let line = compact(
+            &advisory(Source::Nvd, "CVE-5", &[], &record("OR")),
+            &[&openssl()],
+        );
+        let nodes = line["affected"][0]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1, "{line}");
+    }
+
+    #[test]
+    fn nvd_configurations_the_matcher_counts_stay() {
+        let other = json!({"vulnerable": true, "criteria": "cpe:2.3:a:x:y:*:*:*:*:*:*:*:*"});
+        let config = |node: Value| {
+            json!({"configurations": [{"operator": "AND", "nodes": [
+                {"operator": "OR", "negate": false, "cpeMatch": [other]}, node
+            ]}]})
+        };
+        let line =
+            |record: &Value| compact(&advisory(Source::Nvd, "CVE-8", &[], record), &[&openssl()]);
+        for (why, node) in [
+            (
+                "a negated node names it",
+                json!({"operator": "OR", "negate": true, "cpeMatch": [
+                    {"vulnerable": false, "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"}
+                ]}),
+            ),
+            (
+                "unparsable",
+                json!({"operator": "OR", "negate": false, "cpeMatch": [
+                    {"vulnerable": false, "criteria": "junk"}
+                ]}),
+            ),
+            (
+                "no vulnerable flag",
+                json!({"operator": "OR", "negate": false, "cpeMatch": [
+                    {"criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"}
+                ]}),
+            ),
+        ] {
+            let line = line(&config(node));
+            let nodes = &line["affected"][0]["nodes"];
+            assert_eq!(nodes[0]["cpeMatch"], json!([]), "{why}: {line}");
+            assert_eq!(
+                nodes[0]["other_cpes"], 1,
+                "{why}: the left-out condition is counted"
+            );
+            assert_eq!(nodes.as_array().unwrap().len(), 2, "{why}: {line}");
+        }
+
+        let platform_only = config(json!({"operator": "OR", "negate": false, "cpeMatch": [
+            {"vulnerable": false, "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"}
+        ]}));
+        assert_eq!(
+            line(&platform_only)["affected"],
+            json!([]),
+            "a product named only as the platform cannot make it a candidate"
+        );
+
+        let named = json!({"vulnerable": true,
+            "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"});
+        let empty_node = json!({"configurations": [{"operator": "AND", "nodes": [
+            {"operator": "OR", "negate": false, "cpeMatch": [named]},
+            {"operator": "OR", "negate": false, "cpeMatch": []}
+        ]}]});
+        let nodes = &line(&empty_node)["affected"][0]["nodes"];
+        assert_eq!(
+            nodes.as_array().unwrap().len(),
+            1,
+            "a node with no match at all goes"
+        );
+    }
+
+    #[test]
+    fn nvd_single_versions_in_a_negated_node_stay_as_written() {
+        let named = json!({"vulnerable": true,
+            "criteria": "cpe:2.3:a:openssl:openssl:1.0:*:*:*:*:*:*:*"});
+        let record = json!({"configurations": [{"nodes": [
+            {"operator": "OR", "negate": true, "cpeMatch": [named]}
+        ]}]});
+        let line = compact(&advisory(Source::Nvd, "CVE-6", &[], &record), &[&openssl()]);
+        assert_eq!(line["affected"][0]["nodes"][0]["cpeMatch"][0], named);
+    }
+
+    #[test]
+    fn nvd_long_version_lists_are_counted() {
+        let line_of = |n: usize| {
+            let matches: Vec<Value> = (0..n)
+                .map(|i| {
+                    json!({"vulnerable": true,
+                    "criteria": format!("cpe:2.3:a:openssl:openssl:1.{i}:*:*:*:*:*:*:*")})
+                })
+                .collect();
+            let record = json!({"configurations": [{"nodes": [
+                {"operator": "OR", "negate": false, "cpeMatch": matches}
+            ]}]});
+            compact(&advisory(Source::Nvd, "CVE-7", &[], &record), &[&openssl()])
+        };
+        let line = line_of(VERSIONS_LIMIT);
+        let node = &line["affected"][0]["nodes"][0];
+        assert!(
+            node.get("other_cpes").is_none(),
+            "nothing was left out: {node}"
+        );
+        let listed = node["cpeMatch"][0]["versions"].as_array().unwrap();
+        assert_eq!(listed.len(), VERSIONS_LIMIT);
+
+        let line = line_of(VERSIONS_LIMIT + 1);
+        let entry = &line["affected"][0]["nodes"][0]["cpeMatch"][0];
+        assert!(entry.get("versions").is_none(), "{entry}");
+        assert_eq!(entry["versions_count"], VERSIONS_LIMIT + 1);
+        assert_eq!(entry["product"], "cpe:2.3:a:openssl:openssl");
     }
 
     #[test]
     fn missing_fields_become_empty() {
-        let line = compact(&advisory(
-            Source::Nvd,
-            "CVE-3",
+        let line = compact(
+            &advisory(Source::Nvd, "CVE-3", &[], &json!({"id": "CVE-3"})),
             &[],
-            &json!({"id": "CVE-3"}),
-        ));
+        );
         assert_eq!(line["summary"], "");
         assert!(line["severity"].is_null());
         assert_eq!(line["affected"], json!([]));
-        let line = compact(&advisory(
-            Source::Osv,
-            "X-1",
+        let line = compact(
+            &advisory(Source::Osv, "X-1", &[], &json!({"details": "Long"})),
             &[],
-            &json!({"details": "Long"}),
-        ));
+        );
         assert_eq!(line["summary"], "Long");
         assert_eq!(line["affected"], json!([]));
     }

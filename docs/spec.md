@@ -1376,7 +1376,16 @@ Each target's bundle folder holds:
   (see "Version pre-match"), and `record`, the path of its full record.
 - `records/<source>-<id>.json`: each advisory's full record as the source served it, opened
   on demand. OSV `versions` lists of up to 50 stay on the index line; a longer one is only
-  counted there. NVD configurations keep their AND/OR structure.
+  counted there. NVD configurations keep their AND/OR structure, but only the CPE matches
+  that name a candidate's product (or do not parse), and in a configuration that ANDs the
+  platform conditions; the rest are counted in the node's `other_cpes` (a node of such a
+  configuration left with none stays, with its count), and a configuration is left out when
+  nothing in it can make the CVE a candidate (no match naming a candidate's product, or not
+  parsing, that is vulnerable, negated or unreadable). Matches that each name one
+  version of a product become one `{"vulnerable": true, "product": "cpe:2.3:a:v:p", "versions":
+  [...]}` entry (`1.0.6:a` for an update other than `*`), counted past 50 like OSV's (decided
+  2026-12-14: on one Mac, CPE matches were 52% of a 680 KB index, mostly other products and
+  single versions; this cut the index to about 490 KB).
 - `findings.schema.json`: the JSON Schema of `findings.json`.
 
 The agent writes `findings.json`: only advisories it judges to affect an installed version.
