@@ -216,13 +216,7 @@ impl FromStr for RepoSlug {
         if !owner_ok {
             return Err(ParseRepoSlugError::Owner);
         }
-        let name_ok = (1..=100).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-            && name != "."
-            && name != "..";
-        if !name_ok {
+        if !is_name(name, 100) {
             return Err(ParseRepoSlugError::Name);
         }
         Ok(Self {
@@ -321,12 +315,18 @@ impl ServerName {
     pub(crate) fn is_valid(name: &str) -> bool {
         // 64 is arbitrary: well under macOS's 255-byte file name limit, so the name still fits
         // in a folder name with a prefix or suffix added.
-        (1..=64).contains(&name.len())
-            && !matches!(name, "." | "..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        is_name(name, 64)
     }
+}
+
+/// 1 to `max` bytes of ASCII letters, digits, `.`, `-` and `_`, other than `.` and `..`: a
+/// GitHub repository's name, and a server's.
+fn is_name(name: &str, max: usize) -> bool {
+    (1..=max).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 impl fmt::Display for ServerName {
@@ -876,18 +876,9 @@ mod tests {
 
     #[test]
     fn default_config_is_valid_and_empty() {
-        let config = resolve(DEFAULT_CONFIG).unwrap();
         assert_eq!(
-            config,
-            Config {
-                agent: None,
-                schedule: Schedule::Manual,
-                history: History::All,
-                project_dirs: vec![],
-                repos: vec![],
-                servers: vec![],
-                models: BTreeMap::new(),
-            }
+            resolve(DEFAULT_CONFIG).unwrap(),
+            Config::default_for_tests()
         );
     }
 

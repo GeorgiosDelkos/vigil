@@ -420,21 +420,19 @@ fn model_view(config: &Config, detected: &Detected, agent: AgentKind) -> ModelVi
             .map(|(_, models)| models.clone()),
         AgentKind::Codex | AgentKind::Gemini => None,
     };
-    let mut values = listed.clone().unwrap_or_default();
+    let listed_any = listed.as_ref().is_some_and(|l| !l.is_empty());
+    let mut values = listed.unwrap_or_default();
     if let Some(chosen) = &chosen
         && !values.contains(chosen)
     {
         values.insert(0, chosen.clone());
     }
-
-    let providers = by_provider(agent, values, chosen.as_deref());
-    let listed = listed.is_some_and(|l| !l.is_empty());
     ModelView {
         agent,
         default: chosen.is_none(),
-        providers,
-        listed,
-        hint: if listed {
+        providers: by_provider(agent, values, chosen.as_deref()),
+        listed: listed_any,
+        hint: if listed_any {
             "Another model"
         } else {
             "Model name, as --model takes it"

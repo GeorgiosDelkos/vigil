@@ -330,9 +330,8 @@ impl Running {
         let sweep = self
             .marker
             .parent()
-            .expect("the marker is created inside its sweep folder")
-            .to_owned();
-        let removed = remove_unfinished(&sweep, finished);
+            .expect("the marker is created inside its sweep folder");
+        let removed = remove_unfinished(sweep, finished);
         self.kept = removed.is_err();
         removed
     }

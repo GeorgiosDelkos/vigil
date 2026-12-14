@@ -95,18 +95,12 @@ pub(crate) fn run_any_status(
     args: &[&str],
     cancel: &Cancel,
 ) -> Result<Option<Output>, InventoryError> {
-    let Some(raw) = run_raw(program, args, b"", TIMEOUT, cancel)? else {
+    let Some((mut output, stdout)) = run_raw(program, args, b"", TIMEOUT, cancel)? else {
         return Ok(None);
     };
-    let stdout =
-        String::from_utf8(raw.stdout).map_err(|e| InventoryError::parse(&raw.command, &e))?;
-    Ok(Some(Output {
-        success: raw.success,
-        stdout,
-        stderr: raw.stderr,
-        detail: raw.detail,
-        command: raw.command,
-    }))
+    output.stdout =
+        String::from_utf8(stdout).map_err(|e| InventoryError::parse(&output.command, &e))?;
+    Ok(Some(output))
 }
 
 /// Runs `program` with `input` on stdin and returns its output whatever the exit status, or
@@ -124,25 +118,11 @@ pub(crate) fn run_with_input(
     input: &[u8],
     timeout: Duration,
 ) -> Result<Option<Output>, InventoryError> {
-    let Some(raw) = run_raw(program, args, input, timeout, &Cancel::new())? else {
+    let Some((mut output, stdout)) = run_raw(program, args, input, timeout, &Cancel::new())? else {
         return Ok(None);
     };
-    Ok(Some(Output {
-        success: raw.success,
-        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
-        stderr: raw.stderr,
-        detail: raw.detail,
-        command: raw.command,
-    }))
-}
-
-/// [`Output`] before stdout is decoded.
-struct RawOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: String,
-    detail: String,
-    command: String,
+    output.stdout = String::from_utf8_lossy(&stdout).into_owned();
+    Ok(Some(output))
 }
 
 /// The login shell's `PATH`, once detection read it. Replaced by each later detection, so a
@@ -166,7 +146,8 @@ fn search_path() -> Option<OsString> {
 }
 
 /// Runs `program` with `input` on stdin, which is closed once it is written (at once when
-/// `input` is empty). Does not start it once `cancel` is set, and stops it when `cancel` is set
+/// `input` is empty), and returns its output with stdout left empty, and stdout's bytes for the
+/// caller to decode. Does not start it once `cancel` is set, and stops it when `cancel` is set
 /// while it runs.
 fn run_raw(
     program: &str,
@@ -174,7 +155,7 @@ fn run_raw(
     input: &[u8],
     timeout: Duration,
     cancel: &Cancel,
-) -> Result<Option<RawOutput>, InventoryError> {
+) -> Result<Option<(Output, Vec<u8>)>, InventoryError> {
     let command = command_line(program, args);
     if cancel.is_cancelled() {
         return Err(InventoryError::Cancelled { what: command });
@@ -223,13 +204,14 @@ fn run_raw(
 
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let start: String = stderr.chars().take(STDERR_LIMIT).collect();
-    Ok(Some(RawOutput {
+    let output = Output {
         success: status.success(),
-        stdout,
+        stdout: String::new(),
         detail: format!("{status}: {}", start.trim()),
         stderr,
         command,
-    }))
+    };
+    Ok(Some((output, stdout)))
 }
 
 /// Waits for `child` and its output up to `timeout`, reading stdout and stderr on their own

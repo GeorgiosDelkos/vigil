@@ -124,10 +124,10 @@ fn expands(word: &str) -> bool {
 /// Whether `word` runs a shell or makes one read more commands.
 ///
 /// `xargs` and `parallel` run the words they read as a command, and `alias` makes a new name
-/// for one.
+/// for one. In any case: the Mac's file system ignores it, so `SH` finds `sh` on the `PATH`.
 fn is_shell(word: &str) -> bool {
     matches!(
-        file_name(word),
+        file_name(word).to_ascii_lowercase().as_str(),
         "sh" | "bash"
             | "zsh"
             | "dash"
@@ -155,13 +155,14 @@ fn file_name(word: &str) -> &str {
 /// The programs this rule checks, each found by its file name.
 const CHECKED: [&str; 6] = ["gh", "git", "curl", "wget", "cd", "pushd"];
 
-/// Every call of a checked program in `part`: each word that names one, with the words after
-/// it as its arguments. All of them, so a checked name used as an argument (`sudo -u git gh`)
-/// cannot hide the call after it.
+/// Every call of a checked program in `part`: each word that names one, in any case (the Mac's
+/// file system ignores it, so `GH` runs `gh`), with the words after it as its arguments. All of
+/// them, so a checked name used as an argument (`sudo -u git gh`) cannot hide the call after it.
 fn checked_calls(part: &[String]) -> impl Iterator<Item = (&str, &[String])> {
     part.iter().enumerate().filter_map(|(at, word)| {
         let name = file_name(word);
-        CHECKED.contains(&name).then(|| (name, &part[at + 1..]))
+        let checked = CHECKED.into_iter().find(|c| name.eq_ignore_ascii_case(c))?;
+        Some((checked, &part[at + 1..]))
     })
 }
 
@@ -766,6 +767,14 @@ mod tests {
         ("gh extension install x/y", "gh extension, which"),
         ("gh alias set z 'api orgs/acme/members'", "it runs alias"),
         ("gh auth token", "gh auth, which"),
+        // The Mac's file system ignores case, so these run gh, git and sh.
+        ("GH repo delete x/y --yes", "gh repo, which"),
+        ("/opt/homebrew/bin/Gh api user", "not under repos/o/r"),
+        ("GIT -C /tmp push", "outside the clone"),
+        (
+            "SH -c 'gh repo delete x/y --yes'",
+            "whose input cannot be checked",
+        ),
     ];
 
     #[test]

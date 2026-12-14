@@ -272,36 +272,34 @@ fn add(inventory: &mut Inventory, app: &Path, info: Result<Info, String>, cask: 
         return;
     }
 
-    let not_looked_up = |reason: String| InventoryError::AppNotLookedUp {
-        app: app.to_owned(),
-        reason,
-    };
-    let info = match info {
-        Ok(info) => info,
-        Err(reason) => {
-            inventory.problems.push(not_looked_up(reason));
-            return;
+    match products(info) {
+        Ok((products, version)) => {
+            for product in products {
+                let product: Product = product.parse().expect("APP_PRODUCTS holds valid products");
+                inventory.add(Lookup::Product(product), &version, found_in.clone());
+            }
         }
-    };
-    let Some(identifier) = info.identifier else {
-        let reason = "its Info.plist names no CFBundleIdentifier".to_owned();
-        inventory.problems.push(not_looked_up(reason));
-        return;
-    };
-    let Ok(i) = APP_PRODUCTS.binary_search_by_key(&identifier.as_str(), |(id, _)| id) else {
-        let reason = format!("no NVD product is known for its bundle identifier {identifier}");
-        inventory.problems.push(not_looked_up(reason));
-        return;
-    };
-    let Some(version) = nonempty(info.short_version).or(nonempty(info.version)) else {
-        let reason = "its Info.plist names no version".to_owned();
-        inventory.problems.push(not_looked_up(reason));
-        return;
-    };
-    for product in APP_PRODUCTS[i].1 {
-        let product: Product = product.parse().expect("APP_PRODUCTS holds valid products");
-        inventory.add(Lookup::Product(product), &version, found_in.clone());
+        Err(reason) => inventory.problems.push(InventoryError::AppNotLookedUp {
+            app: app.to_owned(),
+            reason,
+        }),
     }
+}
+
+/// The NVD products of the app whose `Info.plist` is `info`, and its version, or why it is not
+/// looked up.
+fn products(info: Result<Info, String>) -> Result<(&'static [&'static str], String), String> {
+    let info = info?;
+    let identifier = info
+        .identifier
+        .ok_or("its Info.plist names no CFBundleIdentifier")?;
+    let i = APP_PRODUCTS
+        .binary_search_by_key(&identifier.as_str(), |(id, _)| id)
+        .map_err(|_| format!("no NVD product is known for its bundle identifier {identifier}"))?;
+    let version = nonempty(info.short_version)
+        .or(nonempty(info.version))
+        .ok_or("its Info.plist names no version")?;
+    Ok((APP_PRODUCTS[i].1, version))
 }
 
 /// The version of the Electron framework the app at `app` ships: `None` when it ships none, an

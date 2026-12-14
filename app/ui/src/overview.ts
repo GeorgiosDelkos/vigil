@@ -216,7 +216,6 @@ export type Overview = {
   readonly dismissed: number;
   readonly agent: string | null;
   readonly schedule: string;
-  readonly config: string;
   readonly problem: string | null;
   /** Null when Rust could not read the disk; the main view then has no disk row. */
   readonly disk: Disk | null;
@@ -244,7 +243,6 @@ export type FixPreview = {
   /** The number `fix` takes to run exactly the plan shown. */
   readonly preview: number;
   readonly destination: string;
-  readonly found: string;
   readonly summary: string;
   readonly steps: readonly string[];
   readonly commands: readonly string[];
@@ -255,7 +253,6 @@ export type FixPreview = {
 
 /** One item of a Fix all, with its fix as the single-item preview shows one. */
 export type FixAllPreviewItem = {
-  readonly key: string;
   /** "curl 8.1.2", or an issue's subject. */
   readonly name: string;
   readonly summary: string;
@@ -268,7 +265,6 @@ export type FixAllPreview = {
   /** The number `fix` takes to run exactly the plan shown. */
   readonly preview: number;
   readonly destination: string;
-  readonly found: string;
   readonly agent: string;
   /** The confirming button's label: "Fix all 3". */
   readonly confirm: string;

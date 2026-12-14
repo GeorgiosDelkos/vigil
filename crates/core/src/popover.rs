@@ -345,10 +345,7 @@ pub fn popover_view(latest: Vec<Latest>) -> PopoverView {
         first_sweep_hint: last_swept
             .is_none()
             .then(|| "Sweep checks your targets against the newest advisories.".to_owned()),
-        target_count: match targets.len() {
-            1 => "1 target".to_owned(),
-            n => format!("{n} targets"),
-        },
+        target_count: plural(targets.len(), "target"),
         items: all,
         reported,
         fixed,
@@ -596,8 +593,16 @@ fn to_confirm(fixes: usize) -> String {
 fn checked(components: usize) -> String {
     match components {
         0 => "no components listed".to_owned(),
-        1 => "1 component checked".to_owned(),
-        n => format!("{n} components checked"),
+        n => format!("{} checked", plural(n, "component")),
+    }
+}
+
+/// "1 component", "3 components".
+pub(crate) fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 

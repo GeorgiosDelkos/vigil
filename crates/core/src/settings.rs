@@ -202,7 +202,6 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
             server["ssh"] = value(ssh.as_str());
             servers(doc)?.push(server);
         }
-        Setting::Model { agent, model } => set_model(doc, *agent, model.as_deref())?,
         Setting::RemoveServer { name } => {
             let servers = servers(doc)?;
             servers.retain(|t| {
@@ -214,21 +213,14 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
                 doc.remove("servers");
             }
         }
-    }
-    Ok(())
-}
-
-/// Sets `agent`'s model under `[models]`, or removes it for `None` or a blank one, which leaves
-/// the agent its own default.
-fn set_model(
-    doc: &mut DocumentMut,
-    agent: AgentKind,
-    model: Option<&str>,
-) -> Result<(), NotEditable> {
-    let models = table(doc, "models")?;
-    match model.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(model) => models[agent.binary()] = value(model),
-        None => drop(models.remove(agent.binary())),
+        // A blank model is unset like `None`, which leaves the agent its own default.
+        Setting::Model { agent, model } => {
+            let models = table(doc, "models")?;
+            match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                Some(model) => models[agent.binary()] = value(model),
+                None => drop(models.remove(agent.binary())),
+            }
+        }
     }
     Ok(())
 }
@@ -246,11 +238,7 @@ fn restore_opening_comments(doc: &mut DocumentMut, key: &str) {
     else {
         return;
     };
-    let Some(first) = doc
-        .as_table_mut()
-        .iter_mut()
-        .find_map(|(_, item)| item.as_table_mut())
-    else {
+    let Some(first) = first_table(doc) else {
         return;
     };
     let own = first
@@ -267,11 +255,7 @@ fn restore_opening_comments(doc: &mut DocumentMut, key: &str) {
 /// moves the opening block, up to the last blank line, above the key; the table keeps the
 /// comment right above its header.
 fn keep_opening_comments_on_top(doc: &mut DocumentMut, key: &str) {
-    let Some(first) = doc
-        .as_table_mut()
-        .iter_mut()
-        .find_map(|(_, item)| item.as_table_mut())
-    else {
+    let Some(first) = first_table(doc) else {
         return;
     };
     let Some(prefix) = first
@@ -291,6 +275,13 @@ fn keep_opening_comments_on_top(doc: &mut DocumentMut, key: &str) {
     if let Some(mut key) = doc.as_table_mut().key_mut(key) {
         key.leaf_decor_mut().set_prefix(opening);
     }
+}
+
+/// The file's first `[table]`, whose prefix holds the file's opening comments.
+fn first_table(doc: &mut DocumentMut) -> Option<&mut Table> {
+    doc.as_table_mut()
+        .iter_mut()
+        .find_map(|(_, item)| item.as_table_mut())
 }
 
 /// The table `name`, created when missing; anything else under that name is refused, as in
@@ -341,7 +332,14 @@ fn lock(path: &Path) -> Result<fs::File, SaveSettingError> {
         source,
     };
     fs::create_dir_all(dir).map_err(lock_err)?;
-    let file = fs::File::create(&lock_path).map_err(lock_err)?;
+    // Not truncated: the file only carries the lock, and truncating would empty whatever a
+    // link planted under its name points to.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(lock_err)?;
     file.lock().map_err(lock_err)?;
     Ok(file)
 }
@@ -757,6 +755,17 @@ mod tests {
             panic!("{err:?}")
         };
         assert!(path.ends_with(".config.toml.lock"), "{err}");
+    }
+
+    #[test]
+    fn a_planted_lock_file_link_does_not_empty_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, tmp.path().join(".config.toml.lock")).unwrap();
+        save(&data_dir, repo_added("o/r")).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
     }
 
     #[test]

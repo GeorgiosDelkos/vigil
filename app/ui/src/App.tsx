@@ -119,18 +119,12 @@ export function App() {
   // Settings open in the popover, at a section or at the list; `undefined` when closed.
   const [settings, setSettings] = createSignal<Section | null | undefined>(undefined);
 
-  // Registered synchronously, so Solid runs the cleanups; the listeners resolve later.
-  const unlisten: Promise<() => void>[] = [
-    listen("changed", () => {
-      setNow(new Date());
-      void refetch();
-    }),
-  ];
-  onCleanup(() => {
-    for (const u of unlisten) {
-      void u.then((stop) => stop());
-    }
+  // Registered synchronously, so Solid runs the cleanup; the listener resolves later.
+  const unlisten = listen("changed", () => {
+    setNow(new Date());
+    void refetch();
   });
+  onCleanup(() => void unlisten.then((stop) => stop()));
   const tick = setInterval(() => setNow(new Date()), 30_000);
   onCleanup(() => clearInterval(tick));
   // A fix's agent reports nothing until it ends, so while one runs the popover asks Rust again
@@ -779,15 +773,20 @@ function Notes(props: { notes: readonly string[] }) {
   return <For each={props.notes}>{(note) => <p class="note">{note}</p>}</For>;
 }
 
-/** Back to the screen before, with its button or Escape. */
-function Nav(props: { onBack: () => void }) {
-  const back = (event: KeyboardEvent) => {
+/** Calls `action` on Escape while the calling component shows. */
+function onEscape(action: () => void) {
+  const listener = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
-      props.onBack();
+      action();
     }
   };
-  onMount(() => window.addEventListener("keydown", back));
-  onCleanup(() => window.removeEventListener("keydown", back));
+  onMount(() => window.addEventListener("keydown", listener));
+  onCleanup(() => window.removeEventListener("keydown", listener));
+}
+
+/** Back to the screen before, with its button or Escape. */
+function Nav(props: { onBack: () => void }) {
+  onEscape(() => props.onBack());
   return (
     <div class="nav">
       <button type="button" class="back" onClick={() => props.onBack()}>
@@ -1265,13 +1264,7 @@ function FixResults(props: { status: FixedStatus; now: Date; onClose: () => void
       .then((tail) => setLog({ tail }))
       .catch((e: unknown) => setLog({ error: String(e) }));
   };
-  const close = (event: KeyboardEvent) => {
-    if (event.key === "Escape") {
-      props.onClose();
-    }
-  };
-  onMount(() => window.addEventListener("keydown", close));
-  onCleanup(() => window.removeEventListener("keydown", close));
+  onEscape(() => props.onClose());
   return (
     <>
       <section class="summary">

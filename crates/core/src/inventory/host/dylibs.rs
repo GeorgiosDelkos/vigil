@@ -44,6 +44,7 @@ use crate::inventory::InventorySource;
 use crate::inventory::host::account::Account;
 use crate::inventory::host::macho;
 use crate::inventory::host::macho::Image;
+use crate::inventory::host::text;
 
 /// A program to scan, and what runs it.
 #[derive(Debug)]
@@ -303,11 +304,6 @@ fn on_sealed_volume(path: &Path) -> bool {
         || (path.starts_with("/usr") && !path.starts_with("/usr/local"))
         || path.starts_with("/bin")
         || path.starts_with("/sbin")
-}
-
-/// `path` as text, any byte that is not UTF-8 replaced, as an item's path is.
-fn text(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 /// `path` with `.` and `..` resolved by name, so a place reads as a plain path. A link inside

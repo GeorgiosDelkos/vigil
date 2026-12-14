@@ -649,14 +649,28 @@ pub(crate) struct Located {
     model: Option<ModelName>,
 }
 
-#[cfg(test)]
 impl Located {
-    /// An agent at `binary`, for tests of code that only passes it on.
+    /// The model it runs with, or `None` for its own default.
+    pub(crate) fn model(&self) -> Option<&ModelName> {
+        self.model.as_ref()
+    }
+
+    /// An agent at `binary` with its default model, for tests of code that only passes it on.
+    #[cfg(test)]
     pub(crate) fn at(binary: &Path) -> Self {
         Self {
             binary: binary.to_owned(),
             path: OsString::from("/usr/bin:/bin"),
             model: None,
+        }
+    }
+
+    /// The same agent running `model`, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_model(self, model: ModelName) -> Self {
+        Self {
+            model: Some(model),
+            ..self
         }
     }
 }
@@ -782,14 +796,6 @@ mod tests {
         path
     }
 
-    fn located(binary: &Path) -> Located {
-        Located {
-            binary: binary.to_owned(),
-            path: OsString::from("/usr/bin:/bin"),
-            model: None,
-        }
-    }
-
     fn words(command: &Command) -> Vec<String> {
         command
             .get_args()
@@ -816,10 +822,7 @@ mod tests {
     #[test]
     fn a_chosen_model_comes_before_the_prompt_in_sweeps_and_fixes() {
         let model: ModelName = "ollama/gemma4:e4b".parse().unwrap();
-        let at = Located {
-            model: Some(model),
-            ..located(Path::new("/bin/x"))
-        };
+        let at = Located::at(Path::new("/bin/x")).with_model(model);
         let bundle = tempfile::tempdir().unwrap();
         for kind in ALL {
             let sweep = words(&kind.sweep_command(&at, bundle.path(), "P").unwrap());
@@ -840,7 +843,7 @@ mod tests {
                 "{kind}: {fix:?}"
             );
         }
-        let default = located(Path::new("/bin/x"));
+        let default = Located::at(Path::new("/bin/x"));
         let sweep = AgentKind::Claude.sweep_command(&default, bundle.path(), "P");
         let args = words(&sweep.unwrap());
         assert!(!args.iter().any(|a| a == "--model"), "{args:?}");
@@ -860,13 +863,8 @@ mod tests {
 
     #[test]
     fn fixes_use_the_full_access_flags() {
-        let at = located(Path::new("/bin/x"));
-        let args = |kind: AgentKind| -> Vec<String> {
-            kind.fix_command(&at, Path::new("/f"), "P")
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect()
-        };
+        let at = Located::at(Path::new("/bin/x"));
+        let args = |kind: AgentKind| words(&kind.fix_command(&at, Path::new("/f"), "P"));
         let expected: [(AgentKind, &[&str]); 5] = [
             (
                 AgentKind::Claude,
@@ -927,7 +925,7 @@ mod tests {
 
     #[test]
     fn sweeps_use_the_restricted_flags() {
-        let at = located(Path::new("/bin/x"));
+        let at = Located::at(Path::new("/bin/x"));
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path();
         let b = bundle.to_str().unwrap();
@@ -1025,7 +1023,7 @@ mod tests {
 
     #[test]
     fn every_sweep_runs_in_the_bundle_without_full_access() {
-        let at = located(Path::new("/bin/x"));
+        let at = Located::at(Path::new("/bin/x"));
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path();
         for kind in ALL {
@@ -1123,7 +1121,7 @@ mod tests {
             }
         }
         // Cargo sets `CARGO_MANIFEST_DIR` for every test run, and a sweep must not pass it on.
-        let at = located(Path::new("/bin/x"));
+        let at = Located::at(Path::new("/bin/x"));
         let tmp = tempfile::tempdir().unwrap();
         let command = AgentKind::Claude
             .sweep_command(&at, tmp.path(), "P")
@@ -1134,7 +1132,7 @@ mod tests {
 
     #[test]
     fn opencode_runs_its_own_agent_denied_by_default() {
-        let at = located(Path::new("/bin/x"));
+        let at = Located::at(Path::new("/bin/x"));
         let tmp = tempfile::tempdir().unwrap();
         let opencode = AgentKind::Opencode
             .sweep_command(&at, tmp.path(), "P")
@@ -1171,7 +1169,7 @@ mod tests {
 
     #[test]
     fn gemini_gets_its_policy_written_into_the_bundle() {
-        let at = located(Path::new("/bin/x"));
+        let at = Located::at(Path::new("/bin/x"));
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("bundle");
         fs::create_dir(&bundle).unwrap();
@@ -1315,7 +1313,7 @@ mod tests {
         let log = tmp.path().join("agent.log");
         let sweep = |binary: &Path| {
             AgentKind::Gemini
-                .sweep_command(&located(binary), tmp.path(), "P")
+                .sweep_command(&Located::at(binary), tmp.path(), "P")
                 .unwrap()
         };
         AgentKind::Gemini
@@ -1358,7 +1356,7 @@ mod tests {
         paths::release_fifo(&tmp.path().join("agent.log"));
         let status = AgentKind::Claude
             .run(
-                &AgentKind::Claude.fix_command(&located(&swap), tmp.path(), "P"),
+                &AgentKind::Claude.fix_command(&Located::at(&swap), tmp.path(), "P"),
                 &tmp.path().join("agent.log"),
                 &Cancel::new(),
             )

@@ -15,7 +15,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -32,6 +31,7 @@ use crate::findings::Subject;
 use crate::findings::is_forging;
 use crate::fix;
 use crate::inventory::FoundIn;
+use crate::paths;
 use crate::paths::DataDir;
 use crate::sweep;
 use crate::unchecked::Unchecked;
@@ -171,7 +171,8 @@ pub fn dismiss(data_dir: &DataDir, key: FindingKey, reason: &str) -> Result<Dism
     if reason.is_empty() || reason.chars().any(is_forging) {
         return Err(StateError::Reason);
     }
-    let newest = newest(&data_dir.sweeps_dir(), key)?.ok_or(StateError::UnknownKey { key })?;
+    let (_, newest) =
+        newest_report(&data_dir.sweeps_dir(), key)?.ok_or(StateError::UnknownKey { key })?;
     let dismissal = Dismissal {
         reason: reason.to_owned(),
         at: Timestamp::now(),
@@ -225,33 +226,15 @@ fn update<T>(
     data_dir: &DataDir,
     change: impl FnOnce(&mut BTreeMap<FindingKey, Dismissal>) -> Result<T, StateError>,
 ) -> Result<T, StateError> {
-    locked(data_dir, |state| write_dismissals(state, change))
-}
-
-fn write_dismissals<T>(
-    state: &Path,
-    change: impl FnOnce(&mut BTreeMap<FindingKey, Dismissal>) -> Result<T, StateError>,
-) -> Result<T, StateError> {
-    let write_err = |path: &Path| {
-        let path = path.to_owned();
-        move |source| StateError::Write { path, source }
-    };
-    let path = state.join(DISMISSALS);
-    let mut all = read_dismissals(&path)?;
-    let changed = change(&mut all)?;
-    let json = serde_json::to_string_pretty(&all)
-        .expect("string keys and plain structs always serialize to JSON");
-    let partial = state.join(format!(".{DISMISSALS}.partial"));
-    fs::File::create(&partial)
-        .and_then(|mut file| {
-            file.write_all(json.as_bytes())?;
-            file.sync_data()
-        })
-        .and_then(|()| fs::rename(&partial, &path))
-        // Syncs the folder too, so a crash after this returns cannot undo the rename.
-        .and_then(|()| fs::File::open(state)?.sync_all())
-        .map_err(write_err(&path))?;
-    Ok(changed)
+    locked(data_dir, |state| {
+        let path = state.join(DISMISSALS);
+        let mut all = read_dismissals(&path)?;
+        let changed = change(&mut all)?;
+        let json = serde_json::to_string_pretty(&all)
+            .expect("string keys and plain structs always serialize to JSON");
+        paths::replace_file(&path, &json).map_err(|source| StateError::Write { path, source })?;
+        Ok(changed)
+    })
 }
 
 fn read_dismissals(path: &Path) -> Result<BTreeMap<FindingKey, Dismissal>, StateError> {
@@ -430,12 +413,8 @@ pub(crate) fn carried_over(
         }
         let carried_from = saved.carried_from.unwrap_or(last.started);
         let dismissed = dismissals.get(saved.key, saved.modified).cloned();
-        let carried_value = serde_json::to_value(carried_from).map_err(invalid)?;
-        entry.insert("carried_from".to_owned(), carried_value);
-        entry.insert(
-            "dismissed".to_owned(),
-            serde_json::to_value(&dismissed).map_err(invalid)?,
-        );
+        entry.insert("carried_from".to_owned(), serde_json::json!(carried_from));
+        entry.insert("dismissed".to_owned(), serde_json::json!(dismissed));
         carried.push(CarriedEntry {
             key: saved.key,
             severity: saved.severity,
@@ -466,33 +445,17 @@ pub(crate) fn newest_verdict(
     newest_verdict_read_by(sweeps, dir_name, &mut read_saved)
 }
 
-/// [`newest_verdict`], reading each report with `read`.
+/// [`newest_verdict`], reading each report with `read`: [`newest_readable_verdict`], failing
+/// when a report newer than the one found cannot be read.
 fn newest_verdict_read_by(
     sweeps: &Path,
     dir_name: &str,
     read: &mut dyn FnMut(&Path) -> Result<Option<Saved>, StateError>,
 ) -> Result<Option<(PathBuf, Saved)>, StateError> {
-    let mut found = None;
-    for _ in 0..SCANS {
-        found = None;
-        let mut unreported = Vec::new();
-        let listed = newest_first(sweeps)?;
-        for sweep in &listed {
-            let dir = sweep.join(dir_name);
-            match read(&dir)? {
-                Some(saved) if saved.failure.is_none() => {
-                    found = Some((dir.join("report.json"), saved));
-                    break;
-                }
-                Some(_) => {}
-                None => unreported.push(dir),
-            }
-        }
-        if !reported_since(&unreported) && newest_first(sweeps)? == listed {
-            break;
-        }
+    match newest_readable_verdict_read_by(sweeps, dir_name, read) {
+        (_, Some(e)) => Err(e),
+        (found, None) => Ok(found),
     }
-    Ok(found)
 }
 
 /// How many times a lock-free scan of the reports is taken at most. Arbitrary: a scan is taken
@@ -500,16 +463,30 @@ fn newest_verdict_read_by(
 /// three, something else is changing the folders, and the last answer is as good as any.
 const SCANS: usize = 3;
 
-/// Whether any of the target folders a scan read without a report has one now.
-fn reported_since(unreported: &[PathBuf]) -> bool {
-    unreported
-        .iter()
-        .any(|dir| dir.join("report.json").exists())
+/// Takes `scan` over the sweep folders under `sweeps`, newest first, again for the reasons
+/// [`newest_verdict`] gives, and returns its last answer. `scan` pushes each target folder it
+/// read without a report to its second argument.
+fn rescanned<T>(
+    sweeps: &Path,
+    mut scan: impl FnMut(&[PathBuf], &mut Vec<PathBuf>) -> Result<T, StateError>,
+) -> Result<T, StateError> {
+    let mut last = None;
+    for _ in 0..SCANS {
+        let listed = newest_first(sweeps)?;
+        let mut unreported = Vec::new();
+        last = Some(scan(&listed, &mut unreported)?);
+        let reported_since = unreported
+            .iter()
+            .any(|dir| dir.join("report.json").exists());
+        if !reported_since && newest_first(sweeps).is_ok_and(|now| now == listed) {
+            break;
+        }
+    }
+    Ok(last.expect("SCANS is not 0"))
 }
 
 /// Like [`newest_verdict`], except that a report that cannot be read is passed over for the
-/// next one, and the first such error is returned beside what was found. Scanned again for the
-/// reasons [`newest_verdict`] gives.
+/// next one, and the first such error is returned beside what was found.
 fn newest_readable_verdict(
     sweeps: &Path,
     dir_name: &str,
@@ -523,21 +500,13 @@ fn newest_readable_verdict_read_by(
     dir_name: &str,
     read: &mut dyn FnMut(&Path) -> Result<Option<Saved>, StateError>,
 ) -> (Option<(PathBuf, Saved)>, Option<StateError>) {
-    let mut scanned = (None, None);
-    for _ in 0..SCANS {
-        let listed = match newest_first(sweeps) {
-            Ok(listed) => listed,
-            Err(e) => return (None, Some(e)),
-        };
-        let mut unreported = Vec::new();
-        let mut found = None;
+    let scanned = rescanned(sweeps, |listed, unreported| {
         let mut first_error = None;
-        for sweep in &listed {
+        for sweep in listed {
             let dir = sweep.join(dir_name);
             match read(&dir) {
                 Ok(Some(saved)) if saved.failure.is_none() => {
-                    found = Some((dir.join("report.json"), saved));
-                    break;
+                    return Ok((Some((dir.join("report.json"), saved)), first_error));
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => unreported.push(dir),
@@ -546,17 +515,13 @@ fn newest_readable_verdict_read_by(
                 }
             }
         }
-        scanned = (found, first_error);
-        let unchanged = newest_first(sweeps).is_ok_and(|now| now == listed);
-        if !reported_since(&unreported) && unchanged {
-            break;
-        }
-    }
-    scanned
+        Ok((None, first_error))
+    });
+    scanned.unwrap_or_else(|e| (None, Some(e)))
 }
 
 /// A target's open findings and issues, as its newest report with a verdict has them.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Latest {
     /// The target: `mac`, `github:owner/name` or `server:name`.
     pub target: String,
@@ -787,13 +752,7 @@ impl State {
         let Some(saved) = saved else {
             return Latest {
                 target,
-                swept: None,
-                components: 0,
-                open: Vec::new(),
-                fixed: Vec::new(),
-                dismissed: 0,
-                unchecked: Unchecked::default(),
-                problem: None,
+                ..Latest::default()
             };
         };
         let (dismissed, kept): (Vec<_>, Vec<_>) = saved
@@ -1154,11 +1113,6 @@ fn folders(dir: &Path) -> Result<Vec<PathBuf>, StateError> {
     Ok(found)
 }
 
-/// The entry for `key` in the newest report that has it.
-fn newest(sweeps: &Path, key: FindingKey) -> Result<Option<SavedEntry>, StateError> {
-    Ok(newest_report(sweeps, key)?.map(|(_, entry)| entry))
-}
-
 /// The newest `report.json` with a verdict that has `key`, with the entry.
 ///
 /// Keys are 64-bit hashes over every target, so two targets' findings could share one, by
@@ -1184,16 +1138,9 @@ fn newest_report_read_by(
     key: FindingKey,
     read: &mut dyn FnMut(&Path) -> Result<Option<Saved>, StateError>,
 ) -> Result<Option<(PathBuf, SavedEntry)>, StateError> {
-    let mut found = None;
-    for _ in 0..SCANS {
-        let listed = newest_first(sweeps)?;
-        let mut unreported = Vec::new();
-        found = scan_for_key(&listed, key, read, &mut unreported)?;
-        if !reported_since(&unreported) && newest_first(sweeps)? == listed {
-            break;
-        }
-    }
-    Ok(found)
+    rescanned(sweeps, |listed, unreported| {
+        scan_for_key(listed, key, read, unreported)
+    })
 }
 
 /// One scan of [`newest_report`] over the `listed` sweep folders, pushing each target folder

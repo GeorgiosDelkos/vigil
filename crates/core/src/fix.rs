@@ -179,8 +179,6 @@ struct Setup {
     place: Place,
     agent: AgentKind,
     located: Located,
-    /// The model `located` runs with, as config.toml named it; `None` for the agent's default.
-    model: Option<String>,
     /// Which prompt it uses, `fix` or `fix-all`.
     kind: Prompt,
     /// That prompt's template as read when planned, with `{{access}}` in it.
@@ -190,7 +188,7 @@ struct Setup {
 impl Setup {
     /// See [`FixPlan::agent_and_model`].
     fn agent_and_model(&self) -> String {
-        match &self.model {
+        match self.located.model() {
             Some(model) => format!("{} with the model {model}", self.agent),
             None => self.agent.to_string(),
         }
@@ -297,8 +295,6 @@ fn setup(
 ) -> Result<Setup, FixError> {
     let (destination, place) = place(config, target)?;
     let (agent, located) = sweep::locate_configured(config)?;
-    // The same lookup `locate_configured` made, so the model shown is the one it runs with.
-    let model = config.models.get(&agent).map(|m| m.as_str().to_owned());
     let template = prompts::load(data_dir, kind)?;
     if !template.text().contains("{{access}}") {
         return Err(FixError::NoAccess {
@@ -310,7 +306,6 @@ fn setup(
         place,
         agent,
         located,
-        model,
         kind,
         template,
     })
@@ -899,18 +894,13 @@ impl FixAllPlan {
     /// to look at the whole list again.
     fn check_unchanged(&self, data_dir: &DataDir) -> Result<(), FixError> {
         let now = fixable(data_dir, &self.target, &self.dir_name)?;
-        let differs = self
+        let first_difference = self
             .items
             .iter()
-            .map(|item| item.finding.key)
-            .ne(now.iter().map(|(key, _)| *key));
-        if differs {
-            let at = self
-                .items
-                .iter()
-                .zip(&now)
-                .position(|(item, (key, _))| item.finding.key != *key)
-                .unwrap_or_else(|| self.items.len().min(now.len()));
+            .zip(&now)
+            .position(|(item, (key, _))| item.finding.key != *key)
+            .or_else(|| (self.items.len() != now.len()).then(|| self.items.len().min(now.len())));
+        if let Some(at) = first_difference {
             let name = self
                 .items
                 .get(at)
@@ -1918,11 +1908,6 @@ mod tests {
         assert_eq!(read(&inside, None).unwrap().summary, summary);
     }
 
-    /// Makes a FIFO at `path`, as an agent could in place of a file the app reads.
-    fn fifo(path: &Path) {
-        crate::paths::releasing_fifo(path);
-    }
-
     #[test]
     fn files_the_agent_wrote_are_read_only_when_regular() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1935,15 +1920,15 @@ mod tests {
 
         // A FIFO in a file's place would block an open for good; these return at once.
         fs::remove_file(&result).unwrap();
-        fifo(&result);
+        crate::paths::releasing_fifo(&result);
         assert!(
             read_result(&result, None)
                 .unwrap_err()
                 .contains("not a regular file")
         );
-        fifo(&tmp.path().join(RESULTS_FILE));
+        crate::paths::releasing_fifo(&tmp.path().join(RESULTS_FILE));
         assert!(read_results(&tmp.path().join(RESULTS_FILE)).is_empty());
-        fifo(&tmp.path().join(AGENT_LOG));
+        crate::paths::releasing_fifo(&tmp.path().join(AGENT_LOG));
         assert_eq!(last_activity(&tmp.path().join(AGENT_LOG)), None);
         assert!(log_tail(&tmp.path().join(AGENT_LOG)).is_err());
     }
@@ -1999,7 +1984,6 @@ mod tests {
             place: Place::Mac,
             agent: AgentKind::Claude,
             located: Located::at(Path::new("/no/such/agent")),
-            model: None,
             kind: Prompt::Fix,
             template: Template::BuiltIn("{{target}}: {{access}}"),
         }
@@ -2217,7 +2201,8 @@ mod tests {
         let mut setup = nowhere();
         assert!(setup.notes().is_empty(), "the Mac with the built-in prompt");
         assert_eq!(setup.agent_and_model(), "claude");
-        setup.model = Some("opus".to_owned());
+        setup.located =
+            Located::at(Path::new("/no/such/agent")).with_model("opus".parse().unwrap());
         assert_eq!(setup.agent_and_model(), "claude with the model opus");
         setup.template = Template::Edited("{{access}}".to_owned());
         assert_eq!(setup.notes(), ["Uses your edited prompt, prompts/fix.md."]);

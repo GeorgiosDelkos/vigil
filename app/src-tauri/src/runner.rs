@@ -278,6 +278,13 @@ impl Runner {
         &self.home
     }
 
+    /// `config.toml`, or the default config when there is none; or why it cannot be read,
+    /// with its causes (the parser's line and column).
+    pub(crate) fn config(&self) -> Result<Config, String> {
+        Config::load_or_default(&self.data_dir.config_file(), &self.home)
+            .map_err(|e| error_chain(&e))
+    }
+
     pub(crate) fn status(&self) -> Status {
         self.lock().status.clone()
     }
@@ -396,21 +403,9 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), &'static str> {
     let runner = app.state::<Runner>();
     // Read once: the targets shown as pending are the ones the sweep takes, so its place and
     // percentage cannot disagree with an edit made while it starts.
-    let config = Config::load_or_default(&runner.data_dir().config_file(), runner.home())
-        .map_err(|e| e.to_string());
+    let config = runner.config();
     let pending = config.as_ref().map(target_names).unwrap_or_default();
-    let now = Timestamp::now();
-    let cancel = runner.claim(Status::Sweeping {
-        step: "starting".to_owned(),
-        current: None,
-        done: Vec::new(),
-        pending,
-        thousandths: 0,
-        open_ended: false,
-        stopping: false,
-        started: now,
-        step_started: now,
-    })?;
+    let cancel = runner.claim(sweeping(pending, Timestamp::now()))?;
     changed(app);
     let app = app.clone();
     thread::spawn(move || {
@@ -424,6 +419,21 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), &'static str> {
         changed(&app);
     });
     Ok(())
+}
+
+/// The status of a sweep of `pending` that starts at `now`.
+fn sweeping(pending: Vec<String>, now: Timestamp) -> Status {
+    Status::Sweeping {
+        step: "starting".to_owned(),
+        current: None,
+        done: Vec::new(),
+        pending,
+        thousandths: 0,
+        open_ended: false,
+        stopping: false,
+        started: now,
+        step_started: now,
+    }
 }
 
 /// Asks the running sweep to stop. It stops its agent and everything it started, keeps the
@@ -504,7 +514,7 @@ fn run(app: &AppHandle, config: Result<Config, String>, cancel: &Cancel) -> Stat
             cancel,
         ) {
             Err(SweepError::Cancelled) => Ok(None),
-            swept => swept.map(Some).map_err(|e| e.to_string()),
+            swept => swept.map(Some).map_err(|e| error_chain(&e)),
         }
     });
     match swept {
@@ -573,7 +583,7 @@ pub(crate) fn start_fix(app: &AppHandle, preview: u64) -> Result<(), String> {
             changed(app);
             fix_thread(app, move |data_dir, progress| {
                 let (record, log) = run_fix(data_dir, &plan, Confirmed::Asked, progress, &cancel)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| error_chain(&e))?;
                 Ok(FixRun::single(record, log))
             });
         }
@@ -741,9 +751,7 @@ pub(crate) fn schedule(app: AppHandle) {
         loop {
             thread::sleep(SCHEDULE_CHECK);
             let runner = app.state::<Runner>();
-            let Ok(config) =
-                Config::load_or_default(&runner.data_dir().config_file(), runner.home())
-            else {
+            let Ok(config) = runner.config() else {
                 continue;
             };
             let on_disk = match last_sweep_started(runner.data_dir()) {
@@ -753,7 +761,7 @@ pub(crate) fn schedule(app: AppHandle) {
                     // failure shows until the next sweep sets the status again.
                     schedule_failed(
                         &mut runner.lock().status,
-                        format!("Last sweep: cannot check the schedule: {e}"),
+                        format!("Last sweep: cannot check the schedule: {}", error_chain(&e)),
                     );
                     changed(&app);
                     continue;
@@ -777,17 +785,10 @@ mod tests {
 
     #[test]
     fn a_new_target_finishes_the_one_before_it() {
-        let mut status = Status::Sweeping {
-            step: "starting".to_owned(),
-            current: None,
-            done: Vec::new(),
-            pending: vec!["mac".to_owned(), "server:web".to_owned()],
-            thousandths: 0,
-            open_ended: false,
-            stopping: false,
-            started: Timestamp::UNIX_EPOCH,
-            step_started: Timestamp::UNIX_EPOCH,
-        };
+        let mut status = sweeping(
+            vec!["mac".to_owned(), "server:web".to_owned()],
+            Timestamp::UNIX_EPOCH,
+        );
         advance(&mut status, &Progress::Target { target: "mac" });
         advance(&mut status, &Progress::Inventory);
         let Status::Sweeping {
@@ -856,6 +857,11 @@ mod tests {
         );
     }
 
+    /// A runner whose data directory is never read.
+    fn nowhere() -> Runner {
+        Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"))
+    }
+
     /// A fix in its first moments.
     fn fixing() -> Status {
         Status::Fixing {
@@ -917,7 +923,7 @@ mod tests {
 
     #[test]
     fn one_run_at_a_time_a_fix_all_included() {
-        let runner = Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"));
+        let runner = nowhere();
         let fix_all = || {
             super::fixing(
                 "2 fixes in one grok run".to_owned(),
@@ -930,17 +936,7 @@ mod tests {
         runner.claim(fix_all()).unwrap();
         assert_eq!(runner.claim(fix_all()).unwrap_err(), "a fix is running");
         assert_eq!(runner.claim(fixing()).unwrap_err(), "a fix is running");
-        let sweep = Status::Sweeping {
-            step: "starting".to_owned(),
-            current: None,
-            done: Vec::new(),
-            pending: Vec::new(),
-            thousandths: 0,
-            open_ended: false,
-            stopping: false,
-            started: Timestamp::UNIX_EPOCH,
-            step_started: Timestamp::UNIX_EPOCH,
-        };
+        let sweep = sweeping(Vec::new(), Timestamp::UNIX_EPOCH);
         assert_eq!(runner.claim(sweep.clone()).unwrap_err(), "a fix is running");
 
         runner.set(Status::Idle);
@@ -998,7 +994,7 @@ mod tests {
 
     #[test]
     fn a_finished_fix_keeps_its_results_until_a_new_run_replaces_them() {
-        let runner = Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"));
+        let runner = nowhere();
         runner.claim(fixing()).unwrap();
         let done = finished(&runner.status(), Ok(partial_run()));
         let Status::Fixed {
@@ -1050,21 +1046,13 @@ mod tests {
             error: "Last sweep: older".to_owned(),
         };
         let fixed = || finished(&fixing(), Ok(partial_run()));
-        let sweeping = || Status::Sweeping {
-            step: "starting".to_owned(),
-            current: None,
-            done: Vec::new(),
-            pending: vec!["mac".to_owned()],
-            thousandths: 0,
-            open_ended: false,
-            stopping: false,
-            started: Timestamp::UNIX_EPOCH,
-            step_started: Timestamp::UNIX_EPOCH,
-        };
         for (mut status, shown) in [
             (Status::Idle, true),
             (failed(), true),
-            (sweeping(), false),
+            (
+                sweeping(vec!["mac".to_owned()], Timestamp::UNIX_EPOCH),
+                false,
+            ),
             (fixing(), false),
             (fixed(), false),
         ] {
@@ -1086,7 +1074,7 @@ mod tests {
 
     #[test]
     fn the_log_shows_only_while_a_fix_s_results_do() {
-        let runner = Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"));
+        let runner = nowhere();
         assert_eq!(
             runner.fix_log().unwrap_err(),
             "no fix's results are showing"
@@ -1101,23 +1089,13 @@ mod tests {
 
     #[test]
     fn an_update_never_installs_while_a_sweep_or_fix_runs() {
-        let runner = Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"));
+        let runner = nowhere();
         runner.claim(fixing()).unwrap();
         assert_eq!(
             runner.claim_restart().unwrap_err(),
             "a sweep or fix is running; restart once it ends"
         );
-        runner.set(Status::Sweeping {
-            step: "starting".to_owned(),
-            current: None,
-            done: Vec::new(),
-            pending: Vec::new(),
-            thousandths: 0,
-            open_ended: false,
-            stopping: false,
-            started: Timestamp::UNIX_EPOCH,
-            step_started: Timestamp::UNIX_EPOCH,
-        });
+        runner.set(sweeping(Vec::new(), Timestamp::UNIX_EPOCH));
         assert_eq!(
             runner.claim_restart().unwrap_err(),
             "a sweep or fix is running; restart once it ends"
@@ -1139,7 +1117,7 @@ mod tests {
 
     #[test]
     fn while_an_update_installs_nothing_starts_no_check_runs_and_exits_wait() {
-        let runner = Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"));
+        let runner = nowhere();
         let now = Timestamp::UNIX_EPOCH;
         assert!(runner.update_due(now), "no check has run yet");
         runner.lock().quit = Quit::Installing;
@@ -1166,8 +1144,23 @@ mod tests {
     }
 
     #[test]
+    fn a_config_that_cannot_be_read_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        std::fs::write(data_dir.config_file(), "schedule = [").unwrap();
+        let error = Runner::new(data_dir, tmp.path().to_owned())
+            .config()
+            .unwrap_err();
+        assert!(error.starts_with("cannot parse config"), "{error}");
+        assert!(
+            error.contains("line 1"),
+            "the parser's own words follow: {error}"
+        );
+    }
+
+    #[test]
     fn nothing_new_starts_while_quitting() {
-        let runner = Runner::new(DataDir::new("/nowhere"), PathBuf::from("/nowhere"));
+        let runner = nowhere();
         runner.lock().quit = Quit::Waiting;
         let refused = runner.claim(fixing());
         assert_eq!(refused.unwrap_err(), "the app is quitting");

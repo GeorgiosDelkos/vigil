@@ -14,7 +14,7 @@ mod tray;
 mod update;
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::ffi::OsStr;
 use std::process::Command;
 use std::thread;
 
@@ -28,7 +28,6 @@ use tauri::State;
 use tauri::WindowEvent;
 use tauri_plugin_autostart::MacosLauncher;
 use vigil_core::AgentKind;
-use vigil_core::Config;
 use vigil_core::DataDir;
 use vigil_core::Disk;
 use vigil_core::FindingKey;
@@ -151,8 +150,6 @@ struct Overview {
     agent: Option<&'static str>,
     /// "manual" or "every N hours".
     schedule: String,
-    /// The config file.
-    config: PathBuf,
     /// Why the config or the reports could not be read.
     problem: Option<String>,
     /// The startup disk's size and free space; `None` when diskutil cannot say, and the row
@@ -350,10 +347,9 @@ fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
         let disk = scope.spawn(startup_disk);
         let status = runner.status();
         let busy = status.is_busy();
-        let config_path = runner.data_dir().config_file();
-        let (config, problem) = match Config::load_or_default(&config_path, runner.home()) {
+        let (config, problem) = match runner.config() {
             Ok(config) => (Some(config), None),
-            Err(e) => (None, Some(e.to_string())),
+            Err(problem) => (None, Some(problem)),
         };
         // A report or state file that cannot be read is its targets' warning, not this
         // problem: the problem view hides every target and the Sweep button.
@@ -366,7 +362,6 @@ fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
             view: popover_view(targets),
             agent: config.as_ref().and_then(|c| c.agent).map(AgentKind::name),
             schedule: config.map(|c| c.schedule.to_string()).unwrap_or_default(),
-            config: config_path,
             problem,
             disk: disk
                 .join()
@@ -381,15 +376,22 @@ fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
 /// on (checked on macOS 27.2). Async, so waiting for `open` never stalls the UI.
 #[tauri::command(async)]
 fn open_full_disk_access() -> Result<(), String> {
-    let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+    open(&[OsStr::new(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+    )])
+}
+
+/// Runs `/usr/bin/open` with `args`, and waits for it.
+fn open(args: &[&OsStr]) -> Result<(), String> {
     let status = Command::new("/usr/bin/open")
-        .arg(pane)
+        .args(args)
         .status()
         .map_err(|e| format!("cannot run open: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("open {pane} failed"))
+        let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+        Err(format!("open {} failed", args.join(" ")))
     }
 }
 
@@ -423,18 +425,9 @@ fn cancel_sweep(app: AppHandle) -> Result<(), String> {
 fn open_config(runner: State<'_, Runner>) -> Result<(), String> {
     let path = runner.data_dir().config_file();
     if !path.exists() {
-        runner.data_dir().init().map_err(|e| e.to_string())?;
+        runner.data_dir().init().map_err(|e| error_chain(&e))?;
     }
-    let status = Command::new("/usr/bin/open")
-        .arg("-t")
-        .arg(&path)
-        .status()
-        .map_err(|e| format!("cannot run open: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("open -t {} failed", path.display()))
-    }
+    open(&[OsStr::new("-t"), path.as_os_str()])
 }
 
 /// Writes the HTML report of every target (`report.html` in the data directory) and opens it
@@ -446,18 +439,9 @@ fn open_config(runner: State<'_, Runner>) -> Result<(), String> {
     reason = "Tauri hands command arguments over by value"
 )]
 fn open_report(runner: State<'_, Runner>) -> Result<(), String> {
-    let config = Config::load_or_default(&runner.data_dir().config_file(), runner.home())
-        .map_err(|e| e.to_string())?;
-    let path = write_html_report(runner.data_dir(), &config).map_err(|e| e.to_string())?;
-    let status = Command::new("/usr/bin/open")
-        .arg(&path)
-        .status()
-        .map_err(|e| format!("cannot run open: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("open {} failed", path.display()))
-    }
+    let path =
+        write_html_report(runner.data_dir(), &runner.config()?).map_err(|e| error_chain(&e))?;
+    open(&[path.as_os_str()])
 }
 
 #[tauri::command]
@@ -477,8 +461,6 @@ struct FixPreview {
     preview: u64,
     /// Where it runs: "this Mac", the repository, or the server and its ssh command.
     destination: String,
-    /// When the sweep that found it started.
-    found: Timestamp,
     summary: String,
     steps: Vec<String>,
     commands: Vec<String>,
@@ -499,13 +481,10 @@ fn fix_preview(runner: State<'_, Runner>, key: String) -> Result<FixPreview, Str
     let key: FindingKey = key
         .parse()
         .map_err(|e: ParseFindingKeyError| e.to_string())?;
-    let config = Config::load_or_default(&runner.data_dir().config_file(), runner.home())
-        .map_err(|e| e.to_string())?;
-    let plan = plan_fix(runner.data_dir(), &config, key).map_err(|e| e.to_string())?;
+    let plan = plan_fix(runner.data_dir(), &runner.config()?, key).map_err(|e| error_chain(&e))?;
     let mut shown = FixPreview {
         preview: 0,
         destination: plan.destination().to_owned(),
-        found: plan.found(),
         summary: plan.fix().summary.clone(),
         steps: plan.fix().steps.clone(),
         commands: plan.fix().commands.clone(),
@@ -535,8 +514,6 @@ struct FixAllPreview {
     preview: u64,
     /// Where they run: "this Mac", or the server and its ssh command.
     destination: String,
-    /// When the sweep that found them started.
-    found: Timestamp,
     agent: String,
     /// The confirming button's label: "Fix all 3".
     confirm: String,
@@ -548,8 +525,6 @@ struct FixAllPreview {
 /// One item of a [`FixAllPreview`].
 #[derive(Debug, Serialize)]
 struct FixAllPreviewItem {
-    /// The key of the finding whose fix it runs.
-    key: String,
     /// "curl 8.1.2", or an issue's subject.
     name: String,
     summary: String,
@@ -566,21 +541,18 @@ struct FixAllPreviewItem {
     reason = "Tauri hands command arguments over by value"
 )]
 fn fix_all_preview(runner: State<'_, Runner>, target: String) -> Result<FixAllPreview, String> {
-    let config = Config::load_or_default(&runner.data_dir().config_file(), runner.home())
-        .map_err(|e| e.to_string())?;
-    let plan = plan_fix_all(runner.data_dir(), &config, &target).map_err(|e| error_chain(&e))?;
+    let plan =
+        plan_fix_all(runner.data_dir(), &runner.config()?, &target).map_err(|e| error_chain(&e))?;
     let mut shown = FixAllPreview {
         preview: 0,
         notes: plan.notes(),
         destination: plan.destination().to_owned(),
-        found: plan.found(),
         agent: plan.agent_and_model(),
         confirm: format!("Fix all {}", plan.items().len()),
         items: plan
             .items()
             .iter()
             .map(|item| FixAllPreviewItem {
-                key: item.key().to_string(),
                 name: item.name().to_owned(),
                 summary: item.fix().summary.clone(),
                 steps: item.fix().steps.clone(),
@@ -592,8 +564,9 @@ fn fix_all_preview(runner: State<'_, Runner>, target: String) -> Result<FixAllPr
     Ok(shown)
 }
 
-/// Closes the last fix's results (see [`runner::close_fix`]).
-#[tauri::command]
+/// Closes the last fix's results (see [`runner::close_fix`]). Async: the tray icon's refresh
+/// then reads every report, which on the main thread would stall the UI.
+#[tauri::command(async)]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Tauri hands command arguments over by value"
@@ -623,7 +596,7 @@ fn dismiss(app: AppHandle, key: String, reason: String) -> Result<(), String> {
         .parse()
         .map_err(|e: ParseFindingKeyError| e.to_string())?;
     let runner = app.state::<Runner>();
-    vigil_core::dismiss(runner.data_dir(), key, &reason).map_err(|e| e.to_string())?;
+    vigil_core::dismiss(runner.data_dir(), key, &reason).map_err(|e| error_chain(&e))?;
     runner::changed(&app);
     Ok(())
 }

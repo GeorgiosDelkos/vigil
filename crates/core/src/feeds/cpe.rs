@@ -432,8 +432,12 @@ impl Run {
     /// only when both are release stages ([`stage`]). Alphabetical order was wrong for words
     /// (`rc` after `ga`, `dev` after `a`), and a wrong order can put a vulnerable version out
     /// of range.
+    ///
+    /// Digits after `-` or `+` against digits after anything else do not compare: `1.2.3-1` is a
+    /// revision or a pre-release of `1.2.3`, below `1.2.3.1` either way, not equal to it.
     fn compare(&self, other: &Self) -> Option<Ordering> {
         match (self.digits, other.digits) {
+            (true, true) if self.qualifier != other.qualifier => None,
             (true, true) => Some(compare_digits(&self.text, &other.text)),
             (false, false) if self.text == other.text => Some(Ordering::Equal),
             (false, false) => Some(stage(&self.text)?.cmp(&stage(&other.text)?)),
@@ -582,6 +586,8 @@ mod tests {
             ("r3222", "0.164", None),
             ("1.2.3-1", "1.2.3", None),
             ("1.2.3", "1.2.3+1", None),
+            ("1.2.3-1", "1.2.3.1", None),
+            ("1.2.3-1", "1.2.3-2", Some(Less)),
             ("1.2,345", "1.2", None),
             ("", "1.0", None),
         ];
@@ -628,6 +634,15 @@ mod tests {
         assert!(
             affects("3.6.5-1"),
             "a revision of the bound may be before it"
+        );
+        let below_point = record(&[json!({
+            "vulnerable": true,
+            "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+            "versionEndExcluding": "3.6.5.1",
+        })]);
+        assert!(
+            below_point.may_affect(&product("openssl"), "3.6.5-1"),
+            "a revision or pre-release of 3.6.5 is below 3.6.5.1, not equal to it"
         );
         assert!(
             affects(""),

@@ -37,6 +37,7 @@ use crate::inventory::command;
 use crate::inventory::host::account::Account;
 use crate::inventory::host::stamp;
 use crate::inventory::host::startup::mask::lines;
+use crate::inventory::host::text;
 
 mod mask;
 
@@ -124,7 +125,7 @@ impl StartupFile {
     /// A file, or a folder of them, that could not be read, with why.
     fn unread(kind: FileKind, path: &Path, error: String, root_run: Option<&Account>) -> Self {
         Self {
-            path: path.to_string_lossy().into_owned(),
+            path: text(path),
             kind,
             error: Some(error),
             lines: Vec::new(),
@@ -236,7 +237,7 @@ fn read(kind: FileKind, path: &Path, root_run: Option<&Account>) -> Option<Start
         Ok(bytes) => {
             let (shown, truncated) = capped(&bytes);
             Some(StartupFile {
-                path: path.to_string_lossy().into_owned(),
+                path: text(path),
                 kind,
                 error: None,
                 lines: lines(&String::from_utf8_lossy(shown)),
