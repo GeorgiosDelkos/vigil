@@ -940,7 +940,8 @@ fn bundle_item(
 
 /// The file macOS runs for the bundle at `bundle`: `Contents/MacOS/` and its `Info.plist`'s
 /// `CFBundleExecutable`. The bundle itself when it is not there, which [`checked`] calls
-/// `missing`.
+/// `missing`, or when it is a file, not a bundle: Open at Login also takes a script or a
+/// program, whose own signature is then checked.
 fn bundle_executable(bundle: &Path) -> Result<Bundled, String> {
     /// The one key read from `Info.plist`.
     #[derive(Debug, Deserialize)]
@@ -953,6 +954,7 @@ fn bundle_executable(bundle: &Path) -> Result<Bundled, String> {
             return Ok(Bundled::Program(bundle.to_owned()));
         }
         Err(e) => return Err(format!("cannot read the bundle: {e}")),
+        Ok(meta) if meta.is_file() => return Ok(Bundled::Program(bundle.to_owned())),
         Ok(_) => {}
     }
     let info = bundle.join("Contents/Info.plist");
@@ -2374,6 +2376,25 @@ TeamIdentifier=not set
         let error = unread.error.as_deref().unwrap();
         assert!(error.starts_with("cannot read its Info.plist"), "{error}");
         assert!(unread.login_items.is_some());
+    }
+
+    #[test]
+    fn a_file_that_opens_at_login_is_its_own_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("start.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let mut failures = Vec::new();
+        let item = bundle_item(
+            ItemKind::OpenAtLogin,
+            &script,
+            &Cancel::new(),
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(item.error, None);
+        let program = item.program.unwrap();
+        assert_eq!(program.path, script);
+        assert!(matches!(program.signature, Signature::Unsigned { .. }));
     }
 
     #[test]

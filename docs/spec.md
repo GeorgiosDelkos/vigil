@@ -565,8 +565,10 @@ Background Task Management (added 2026-11-18):
 - Records of launch folder items (the legacy bit) are left out, since the folder's property
   list is read anyway. Records of developers and apps group the items, and an app record
   counts only while it is enabled, which puts it in Open at Login. An app's login item and
-  registered agent name a path inside the app, which is joined to the app's own record; the
-  archive gives them the base `file:///` instead.
+  registered agent name a path inside the app, which is joined to the app's own record (one
+  that would leave the app, with `..` or as an absolute path, is unplaced); the archive gives
+  them the base `file:///` instead. An Open at Login entry that is a file, not an app (a
+  script or a program), is its own program, and its signature is checked.
 - A file that cannot be read marks `background_items` unchecked, which carries every open
   issue about an app bundle or a file in one: those are the subjects these records give, and
   no launch folder item is one unless its own name ends in `.app`.
@@ -676,7 +678,8 @@ the owner asked for it to be designed and built without a further stop):
   is not read. Vigil reads each one's Mach-O header, load commands and code signature itself
   (`inventory/host/macho.rs`), the arm64 and x86_64 architectures of a universal file (Rosetta
   runs the second; i386 and ppc never load), within fixed limits; no tool runs, since `otool`
-  ships only with Apple's developer tools.
+  ships only with Apple's developer tools. A universal file of up to 44 slices is read; a
+  higher count is a Java class file's version, which starts with the same magic number.
 - **What is listed**, in `mac/dylibs.jsonl`: a program with a place where a planted library
   would load, when this user could create a file there (`Account::can_replace`, as for a
   program run as root) and the program does not enforce library validation. Validation is
@@ -933,8 +936,9 @@ use ssh.
   path under `repos/<this repository>`; every other subcommand names the repository with
   `--repo` (or `gh repo edit <repo>`), as `gh` otherwise takes it from the folder it runs in.
   `cd` and `pushd`, and `git -C`, `--git-dir` and `--work-tree`, go only to a relative folder
-  with no `..`, and git takes no `-c`, `--config-env` or `--exec-path=<dir>`, which can make it
-  run a shell. Other
+  with no `..`, and git takes no `-c`, `--config-env` or `--exec-path=<dir>`, runs no `config`,
+  and takes no `--upload-pack`, `--receive-pack` or `--exec` (or any start of one git accepts,
+  such as `--upl=`) nor `clone -u`, which can make it run a shell (`alias.x=!...` with `git x`). Other
   programs and interpreters are not checked: `go get github.com/<module>`
   names a module, not a repository to change, and a script or `python -c` reaching GitHub is
   the accepted risk of a full-access agent; the rule is defence in depth around what the user

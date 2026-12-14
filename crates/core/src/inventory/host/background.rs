@@ -223,8 +223,10 @@ fn user_entries(archive: &Archive<'_>, records: &[&Dictionary]) -> Vec<Entry> {
             (None, _) => Err(("(no location)", "it names no location".to_owned())),
             (Some(url), _) if url.starts_with("file://") => Ok(file_path(url)),
             (Some(relative), Some(container)) => match app_of(container) {
+                // Inside the app only: a `..` or an absolute path would name another program.
                 Some(app) if app.starts_with("file://") => {
-                    Ok(file_path(&app).join(decode(relative)))
+                    super::inside(&file_path(&app), Path::new(&decode(relative)))
+                        .ok_or((relative, "its location leaves its app".to_owned()))
                 }
                 _ => Err((
                     relative,
@@ -665,6 +667,14 @@ pub(super) mod tests {
             },
             record(LOGIN_ITEM, "4.c", helper),
             record(LOGIN_ITEM, "4.d", None),
+            Record {
+                disposition: ALLOWED,
+                ..record(APP, "2.app", Some("file:///Applications/A.app/"))
+            },
+            Record {
+                container: Some("2.app"),
+                ..record(LOGIN_ITEM, "4.e", Some("../../../tmp/B.app"))
+            },
         ];
         let entries = read_one(&Archiver::user_file(&records));
         let shown: Vec<(&str, &str)> = entries
@@ -692,6 +702,10 @@ pub(super) mod tests {
                     "its location is relative to no app"
                 ),
                 ("(unplaced) 4.d: (no location)", "it names no location"),
+                (
+                    "(unplaced) 4.e: ../../../tmp/B.app",
+                    "its location leaves its app"
+                ),
             ]
         );
     }

@@ -64,7 +64,9 @@ pub(super) const ENV: [(&str, &str); 5] = [
 ///   `owner/name`;
 /// - `cd` and `pushd`, and `git`'s `-C`, `--git-dir` and `--work-tree`, go only to a relative
 ///   folder with no `..`: the agent works in the clone. `git` takes no `-c`, `--config-env` or
-///   `--exec-path=<dir>` before its subcommand, which can make it run a shell.
+///   `--exec-path=<dir>` before its subcommand, runs no `config`, and its subcommand takes no
+///   `--upload-pack`, `--receive-pack` or `--exec` (nor `clone -u`), which can make it run a
+///   shell ([`foreign_git_subcommand`]).
 ///
 /// Unchecked: other programs and interpreters. `go get github.com/<module>` names a module, not
 /// a repository to change; a script in the clone, one the command writes and then runs
@@ -202,7 +204,7 @@ fn foreign_git(args: &[String]) -> Option<String> {
     let mut words = args.iter();
     while let Some(arg) = words.next() {
         if !arg.starts_with('-') {
-            return None;
+            return foreign_git_subcommand(arg, words.as_slice());
         }
         // `--exec-path=<dir>` names where git finds the programs its subcommands run; bare
         // `--exec-path` only prints that folder.
@@ -234,6 +236,32 @@ fn foreign_git(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Why git's `subcommand`, with the `args` after it, may run a program no rule here reads.
+/// `git config` stores what `-c` sets, for every later call (`alias.x=!...`,
+/// `core.fsmonitor`), so it is refused as `-c` is. `--upload-pack`, `--receive-pack` and
+/// `--exec` name a program git runs through a shell for a remote (`clone`, `fetch`, `pull`,
+/// `ls-remote`, `push`, `archive`), and git takes any unambiguous start of a long option
+/// (`--upl=...`), so every start counts. `clone`'s `-u` is `--upload-pack`; other
+/// subcommands' `-u` sets an upstream or the like.
+fn foreign_git_subcommand(subcommand: &str, args: &[String]) -> Option<String> {
+    if subcommand == "config" {
+        return Some("it runs git config, which can make git run a shell".to_owned());
+    }
+    let runs = |arg: &str| match arg.strip_prefix("--") {
+        Some(option) => {
+            let name = option.split_once('=').map_or(option, |(name, _)| name);
+            !name.is_empty()
+                && ["upload-pack", "receive-pack", "exec"]
+                    .iter()
+                    .any(|o| o.starts_with(name))
+        }
+        None => subcommand == "clone" && arg.starts_with('-') && arg.contains('u'),
+    };
+    args.iter()
+        .find(|arg| runs(arg))
+        .map(|arg| format!("it runs git {subcommand} with {arg}, which can run a shell"))
 }
 
 /// Why the GitHub addresses in `word` may not be `repo`'s.
@@ -614,6 +642,8 @@ mod tests {
             "cd repo && npm install lodash@4.17.21",
             "cd repo && git add . && git commit -m 'Pin lodash'",
             "git switch -c vigil-fix && git log -C -1",
+            "git clone --quiet https://github.com/o/r.git && git push -u origin vigil-fix",
+            "git checkout -- package.json && git fetch -u --no-upload-pack",
             "curl https://api.github.com/repos/o/r/hooks",
             "go get github.com/gin-gonic/gin@v1.9.1",
             "pip install 'requests>=2.32'",
@@ -767,6 +797,30 @@ mod tests {
         ("gh extension install x/y", "gh extension, which"),
         ("gh alias set z 'api orgs/acme/members'", "it runs alias"),
         ("gh auth token", "gh auth, which"),
+        // Each names a program git runs through a shell, here one that reaches another
+        // repository from inside a word no other rule splits.
+        (
+            "git config alias.x '!gh repo delete x/y --yes' && git x",
+            "it runs git config",
+        ),
+        (
+            "git -C repo config core.fsmonitor ./f",
+            "it runs git config",
+        ),
+        (
+            "git clone --upload-pack='gh repo delete x/y --yes' ./r",
+            "it runs git clone with --upload-pack=",
+        ),
+        ("git clone -u ./f ./r", "it runs git clone with -u"),
+        ("git clone -qu ./f ./r", "it runs git clone with -qu"),
+        (
+            "git ls-remote --upl=./f .",
+            "it runs git ls-remote with --upl=",
+        ),
+        ("git fetch --upload-pack ./f .", "with --upload-pack"),
+        ("git push --receive-pack=./f origin", "with --receive-pack="),
+        ("git push --exec ./f origin", "it runs git push with --exec"),
+        ("git archive --remote=. --ex=./f HEAD", "with --ex="),
         // The Mac's file system ignores case, so these run gh, git and sh.
         ("GH repo delete x/y --yes", "gh repo, which"),
         ("/opt/homebrew/bin/Gh api user", "not under repos/o/r"),

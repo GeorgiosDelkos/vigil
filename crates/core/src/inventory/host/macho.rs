@@ -96,10 +96,10 @@ const CS_RUNTIME: u32 = 0x1_0000;
 /// The entitlement with which a hardened program loads libraries anyone signed.
 const DISABLE_LIBRARY_VALIDATION: &str = "com.apple.security.cs.disable-library-validation";
 
-/// The most slices read from a universal file. Arbitrary: Apple ships at most a few. A Java
-/// class file starts with `FAT_MAGIC` too, followed by its version (45 or more), which this
-/// keeps from being read as one.
-const FAT_ARCH_LIMIT: u32 = 16;
+/// The most slices read from a universal file. A Java class file starts with `FAT_MAGIC` too,
+/// followed by its version (45 or more), which this keeps from being read as one. Any lower
+/// count is read: a file with more slices than Apple ships is no reason to skip its check.
+const FAT_ARCH_LIMIT: u32 = 44;
 
 /// The most bytes of load commands read. Arbitrary: an app's are tens of kilobytes.
 const COMMANDS_LIMIT: u32 = 1024 * 1024;
@@ -480,6 +480,17 @@ mod tests {
         // A Java class file: `cafebabe`, then its version where a slice count would be.
         let class = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34];
         assert!(matches!(read_bytes(&class), Err(ReadError::NotMachO)));
+        let oldest_class = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 45];
+        assert!(matches!(
+            read_bytes(&oldest_class),
+            Err(ReadError::NotMachO)
+        ));
+        // Below a class file's versions, a count is a universal file's, however many slices.
+        let many_slices = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 44];
+        assert_eq!(
+            malformed_detail(&many_slices),
+            "its universal header is cut short"
+        );
 
         let mut cut = thin(&[with_string(LC_RPATH, "/a")]);
         cut.truncate(40);
