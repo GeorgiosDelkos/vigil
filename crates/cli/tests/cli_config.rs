@@ -184,7 +184,12 @@ fn usage_sums_the_ledger_by_job_and_model() {
             r#"{{"at":"2099-01-01T00:00:00Z","job":"{job}","target":"mac","agent":"claude","turns":3,"duration_ms":9,"error":false,"models":{{"m\u001b]52":{{"input":1,"output":20,"cache_read":300,"cache_write":4,"cost_usd":0.25}}}}}}"#
         )
     };
-    let ledger = format!("{}\n{}\n{}\n", line("sweep"), line("sweep"), line("review"));
+    let ledger = format!(
+        "{}\n{}\n{}\nnot json\n",
+        line("sweep"),
+        line("sweep"),
+        line("review")
+    );
     fs::write(tmp.path().join("state/usage.jsonl"), ledger).unwrap();
 
     let out = run(tmp.path(), &["usage", "--days", "1"]);
@@ -201,7 +206,17 @@ fn usage_sums_the_ledger_by_job_and_model() {
     );
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
     let total = stdout.lines().find(|l| l.starts_with("total")).unwrap();
-    assert!(total.contains("$0.75") && total.contains(" 60 "), "{total}");
+    let columns: Vec<&str> = total.split_whitespace().collect();
+    assert_eq!(
+        columns,
+        ["total", "3", "15", "900", "60", "$0.75"],
+        "input counts cache writes: {total}"
+    );
+    assert!(
+        stdout.contains("1 ledger lines could not be read."),
+        "{stdout}"
+    );
+    assert!(sweep.split_whitespace().any(|c| c == "10"), "{sweep}");
 
     let out = run(tmp.path(), &["usage", "--json"]);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

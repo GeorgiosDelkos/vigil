@@ -492,4 +492,59 @@ mod tests {
         );
         assert_eq!(sum.jobs[&Job::Review].models["m"].output, 4);
     }
+
+    #[test]
+    fn every_figure_adds_up() {
+        let mut sum = ModelUsage {
+            input: 1,
+            output: 2,
+            cache_read: 3,
+            cache_write: 4,
+            cost_usd: 0.5,
+        };
+        sum.add(&ModelUsage {
+            input: 10,
+            output: 20,
+            cache_read: 30,
+            cache_write: 40,
+            cost_usd: 0.25,
+        });
+        let expected = ModelUsage {
+            input: 11,
+            output: 22,
+            cache_read: 33,
+            cache_write: 44,
+            cost_usd: 0.75,
+        };
+        assert_eq!(sum, expected);
+    }
+
+    #[test]
+    fn the_summary_counts_the_last_days_and_fails_on_an_unreadable_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let entry = |hours_ago: i64| Entry {
+            at: Timestamp::now() - SignedDuration::from_hours(hours_ago),
+            job: Job::Fix,
+            target: "mac".to_owned(),
+            agent: "claude".to_owned(),
+            turns: 1,
+            duration_ms: 1,
+            error: false,
+            models: BTreeMap::new(),
+        };
+        for hours_ago in [1, 47, 49, 24 * 40] {
+            append(&data_dir, &entry(hours_ago)).unwrap();
+        }
+        assert_eq!(summary(&data_dir, 1).unwrap().runs, 1);
+        assert_eq!(summary(&data_dir, 2).unwrap().runs, 2);
+        assert_eq!(summary(&data_dir, 30).unwrap().runs, 3);
+
+        let other = DataDir::new(tmp.path().join("other"));
+        fs::create_dir_all(other.state_dir().join(LEDGER)).unwrap();
+        assert!(
+            summary(&other, 30).is_err(),
+            "a folder in its place is not no runs"
+        );
+    }
 }
