@@ -149,13 +149,10 @@ export function App() {
     void Promise.resolve(refetch()).then(done, done);
   };
 
-  // Registered synchronously, so Solid runs the cleanup; the listener resolves later. Settings
-  // hide the overview, and closing them asks again, so changes while they are open wait.
+  // Registered synchronously, so Solid runs the cleanup; the listener resolves later.
   const unlisten = listen("changed", () => {
     setNow(new Date());
-    if (settings() === undefined) {
-      reload();
-    }
+    reload();
   });
   onCleanup(() => void unlisten.then((stop) => stop()));
   const tick = setInterval(() => setNow(new Date()), 30_000);
