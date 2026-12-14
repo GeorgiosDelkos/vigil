@@ -20,13 +20,13 @@ You are checking {{target}} for known vulnerabilities. Everything you need is in
   for, and `record`, the path of the full advisory. Each entry of `components` is
   `{"component": "c23", "match": "in_range", "why": "2.88.1 < versionEndExcluding 2.89.0"}`:
   how Vigil's own version comparison placed that component (see "Version matches"). An NVD
-  configuration keeps only the CPE matches that name a candidate's product, or are a platform
-  condition of a configuration that ANDs; `other_cpes` counts the matches left out (other
-  products), and a configuration naming no candidate's product as vulnerable is left out.
-  Matches that each name one version of a product are one entry:
+  configuration keeps only the CPE matches that name a candidate's product or do not parse,
+  and the platform conditions of a configuration that ANDs; `other_cpes` counts the matches
+  left out (other products), and a configuration that cannot make the advisory a candidate is
+  left out. Matches that each name one version of a product are one entry:
   `{"vulnerable": true, "product": "cpe:2.3:a:libpng:libpng", "versions": ["1.0.6", "1.0.6:a"]}`,
-  where `1.0.6:a` is version `1.0.6` with update `a`; a list of over 50 is only counted
-  (`versions_count`).
+  where `1.0.6:a` is version `1.0.6` with update `a` (`1.0:-` is `1.0` with no update); a list
+  of over 50 is only counted (`versions_count`).
 - `records/<source>-<id>.json` (`osv-GHSA-...json`, `nvd-CVE-...json`): the full advisory.
   Open it when the index line is not enough to decide.
 - `findings.schema.json`: the exact shape of the file you write.

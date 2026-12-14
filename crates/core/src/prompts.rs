@@ -130,7 +130,8 @@ impl Prompt {
                 0xc71d_6322_cb81_4d67, // On #83's branch only.
                 0xb055_2c92_2e7f_1310,
                 0x08da_d5f9_aeb7_f800,
-                0x7121_5908_3753_a456,
+                0x7121_5908_3753_a456, // On #109's branch only.
+                0x054e_f960_078c_1efe,
             ],
             Self::GitHub => &[
                 0x61c0_4d78_7cf2_cfd0,

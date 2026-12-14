@@ -315,34 +315,39 @@ fn nvd_fields(record: &Value, products: &[&Product]) -> (String, Value, Value) {
     (summary, severity, Value::Array(configurations))
 }
 
-/// A configuration as the index shows it, or `None` when it marks none of `products`
-/// vulnerable, so it cannot be why the CVE is a candidate.
+/// A configuration as the index shows it, or `None` when nothing in it can be why the CVE is a
+/// candidate: `feeds::cpe` counts a match that names one of `products` (or does not parse) when
+/// it is vulnerable, in a negated node, or unreadable, and so the configuration is kept then.
 ///
 /// NVD lists every product a CVE was seen in, and one CVE can name a hundred releases of
 /// software this machine does not have (measured 2026-12-14: 69% of one Mac's index was CPE
 /// matches, two thirds of them single versions). So a match is kept when it names one of
 /// `products`, when it does not parse (it could), and, in a configuration that ANDs, when it is
-/// a platform condition (not vulnerable); the others are only counted, in `other_cpes`. Matches
-/// that each name one version of the same product become one entry with a `versions` list, cut
-/// like OSV's at [`VERSIONS_LIMIT`]. With no products (never for an NVD candidate) all is kept.
+/// a platform condition (not vulnerable); the others are only counted, in `other_cpes`, and in
+/// such a configuration a node left with no match stays with its count, so no condition goes
+/// unmentioned. Matches that each name one version of the same product become one entry with a
+/// `versions` list, cut like OSV's at [`VERSIONS_LIMIT`]. With no products (never for an NVD
+/// candidate) every match counts as naming one.
 fn nvd_configuration(config: &Value, products: &[&Product]) -> Option<Value> {
     let nodes = config["nodes"].as_array().map_or(&[][..], Vec::as_slice);
     let and = |v: &Value| v["operator"] == "AND";
     let ands = and(config) || nodes.iter().any(and);
+    let mut counted = false;
     let nodes: Vec<Value> = nodes
         .iter()
-        .filter_map(|node| nvd_node(node, products, ands))
+        .filter_map(|node| {
+            let (line, counts) = nvd_node(node, products, ands)?;
+            counted |= counts;
+            Some(line)
+        })
         .collect();
-    let vulnerable = nodes
-        .iter()
-        .flat_map(|node| node["cpeMatch"].as_array().into_iter().flatten())
-        .any(|cpe| cpe["vulnerable"] == true);
-    vulnerable.then(|| json!({"operator": config["operator"], "nodes": nodes}))
+    counted.then(|| json!({"operator": config["operator"], "nodes": nodes}))
 }
 
 /// A configuration node with the CPE matches [`nvd_configuration`] keeps, without their
-/// database ids, or `None` when it keeps none.
-fn nvd_node(node: &Value, products: &[&Product], ands: bool) -> Option<Value> {
+/// database ids, and whether one of them can make the CVE a candidate; `None` when it keeps
+/// none and is not a left-out condition of a configuration that ANDs.
+fn nvd_node(node: &Value, products: &[&Product], ands: bool) -> Option<(Value, bool)> {
     const RANGE: [&str; 4] = [
         "versionStartIncluding",
         "versionStartExcluding",
@@ -354,16 +359,19 @@ fn nvd_node(node: &Value, products: &[&Product], ands: bool) -> Option<Value> {
     // Each product part with the position of its `versions` entry in `kept`.
     let mut lists: Vec<(&str, usize)> = Vec::new();
     let mut others = 0_usize;
+    let mut counts = false;
     for cpe in node["cpeMatch"].as_array().into_iter().flatten() {
         let criteria = cpe["criteria"].as_str().unwrap_or_default();
         let vulnerable = cpe["vulnerable"] == true;
-        let bears = products.is_empty()
-            || cpe::names_any(criteria, products).is_none_or(|named| named)
-            || (ands && !vulnerable);
-        if !bears {
+        let named = cpe::names_any(criteria, products);
+        let names = products.is_empty() || named.is_none_or(|named| named);
+        let platform = ands && !vulnerable;
+        if !names && !platform {
             others += 1;
             continue;
         }
+        // A missing `vulnerable` makes the record unreadable to `feeds::cpe`, so unknown.
+        counts |= names && (cpe["vulnerable"] != false || negate || named.is_none());
         if vulnerable
             && !negate
             && RANGE.iter().all(|key| cpe[key].is_null())
@@ -401,7 +409,7 @@ fn nvd_node(node: &Value, products: &[&Product], ands: bool) -> Option<Value> {
             );
         }
     }
-    if kept.is_empty() {
+    if kept.is_empty() && !(ands && others > 0) {
         return None;
     }
     let mut line =
@@ -409,7 +417,7 @@ fn nvd_node(node: &Value, products: &[&Product], ands: bool) -> Option<Value> {
     if others > 0 {
         line["other_cpes"] = json!(others);
     }
-    Some(line)
+    Some((line, counts))
 }
 
 fn truncate(text: &str) -> String {
@@ -647,7 +655,7 @@ mod tests {
         assert_eq!(
             none["affected"].as_array().unwrap().len(),
             2,
-            "with no products all vulnerable configurations stay"
+            "with no products every configuration that could count stays"
         );
     }
 
@@ -674,6 +682,56 @@ mod tests {
         );
         let nodes = line["affected"][0]["nodes"].as_array().unwrap();
         assert_eq!(nodes.len(), 1, "{line}");
+    }
+
+    #[test]
+    fn nvd_configurations_the_matcher_counts_stay() {
+        let other = json!({"vulnerable": true, "criteria": "cpe:2.3:a:x:y:*:*:*:*:*:*:*:*"});
+        let config = |node: Value| {
+            json!({"configurations": [{"operator": "AND", "nodes": [
+                {"operator": "OR", "negate": false, "cpeMatch": [other]}, node
+            ]}]})
+        };
+        let line =
+            |record: &Value| compact(&advisory(Source::Nvd, "CVE-8", &[], record), &[&openssl()]);
+        for (why, node) in [
+            (
+                "a negated node names it",
+                json!({"operator": "OR", "negate": true, "cpeMatch": [
+                    {"vulnerable": false, "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"}
+                ]}),
+            ),
+            (
+                "unparsable",
+                json!({"operator": "OR", "negate": false, "cpeMatch": [
+                    {"vulnerable": false, "criteria": "junk"}
+                ]}),
+            ),
+            (
+                "no vulnerable flag",
+                json!({"operator": "OR", "negate": false, "cpeMatch": [
+                    {"criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"}
+                ]}),
+            ),
+        ] {
+            let line = line(&config(node));
+            let nodes = &line["affected"][0]["nodes"];
+            assert_eq!(nodes[0]["cpeMatch"], json!([]), "{why}: {line}");
+            assert_eq!(
+                nodes[0]["other_cpes"], 1,
+                "{why}: the left-out condition is counted"
+            );
+            assert_eq!(nodes.as_array().unwrap().len(), 2, "{why}: {line}");
+        }
+
+        let platform_only = config(json!({"operator": "OR", "negate": false, "cpeMatch": [
+            {"vulnerable": false, "criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"}
+        ]}));
+        assert_eq!(
+            line(&platform_only)["affected"],
+            json!([]),
+            "a product named only as the platform cannot make it a candidate"
+        );
     }
 
     #[test]

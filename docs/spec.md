@@ -1378,8 +1378,10 @@ Each target's bundle folder holds:
   on demand. OSV `versions` lists of up to 50 stay on the index line; a longer one is only
   counted there. NVD configurations keep their AND/OR structure, but only the CPE matches
   that name a candidate's product (or do not parse), and in a configuration that ANDs the
-  platform conditions; the rest are counted in the node's `other_cpes`, and a configuration
-  that names no candidate's product as vulnerable is left out. Matches that each name one
+  platform conditions; the rest are counted in the node's `other_cpes` (a node of such a
+  configuration left with none stays, with its count), and a configuration is left out when
+  nothing in it can make the CVE a candidate (no match naming a candidate's product, or not
+  parsing, that is vulnerable, negated or unreadable). Matches that each name one
   version of a product become one `{"vulnerable": true, "product": "cpe:2.3:a:v:p", "versions":
   [...]}` entry (`1.0.6:a` for an update other than `*`), counted past 50 like OSV's (decided
   2026-12-14: on one Mac, CPE matches were 52% of a 680 KB index, mostly other products and
