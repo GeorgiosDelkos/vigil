@@ -2055,8 +2055,10 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         printed["summary"],
-        "Nothing changed since the last review: its 2 decisions stand."
+        "Nothing changed since the last review: all 2 items keep its decisions."
     );
+    // It took no time, so it does not pace the next review's progress bar.
+    assert!(printed["finished"].is_null(), "{printed}");
     assert_eq!(printed["items"][0]["decision"], "fix");
     assert_eq!(printed["items"][1]["decision"], "dismiss");
     assert_eq!(printed["items"][1]["reason"], plan["items"][1]["reason"]);
@@ -2086,6 +2088,15 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     );
     assert_eq!(printed["items"][1]["decision"], "dismiss", "{printed}");
 
+    // Decisions that cannot be read keep nothing: the agent is asked about every item.
+    fs::write(review_dirs(&sandbox)[0].join("decided.json"), "{").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = sandbox.cli("review-fix-every", &["review"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 2);
+    let asked = json_file(&review_dirs(&sandbox)[0].join("bundle/items.json"));
+    assert_eq!(asked.as_array().unwrap().len(), 2, "{asked}");
+
     // Another model is another reviewer: nothing is reused, and the agent is asked.
     let config = sandbox.path().join("data/config.toml");
     let text_now = fs::read_to_string(&config).unwrap();
@@ -2096,7 +2107,7 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     .unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     assert!(!sandbox.cli("crash", &["review"]).status.success());
-    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 2);
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 3);
 }
 
 #[test]

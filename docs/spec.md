@@ -1131,9 +1131,11 @@ with the docs in #103. Decided with the owner:
   folder name changes with every sweep) and the decision and reason. The next review, when the
   newest review with a plan ran the same `PROMPT.md` with the same agent and model, keeps the
   decision of every item whose entry is the same, key, findings, evidence, fix and earlier
-  fix included, and asks the agent only about the rest: `items.json` holds only those, and
-  validation asks a decision for each of them. With none left the agent does not run and the
-  summary says nothing changed; otherwise the agent's summary is followed by how many items
+  fix included, and asks the agent only about the rest, and about every item with a fix
+  reported, which its entry does not show: `items.json` holds only those, and
+  validation asks a decision for each of them. With none left the agent does not run, the
+  summary says nothing changed, and the plan keeps no `finished`, so it does not pace the
+  next review's progress bar; otherwise the agent's summary is followed by how many items
   kept the last decisions. Anything that cannot be read keeps nothing. Since an item's
   evidence comes from the sweep agent, a sweep that reran the agent usually changes it, so
   reuse holds mostly where the sweep's verdict was reused too (see "Unchanged bundles").

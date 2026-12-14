@@ -101,8 +101,9 @@ impl fmt::Display for Decision {
 pub struct Plan {
     /// When the review started.
     pub reviewed: Timestamp,
-    /// When the agent's plan was validated; `None` in plans written before it was kept. With
-    /// `reviewed`, how long the review took, which paces the next one's progress bar.
+    /// When the agent's plan was validated; `None` when the agent did not run, every decision
+    /// being the last review's, and in plans written before it was kept. With `reviewed`, how
+    /// long the review took, which paces the next one's progress bar.
     #[serde(default)]
     pub finished: Option<Timestamp>,
     /// The agent that wrote it.
@@ -298,7 +299,7 @@ pub fn review(
     let answer = if asked == 0 {
         Decided {
             summary: format!(
-                "Nothing changed since the last review: its {} decisions stand.",
+                "Nothing changed since the last review: all {} items keep its decisions.",
                 reused.len()
             ),
             decisions: Vec::new(),
@@ -334,7 +335,11 @@ pub fn review(
     let path = dir.join(DECIDED);
     let json = serde_json::to_string(&decided).expect("the decisions serialize");
     paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
-    let plan = plan(reviewed, agent, located.model(), answer, open);
+    let mut plan = plan(reviewed, agent, located.model(), answer, open);
+    if asked == 0 {
+        // It took no time, which says nothing of how long the agent takes.
+        plan.finished = None;
+    }
     let path = dir.join("plan.json");
     let json = serde_json::to_string_pretty(&plan).expect("the plan serializes");
     paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
@@ -374,7 +379,8 @@ struct DecidedItem {
 
 /// The last review's decisions that still hold: those of the newest review with a plan, when
 /// it ran the same prompt with the same agent and model, for each open item whose input is the
-/// same as when its decision was made. Anything that cannot be read reuses nothing.
+/// same as when its decision was made. An item with a fix reported is asked about again: its
+/// entry does not show that fix. Anything that cannot be read reuses nothing.
 fn reusable(data_dir: &DataDir, prompt: &str, judge: &Judge, open: &[TargetItems]) -> Reused {
     let Ok(Some(last)) = crate::apply::latest_plan(data_dir) else {
         return Reused::new();
@@ -392,6 +398,12 @@ fn reusable(data_dir: &DataDir, prompt: &str, judge: &Judge, open: &[TargetItems
         .flat_map(|t| t.items.iter().map(move |item| (t, item)))
         .filter_map(|(t, item)| {
             let key = item.lead.key;
+            if item
+                .findings()
+                .any(|f| matches!(f.fix_state, Some(FixState::Reported { .. })))
+            {
+                return None;
+            }
             let input = judged_input(t, item);
             let earlier = decided
                 .items
@@ -939,6 +951,27 @@ mod tests {
         assert_eq!(decided.summary, "Fix 1, leave 1.");
         assert_eq!(decided.decisions.len(), 2);
         assert_eq!(decided.decisions[0].1, Decision::Fix);
+    }
+
+    #[test]
+    fn items_decided_by_the_last_review_are_not_asked_about() {
+        let open = [target(&[(1, FixKind::Run), (2, FixKind::Run)])];
+        let reused = Reused::from([(fk(2), (Decision::Dismiss, "r".to_owned()))]);
+        let decided = validate(&answer(&[(key(1), "fix", "r")]), &open, &reused).unwrap();
+        assert_eq!(decided.decisions.len(), 1);
+        let problems = validate(
+            &answer(&[(key(1), "fix", "r"), (key(2), "fix", "r")]),
+            &open,
+            &reused,
+        )
+        .unwrap_err();
+        assert!(
+            problems
+                .join("\n")
+                .contains(&format!("{:?} is not the key", key(2))),
+            "{problems:?}"
+        );
+        assert!(validate(&answer(&[]), &open, &reused).is_err());
     }
 
     #[test]
