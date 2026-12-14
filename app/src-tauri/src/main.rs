@@ -8,6 +8,7 @@
 //! only lays it out. Settings are saved into `config.toml`, keeping its comments, so the file
 //! stays the one source of truth that the CLI and agents also edit.
 
+mod plan;
 mod runner;
 mod settings;
 mod tray;
@@ -90,6 +91,8 @@ fn main() {
             close_fix,
             fix_log,
             dismiss,
+            plan::plan_preview,
+            plan::review_now,
             open_full_disk_access,
             settings::settings_data,
             settings::detect_again,
@@ -160,6 +163,8 @@ struct Overview {
     /// Whether macOS keeps sweeps from reading login items until the user grants Vigil Full
     /// Disk Access, which no app can grant itself.
     needs_full_disk_access: bool,
+    /// The newest review's plan, while it is not applied.
+    plan: Option<plan::PlanView>,
 }
 
 /// The status as the popover shows it: targets by their labels, and where the sweep is.
@@ -188,6 +193,10 @@ enum StatusView {
         stopping: bool,
         started: Timestamp,
         step_started: Timestamp,
+    },
+    Reviewing {
+        started: Timestamp,
+        stopping: bool,
     },
     Fixing {
         title: String,
@@ -281,6 +290,22 @@ impl StatusView {
                 run,
                 finished,
             },
+            Status::Reviewing { started, stopping } => Self::Reviewing { started, stopping },
+            // Applying a plan shows as a fix does: one step per run.
+            Status::Applying {
+                labels,
+                at,
+                activity,
+                started,
+                step_started,
+            } => Self::Fixing {
+                title: "Applying the plan".to_owned(),
+                place: "the plan's targets".to_owned(),
+                steps: fix_steps(labels, at),
+                activity,
+                started,
+                step_started,
+            },
             Status::Failed { error } => Self::Failed { error },
         }
     }
@@ -356,7 +381,9 @@ fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
         let targets = config
             .as_ref()
             .map_or_else(Vec::new, |config| latest(runner.data_dir(), config));
+        let plan = plan::view(&runner, &targets);
         Overview {
+            plan,
             status: StatusView::of(status),
             busy,
             view: popover_view(targets),

@@ -135,6 +135,7 @@ enum Look {
     High(Health),
     Clear,
     Sweeping,
+    Reviewing,
     Fixing,
     Failed,
 }
@@ -168,10 +169,10 @@ impl Look {
             (Self::High(_), Bar::Light) => include_bytes!("../icons/tray-high-light.png"),
             (Self::Clear, Bar::Dark) => include_bytes!("../icons/tray-clear.png"),
             (Self::Clear, Bar::Light) => include_bytes!("../icons/tray-clear-light.png"),
-            (Self::Sweeping | Self::Fixing, Bar::Dark) => {
+            (Self::Sweeping | Self::Reviewing | Self::Fixing, Bar::Dark) => {
                 include_bytes!("../icons/tray-sweeping.png")
             }
-            (Self::Sweeping | Self::Fixing, Bar::Light) => {
+            (Self::Sweeping | Self::Reviewing | Self::Fixing, Bar::Light) => {
                 include_bytes!("../icons/tray-sweeping-light.png")
             }
         }
@@ -189,6 +190,7 @@ impl Look {
             }
             Self::Clear => "Vigil: no critical or high findings open",
             Self::Sweeping => "Vigil: sweeping",
+            Self::Reviewing => "Vigil: reviewing what is open",
             Self::Fixing => "Vigil: fixing",
             Self::Failed => "Vigil: something failed; open Vigil to see it",
         }
@@ -292,7 +294,8 @@ fn look(app: &AppHandle) -> Look {
     let runner = app.state::<Runner>();
     let health = match runner.status() {
         Status::Sweeping { .. } => return Look::Sweeping,
-        Status::Fixing { .. } => return Look::Fixing,
+        Status::Reviewing { .. } => return Look::Reviewing,
+        Status::Fixing { .. } | Status::Applying { .. } => return Look::Fixing,
         Status::Failed { .. } => Health::Failed,
         Status::Idle | Status::Fixed { .. } => Health::Ok,
     };
@@ -347,13 +350,14 @@ mod tests {
 
     use super::*;
 
-    const LOOKS: [Look; 8] = [
+    const LOOKS: [Look; 9] = [
         Look::Critical(Health::Ok),
         Look::Critical(Health::Failed),
         Look::High(Health::Ok),
         Look::High(Health::Failed),
         Look::Clear,
         Look::Sweeping,
+        Look::Reviewing,
         Look::Fixing,
         Look::Failed,
     ];
@@ -472,6 +476,10 @@ mod tests {
     fn a_fix_has_its_own_tooltip_and_the_sweeping_icon() {
         assert_eq!(Look::Fixing.tooltip(), "Vigil: fixing");
         assert_eq!(Look::Sweeping.tooltip(), "Vigil: sweeping");
+        assert_eq!(
+            Look::Reviewing.png(Bar::Dark),
+            Look::Sweeping.png(Bar::Dark)
+        );
         for bar in [Bar::Dark, Bar::Light] {
             assert_eq!(Look::Fixing.png(bar), Look::Sweeping.png(bar));
         }

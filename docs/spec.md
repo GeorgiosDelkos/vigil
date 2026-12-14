@@ -1114,6 +1114,26 @@ Applying a plan (step 2, `apply`):
 - Applied once: `applied.json` is written in the review folder before anything changes, and
   records what was dismissed and each run's outcome when it ends; a second apply is refused.
 
+In the app (step 3):
+
+- A scheduled sweep that got a verdict for every target is followed by a review, unless
+  `[schedule] review = false` (Settings > Schedule > Review). Sweep now and the sweep after a
+  plan are not, so nothing loops. "Review what is open" in the menu starts one by hand. A
+  review is a busy state like a sweep (tray: sweeping icon, "reviewing what is open") and can
+  be cancelled, as it only reads. A plan with something to fix or dismiss raises a
+  notification: "A plan is ready: fix 3, dismiss 1".
+- The main view shows "Plan ready: fix N, dismiss M" (or "Plan out of date" once a target was
+  swept since) under the vortex, in no box; it opens the plan: the agent's summary, then Fix,
+  Dismiss and Left for you, each item with its reason. Fix and Dismiss items have a tick.
+- Below, what approving carries out, as `plan_apply` checked it: every fix run with its
+  destination, agent, steps and commands, and the dismissals. Unticking asks Rust again; the
+  button ("Apply: fix 3, dismiss 1") runs the plan kept under that preview's number, as Fix
+  and Fix all do. An out-of-date plan has no button, only Review again.
+- Applying shows in the fixing view, one step per run ("dismissing 1 item", "fixing 2 on This
+  Mac", "fixing <title>"), with no Cancel; its results show in the results view, every run's
+  rows together. Closing them sweeps the targets it fixed, so the fixes are confirmed without
+  replacing results the user is still reading.
+
 ### Agent adapters
 
 One `match` on `AgentKind` builds the `Command` (headless flag, permission flags, prompt as an

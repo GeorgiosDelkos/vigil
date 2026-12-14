@@ -48,6 +48,8 @@ export type Status =
       readonly started: string;
       readonly step_started: string;
     }
+  /** The agent is reviewing what is open, to plan what to fix. */
+  | { readonly state: "reviewing"; readonly started: string; readonly stopping: boolean }
   | FixedStatus
   /** What failed and why, one line as Rust words it: "Last sweep: ..." or "Last fix: ...". */
   | { readonly state: "failed"; readonly error: string };
@@ -222,6 +224,64 @@ export type Overview = {
   readonly update: UpdateView;
   /** Whether macOS keeps sweeps from reading login items until Vigil has Full Disk Access. */
   readonly needs_full_disk_access: boolean;
+  /** The newest review's plan, while it is not applied. */
+  readonly plan: PlanView | null;
+};
+
+/** What the review decided for an item. */
+export type Decision = "fix" | "dismiss" | "leave";
+
+/** The newest review's plan (app/src-tauri/src/plan.rs). */
+export type PlanView = {
+  readonly reviewed: string;
+  readonly agent: string;
+  /** The review agent's one line on the plan. */
+  readonly summary: string;
+  /** A target was swept since the review, so the plan cannot be applied. */
+  readonly stale: boolean;
+  readonly fix: number;
+  readonly dismiss: number;
+  readonly leave: number;
+  /** To fix first, then to dismiss, then left for the user. */
+  readonly items: readonly PlanItem[];
+};
+
+export type PlanItem = {
+  readonly key: string;
+  readonly name: string;
+  readonly target: string;
+  readonly severity: Severity;
+  readonly known_exploited: boolean;
+  readonly decision: Decision;
+  /** Why, in the review agent's words: shown as text, never acted on. */
+  readonly reason: string;
+  readonly fix: string;
+  readonly fix_kind: FixKind;
+};
+
+/** What approving the plan carries out, checked and kept by Rust under `preview`. */
+export type ApplyPreview = {
+  readonly preview: number;
+  /** The button's label: "Apply: fix 3, dismiss 1". */
+  readonly confirm: string;
+  readonly dismissals: readonly {
+    readonly key: string;
+    readonly name: string;
+    readonly target: string;
+    readonly reason: string;
+  }[];
+  readonly runs: readonly {
+    readonly destination: string;
+    readonly agent: string;
+    readonly items: readonly {
+      readonly key: string;
+      readonly name: string;
+      readonly summary: string;
+      readonly steps: readonly string[];
+      readonly commands: readonly string[];
+    }[];
+    readonly notes: readonly string[];
+  }[];
 };
 
 /** The running version and the app's updates (app/src-tauri/src/update.rs). */

@@ -33,7 +33,7 @@ export function settingsView(changes: Partial<SettingsView> = {}): SettingsView 
       { agent: "codex", name: "Codex", path: null, available: false, chosen: false },
     ],
     model: null,
-    schedule: { automatic: false, hours: 6, all_history: true, since: "2025-01-01" },
+    schedule: { automatic: false, hours: 6, review: true, all_history: true, since: "2025-01-01" },
     folders: [
       { value: "~/code", chosen: true },
       { value: "~/src", chosen: false },
@@ -161,6 +161,7 @@ export function overview(changes: Partial<Overview> = {}): Overview {
     disk: null,
     update: { version: "0.1.0", checks: true, checked: null, problem: null, ready: null },
     needs_full_disk_access: false,
+    plan: null,
     ...changes,
   };
 }

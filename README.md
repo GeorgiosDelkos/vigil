@@ -63,6 +63,12 @@ It sweeps three kinds of target in one pass:
   Vigil says "1 fix to confirm" rather than all clear. One that opened a pull request stays
   open as "Pull request open". A later sweep that no longer finds the problem confirms the
   fix; one that still finds it marks it "Still found after a fix" and counts it as open.
+- **A plan instead of a click per fix.** After a scheduled sweep, the agent reviews what is
+  open a second time, reading the advisories itself, and plans what to fix, what to dismiss
+  and what to leave for you, each with a reason. The main view says "Plan ready"; the plan
+  shows every fix's exact commands, you untick what you want to keep out, and one button
+  applies the rest. Closing its results sweeps the fixed targets to confirm the fixes. The
+  review only reads, like a sweep; `review = false` under `[schedule]` turns it off.
 - **Quiet until it matters.** The menu-bar icon turns red for an open critical finding,
   orange for a high one, and stays green otherwise, and a notification arrives only for new critical or high findings and issues.
 - **Files you own.** Configuration, reports, dismissals and fix history are plain TOML, JSON
@@ -270,6 +276,7 @@ claude = "opus"                  # optional, per agent; the agent's default othe
 
 [schedule]
 every_hours = 6                  # run by the menu-bar app; leave unset to sweep on demand
+review = true                    # after a scheduled sweep, plan what to fix (the default)
 
 [history]
 since = "all"                    # or a date such as "2025-01-31"

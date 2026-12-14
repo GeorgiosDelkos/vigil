@@ -442,7 +442,7 @@ fn apply(
             status("applying the plan was cancelled");
             std::process::exit(130);
         }
-        applied => applied?,
+        applied => applied?.0,
     };
     let mut out = String::new();
     if !applied.dismissed.is_empty() {

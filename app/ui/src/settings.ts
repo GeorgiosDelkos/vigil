@@ -45,6 +45,8 @@ export type SettingsView = {
   readonly schedule: {
     readonly automatic: boolean;
     readonly hours: number;
+    /** Whether a review of what is open follows each scheduled sweep. */
+    readonly review: boolean;
     readonly all_history: boolean;
     readonly since: string;
   };
@@ -77,6 +79,7 @@ export type SettingsView = {
 export type Setting =
   | { readonly kind: "agent"; readonly agent: string | null }
   | { readonly kind: "schedule"; readonly every_hours: number | null }
+  | { readonly kind: "review"; readonly after_sweep: boolean }
   | { readonly kind: "history"; readonly since: string }
   | { readonly kind: "add_folder"; readonly dir: string }
   | { readonly kind: "remove_folder"; readonly dir: string }

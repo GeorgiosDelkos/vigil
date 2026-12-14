@@ -582,6 +582,29 @@ function ScheduleSection(props: Props) {
         </div>
       </div>
       <div class="block">
+        <h2 class="label">Review</h2>
+        <div class="group pad">
+          <Segmented
+            choices={[
+              {
+                label: "Off",
+                on: !s().review,
+                pick: () => props.save({ kind: "review", after_sweep: false }),
+              },
+              {
+                label: "After each sweep",
+                on: s().review,
+                pick: () => props.save({ kind: "review", after_sweep: true }),
+              },
+            ]}
+          />
+        </div>
+        <p class="note">
+          After a scheduled sweep, the agent reviews what is open and plans what to fix, dismiss or
+          leave for you. Nothing changes until you approve the plan.
+        </p>
+      </div>
+      <div class="block">
         <h2 class="label">History</h2>
         <div class="group pad">
           <Segmented
