@@ -37,7 +37,13 @@ You are checking {{target}} for known vulnerabilities. Everything you need is in
   `.kext` in `/Library/Extensions`, code the kernel loads once the user allows it;
   `system_extension` is one an app installed, which runs as root, named by its bundle inside
   that app; `safari_extension` is an app extension Safari runs, named by its `.appex` bundle,
-  whose `label` is its identifier; whether Safari has it turned on is not known), its
+  whose `label` is its identifier; whether Safari has it turned on is not known;
+  `loaded_job` is a job launchd has loaded now that none of the others accounts for, named
+  `launchd:<domain>/<label>`: its `launchd` says its `domain` (`system` runs as root unless
+  it names a user, `gui` and `user` run as this user), where it was `loaded_from` (a property
+  list outside the launch folders, or launchd's note `(submitted by smd...)` for a helper an
+  app registered), its `state` (`running` or `not running`, loaded either way),
+  `parent_bundle` (the app that registered it) and `why` Vigil lists it), its
   `label`, the `program` launchd starts and its `arguments`, the `scripts` an interpreter runs
   (its first argument that is a file path, unless inline code such as `-c` comes first, and,
   through `env`, an interpreter given by its full path and that interpreter's script),
@@ -278,6 +284,21 @@ Write `findings.json` in this folder, following `findings.schema.json`:
 
     For a `safari_extension`, judge its `program`'s signature as for any item; an app
     extension that is not signed by a developer the evidence links to its app is medium.
+
+    For a `loaded_job`, report it when it is not plainly the working of software the user
+    installed. Something loaded from a property list outside the launch folders survives no
+    restart on its own, so something else loads it again at each login: report it (low) when
+    its program is `apple_issued` with a `developer_id` or `app_store` certificate from a team
+    that matches its label and `loaded_from` is that app's own folder, saying what loads it is
+    the app; medium when the program is `ad_hoc`, `unsigned`, `other_issuer`, `invalid`,
+    `missing` or `unreadable`, or the label, folder and signer do not belong together; high in
+    the `system` domain, which runs as root, unless it is signed so and plainly an installed
+    app's. A helper whose `parent_bundle` is not installed is a leftover of a removed app: low,
+    as it runs only if something asks for it. The fix is manual: `steps` say to check it with
+    `launchctl print <domain>/<uid>/<label>` (`gui/<uid>` for `gui`, from `id -u`), and remove
+    it with `launchctl bootout` and the same name, then the property list it was loaded from;
+    for a leftover helper, `sfltool resetbtm` resets every app's login items after a restart,
+    which the user should know before running it.
 
     For a `browser_extension`, report it when:
     - it was not installed by the user from the browser's store: `source` `unpacked` or

@@ -40,6 +40,7 @@
 //! the sealed system volume.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs;
@@ -70,6 +71,7 @@ mod browsers;
 mod dylibs;
 mod extensions;
 mod keyboard;
+mod launchd;
 mod macho;
 mod startup;
 
@@ -235,6 +237,15 @@ pub(crate) fn collect(inventory: &mut Inventory, cancel: &Cancel) -> Host {
             None
         }
     };
+    let accounted = Accounted::of(&items, &folders, &inventory.apps);
+    let loaded = loaded_jobs(
+        inventory,
+        &root,
+        account.as_ref().map(Account::uid),
+        &accounted,
+        cancel,
+    );
+    items.extend(loaded);
     if let Some(account) = &account {
         mark_replaceable(&mut items, account);
     }
@@ -366,6 +377,155 @@ fn system_extensions(inventory: &mut Inventory, database: &Path, cancel: &Cancel
         items.push(item);
     }
     items
+}
+
+/// What the other sources already account for, against which [`loaded_jobs`] reads launchd.
+struct Accounted {
+    /// The launch folders, whose every property list [`launch_items`] reads.
+    folders: Vec<PathBuf>,
+    /// The bundle identifiers of the apps the inventory found, whose registered helpers
+    /// Background Task Management's records hold ([`background_items`]).
+    apps: BTreeSet<String>,
+}
+
+impl Accounted {
+    fn of(items: &[Item], folders: &[(ItemKind, PathBuf)], apps: &[PathBuf]) -> Self {
+        // An item's own path too: a folder that could not be listed still has its items' names.
+        let mut folders: Vec<PathBuf> = folders.iter().map(|(_, f)| f.clone()).collect();
+        folders.extend(
+            items
+                .iter()
+                .filter_map(|item| Path::new(&item.path).parent().map(Path::to_owned)),
+        );
+        Self {
+            folders,
+            apps: apps
+                .iter()
+                .filter_map(|app| bundle_identifier(app))
+                .collect(),
+        }
+    }
+
+    /// Whether `job` is one launchd loaded from what another source reads, or one of Apple's
+    /// in the sealed system volume. What is left is checked for an Apple signature after.
+    fn covers(&self, job: &launchd::Job) -> bool {
+        let sealed = |path: &str| path.starts_with("/System/");
+        match job.submitted_by() {
+            // A running app's own job, and Apple's drivers: not startup items.
+            Some("runningboardd" | "kernelmanagerd") => return true,
+            // A helper an app registered: Background Task Management's records hold it
+            // while its app is there.
+            Some("smd")
+                if job
+                    .parent_bundle
+                    .as_ref()
+                    .is_some_and(|bundle| self.apps.contains(bundle)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(plist) = job.path.as_deref().filter(|p| p.starts_with('/')) {
+            let folder = Path::new(plist).parent();
+            if sealed(plist) || folder.is_some_and(|f| self.folders.iter().any(|k| k == f)) {
+                return true;
+            }
+        }
+        // The copy of a system extension macOS runs, which [`system_extensions`] lists.
+        job.program
+            .as_deref()
+            .is_some_and(|p| sealed(p) || p.starts_with("/Library/SystemExtensions/"))
+    }
+}
+
+/// The `CFBundleIdentifier` of the app at `app`, when its `Info.plist` reads.
+fn bundle_identifier(app: &Path) -> Option<String> {
+    #[derive(Debug, Deserialize)]
+    struct Info {
+        #[serde(rename = "CFBundleIdentifier")]
+        identifier: Option<String>,
+    }
+    let bytes = paths::read_capped(&app.join("Contents/Info.plist"), PLIST_LIMIT).ok()?;
+    plist::from_bytes::<Info>(&bytes).ok()?.identifier
+}
+
+/// Reads the jobs launchd has loaded (`launchctl dumpstate`, under `root`) in the system's
+/// domain and those of the user `uid`, and lists each that `accounted` does not cover and that
+/// does not run a program Apple signed. A `launchctl` that is not there (a test's system root)
+/// lists none; one that fails is a failure of [`InventorySource::LoadedJobs`].
+fn loaded_jobs(
+    inventory: &mut Inventory,
+    root: &Path,
+    uid: Option<u32>,
+    accounted: &Accounted,
+    cancel: &Cancel,
+) -> Vec<Item> {
+    let tool = root.join("bin/launchctl");
+    let dump = match command::run(&tool.to_string_lossy(), &["dumpstate"], cancel) {
+        Ok(Some(dump)) => dump,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            inventory.fail(InventorySource::LoadedJobs, e);
+            return Vec::new();
+        }
+    };
+    let mut items = Vec::new();
+    for job in launchd::parse(&dump, uid) {
+        if accounted.covers(&job) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            let what = "reading the jobs launchd has loaded".to_owned();
+            inventory.fail(
+                InventorySource::LoadedJobs,
+                InventoryError::Cancelled { what },
+            );
+            return items;
+        }
+        let mut item = Item::new(ItemKind::LoadedJob, job.name());
+        let mut failures = Vec::new();
+        item.program = job
+            .program
+            .as_deref()
+            .filter(|p| p.starts_with('/'))
+            .map(|p| checked(PathBuf::from(p), cancel, &mut failures));
+        if item
+            .program
+            .as_ref()
+            .is_some_and(|p| p.signature == Signature::Apple)
+        {
+            continue;
+        }
+        let why = match job.path.as_deref() {
+            Some(plist) if plist.starts_with('/') => {
+                "loaded from a property list outside the launch folders"
+            }
+            _ if job.parent_bundle.is_some() => {
+                "registered by an app that is not in /Applications or ~/Applications"
+            }
+            _ => "loaded with no property list or app that Vigil reads",
+        };
+        item.label = Some(job.label.clone());
+        item.arguments = job.arguments;
+        item.launchd = Some(LaunchdRecord {
+            domain: job.domain,
+            loaded_from: job.path,
+            state: job.state,
+            parent_bundle: job.parent_bundle,
+            why,
+        });
+        for e in failures {
+            let path = item.path.clone();
+            inventory.fail(InventorySource::LaunchItem { path }, e);
+        }
+        items.push(item);
+    }
+    items
+}
+
+/// Whether an item at `path` can come from [`loaded_jobs`]: its name, not a file's path.
+pub(crate) fn may_be_loaded_job(path: &str) -> bool {
+    path.starts_with(launchd::PREFIX)
 }
 
 /// The `pluginkit` extension points of Safari's extensions: web extensions, the older Safari
@@ -573,6 +733,10 @@ enum ItemKind {
     /// An app extension Safari runs (a web extension, an older Safari app extension or a
     /// content blocker), as `pluginkit` lists it for this user.
     SafariExtension,
+    /// A job launchd has loaded that no other source accounts for ([`loaded_jobs`]): one
+    /// loaded from a property list outside the launch folders, or a helper whose app is not
+    /// installed. Named `launchd:<domain>/<label>`.
+    LoadedJob,
 }
 
 impl ItemKind {
@@ -587,7 +751,8 @@ impl ItemKind {
             | Self::OpenAtLogin
             | Self::KernelExtension
             | Self::SystemExtension
-            | Self::SafariExtension => false,
+            | Self::SafariExtension
+            | Self::LoadedJob => false,
         }
     }
 }
@@ -649,11 +814,30 @@ struct Item {
     /// What macOS records of a system extension.
     #[serde(skip_serializing_if = "Option::is_none")]
     system_extension: Option<extensions::Record>,
+    /// What launchd says of a loaded job no other source accounts for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launchd: Option<LaunchdRecord>,
     /// A codeless kext's `Info.plist` as read (at most [`PLIST_LIMIT`] bytes), which keys it:
     /// the only part of it read, so a kext replaced at the same path shows again. Not in the
     /// bundle: the agent judges the path. `Debug` prints it whole.
     #[serde(skip)]
     codeless_info: Option<Vec<u8>>,
+}
+
+/// What launchd says of a loaded job, as `mac/persistence.jsonl` shows it.
+#[derive(Debug, Serialize)]
+struct LaunchdRecord {
+    /// `system` (runs as root unless its property list names a user), `gui` or `user`.
+    domain: String,
+    /// The property list it was loaded from, or launchd's note in its place, `(submitted by
+    /// smd.444)` for a helper an app registered.
+    loaded_from: Option<String>,
+    /// `running` or `not running`: loaded either way, so launchd starts it when asked to.
+    state: Option<String>,
+    /// The app that registered it, by bundle identifier.
+    parent_bundle: Option<String>,
+    /// Why no other source accounts for it, one line.
+    why: &'static str,
 }
 
 /// A file an item runs, with its signature.
@@ -695,6 +879,7 @@ impl Item {
             environment: BTreeMap::new(),
             login_items: None,
             system_extension: None,
+            launchd: None,
             codeless_info: None,
         }
     }
@@ -734,7 +919,8 @@ impl Item {
             | ItemKind::LoginItem
             | ItemKind::OpenAtLogin
             | ItemKind::KernelExtension
-            | ItemKind::SafariExtension => file(p),
+            | ItemKind::SafariExtension
+            | ItemKind::LoadedJob => file(p),
         });
         let mut identity = json!({
             "program": program,
@@ -753,6 +939,10 @@ impl Item {
         }
         if let Some(record) = &self.system_extension {
             identity["system_extension"] = json!(record);
+        }
+        // Not its state: running or not, it is the same job, and a dismissal should hold.
+        if let Some(loaded) = &self.launchd {
+            identity["launchd"] = json!([loaded.domain, loaded.loaded_from, loaded.parent_bundle]);
         }
         if let Some(info) = &self.codeless_info {
             identity["codeless_info"] = json!(info);
@@ -828,7 +1018,8 @@ fn launch_items(
                 | ItemKind::LoginItem
                 | ItemKind::OpenAtLogin
                 | ItemKind::SystemExtension
-                | ItemKind::SafariExtension => read_item(*kind, &path, cancel, &mut failures),
+                | ItemKind::SafariExtension
+                | ItemKind::LoadedJob => read_item(*kind, &path, cancel, &mut failures),
             };
             for e in failures {
                 let path = item.path.clone();
@@ -2168,6 +2359,170 @@ TeamIdentifier=not set
                 ("com.b.two", Path::new("/B.app/Two.appex")),
             ]
         );
+    }
+
+    #[test]
+    fn launchd_s_jobs_are_listed_only_when_nothing_else_accounts_for_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = tmp.path().join("bin/launchctl");
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        let dump = tmp.path().join("dump.txt");
+        fs::write(&dump, launchd::tests::DUMP).unwrap();
+        fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = dumpstate ] && cat '{}'\n",
+                dump.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let accounted = |apps: &[&str]| Accounted {
+            folders: vec![PathBuf::from("/Library/LaunchDaemons")],
+            apps: apps.iter().map(|&a| a.to_owned()).collect(),
+        };
+
+        let mut inventory = Inventory::default();
+        let items = loaded_jobs(
+            &mut inventory,
+            tmp.path(),
+            Some(501),
+            &accounted(&[]),
+            &Cancel::new(),
+        );
+        let names: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "launchd:gui/com.superlogical.rex.server.83",
+                "launchd:gui/com.spotify.client.startuphelper",
+                "launchd:user/com.spotify.client.startuphelper",
+            ],
+            "Docker's daemon is in a launch folder, another account's job is not read"
+        );
+        let rex = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(rex["kind"], "loaded_job");
+        assert_eq!(rex["label"], "com.superlogical.rex.server.83");
+        assert_eq!(rex["program"]["signature"]["status"], "missing");
+        assert_eq!(rex["arguments"][1], "serve");
+        assert_eq!(rex["launchd"]["domain"], "gui");
+        assert_eq!(rex["launchd"]["state"], "running");
+        assert_eq!(
+            rex["launchd"]["why"],
+            "loaded from a property list outside the launch folders"
+        );
+        let spotify = serde_json::to_value(&items[1]).unwrap();
+        assert!(spotify["program"].is_null(), "{spotify}");
+        assert_eq!(spotify["launchd"]["parent_bundle"], "com.spotify.client");
+        assert_eq!(spotify["launchd"]["loaded_from"], "(submitted by smd.444)");
+
+        // With its app installed, Spotify's helper is a login item the records hold.
+        let installed = loaded_jobs(
+            &mut inventory,
+            tmp.path(),
+            Some(501),
+            &accounted(&["com.spotify.client"]),
+            &Cancel::new(),
+        );
+        assert_eq!(installed.len(), 1, "only Rex's job is left");
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+
+        // Its state does not key it: running or not, a dismissal holds.
+        let mut stopped = loaded_jobs(
+            &mut inventory,
+            tmp.path(),
+            Some(501),
+            &accounted(&[]),
+            &Cancel::new(),
+        );
+        let before = items[0].identity();
+        stopped[0].launchd.as_mut().unwrap().state = Some("not running".to_owned());
+        assert_eq!(stopped[0].identity(), before);
+
+        // No launchctl lists none; one that fails is a failure of its own source.
+        assert!(
+            loaded_jobs(
+                &mut inventory,
+                Path::new("/no/such/root"),
+                Some(501),
+                &accounted(&[]),
+                &Cancel::new()
+            )
+            .is_empty()
+        );
+        fs::write(&tool, "#!/bin/sh\nexit 3\n").unwrap();
+        assert!(
+            loaded_jobs(
+                &mut inventory,
+                tmp.path(),
+                Some(501),
+                &accounted(&[]),
+                &Cancel::new()
+            )
+            .is_empty()
+        );
+        assert!(inventory.failed.contains(&InventorySource::LoadedJobs));
+    }
+
+    #[test]
+    fn a_job_from_the_sealed_volume_a_system_extension_or_a_running_app_is_accounted_for() {
+        let accounted = Accounted {
+            folders: vec![PathBuf::from("/Users/me/Library/LaunchAgents")],
+            apps: BTreeSet::from(["com.docker.docker".to_owned()]),
+        };
+        let job = |path: &str, program: &str, parent: Option<&str>| launchd::Job {
+            domain: "gui".to_owned(),
+            label: "x".to_owned(),
+            path: Some(path.to_owned()),
+            program: Some(program.to_owned()).filter(|p| !p.is_empty()),
+            parent_bundle: parent.map(str::to_owned),
+            ..launchd::Job::default()
+        };
+        for covered in [
+            job(
+                "/System/Library/LaunchAgents/x.plist",
+                "/usr/libexec/x",
+                None,
+            ),
+            job(
+                "/Users/me/Library/LaunchAgents/x.plist",
+                "/Users/me/bin/x",
+                None,
+            ),
+            job(
+                "(submitted by runningboardd.521)",
+                "/Applications/A.app/Contents/MacOS/A",
+                None,
+            ),
+            job(
+                "(submitted by kernelmanagerd.474)",
+                "/System/Library/DriverExtensions/x",
+                None,
+            ),
+            job("(submitted by smd.444)", "", Some("com.docker.docker")),
+            job(
+                "(submitted by smd[9])",
+                "/Library/SystemExtensions/U/x.systemextension/x",
+                None,
+            ),
+        ] {
+            assert!(accounted.covers(&covered), "{covered:?}");
+        }
+        for listed in [
+            job(
+                "/Users/me/Library/Application Support/x/x.plist",
+                "/Users/me/x",
+                None,
+            ),
+            job("(submitted by smd.444)", "", Some("com.spotify.client")),
+            job("/tmp/x.plist", "/System/Library/../../tmp/x", None),
+        ] {
+            let sealed = listed
+                .program
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/System/"));
+            assert_eq!(accounted.covers(&listed), sealed, "{listed:?}");
+        }
     }
 
     #[test]

@@ -37,6 +37,11 @@ pub(super) struct Account {
 }
 
 impl Account {
+    /// Its user id: whose launchd domains are this user's ([`super::launchd`]).
+    pub(super) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     /// This process's account, from `id`. `None` when `id` is not there.
     pub(super) fn current(cancel: &Cancel) -> Result<Option<Self>, InventoryError> {
         let Some(stdout) = command::run(ID, &[], cancel)? else {
