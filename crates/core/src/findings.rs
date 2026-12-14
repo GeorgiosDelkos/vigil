@@ -521,7 +521,12 @@ fn check_prose(at: &str, value: &str, limit: usize, problems: &mut Vec<String>) 
 /// in an address (Cyrillic `і` in `gіthub.com`) makes it read as a host it is not. Only words
 /// with `://` are checked: a bare host name in prose is left to the reader, since telling one
 /// from an ordinary word is guesswork.
-fn check_length_and_addresses(at: &str, value: &str, limit: usize, problems: &mut Vec<String>) {
+pub(crate) fn check_length_and_addresses(
+    at: &str,
+    value: &str,
+    limit: usize,
+    problems: &mut Vec<String>,
+) {
     if value.len() > limit {
         problems.push(format!("{at} is {} bytes; at most {limit}", value.len()));
     }

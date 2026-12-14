@@ -34,15 +34,17 @@ pub(crate) enum Prompt {
     Server,
     Fix,
     FixAll,
+    Review,
 }
 
 impl Prompt {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Mac,
         Self::GitHub,
         Self::Server,
         Self::Fix,
         Self::FixAll,
+        Self::Review,
     ];
 
     /// Its file in `prompts/`.
@@ -53,6 +55,7 @@ impl Prompt {
             Self::Server => "sweep-server.md",
             Self::Fix => "fix.md",
             Self::FixAll => "fix-all.md",
+            Self::Review => "review.md",
         }
     }
 
@@ -64,6 +67,7 @@ impl Prompt {
             Self::Server => "sweep-server.default.md",
             Self::Fix => "fix.default.md",
             Self::FixAll => "fix-all.default.md",
+            Self::Review => "review.default.md",
         }
     }
 
@@ -74,6 +78,7 @@ impl Prompt {
             Self::Server => include_str!("prompts/sweep-server.md"),
             Self::Fix => include_str!("prompts/fix.md"),
             Self::FixAll => include_str!("prompts/fix-all.md"),
+            Self::Review => include_str!("prompts/review.md"),
         }
     }
 
@@ -155,6 +160,7 @@ impl Prompt {
                 0x5c57_389a_a9f6_eb89,
             ],
             Self::FixAll => &[0xd72c_2266_ddd2_d7f2],
+            Self::Review => &[0x3ba9_1d7c_08a7_f6ad],
         }
     }
 }

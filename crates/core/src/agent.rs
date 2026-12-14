@@ -5,7 +5,8 @@
 //!
 //! Sweeps run restricted (decided 2026-11-05), because untrusted text (advisory descriptions,
 //! package names from cloned repositories) reaches the agent: they read the Mac, and write only
-//! `findings.json` where the CLI can limit writes to one file (claude, grok, opencode). Codex and
+//! `findings.json` where the CLI can limit writes to one file (claude, grok, opencode). A review
+//! of the open findings (`review`) runs the same way, writing only `decisions.json`. Codex and
 //! gemini can write anywhere in the bundle, which is the app's own copy, and codex may run any
 //! command its sandbox allows; the app trusts nothing in the bundle but its own files and
 //! `findings.json`, which it validates.
@@ -133,7 +134,7 @@ const OPENCODE_SWEEP_AGENT: &str = "vigil-sweep";
 /// vigil-sweep` on opencode 1.17.11, which showed these rules last, after the user's. The last
 /// matching rule wins, so each `"*"` comes first; the text is built in order rather than with a
 /// JSON map, which would sort the keys.
-fn opencode_sweep_config() -> String {
+fn opencode_sweep_config(output: &str) -> String {
     let denied: Vec<String> = opencode_denied()
         .map(|p| format!(r#", {}: "deny""#, serde_json::Value::String(p)))
         .collect();
@@ -143,10 +144,11 @@ fn opencode_sweep_config() -> String {
             r#"{{"agent": {{"{agent}": {{"mode": "primary", "permission": {{"*": "deny", "#,
             r#""read": {{"*": "allow"{denied}}}, "glob": "allow", "#,
             r#""list": "allow", "external_directory": "allow", "#,
-            r#""edit": {{"*": "deny", "findings.json": "allow"}}}}}}}}}}"#,
+            r#""edit": {{"*": "deny", {output}: "allow"}}}}}}}}}}"#,
         ),
         agent = OPENCODE_SWEEP_AGENT,
         denied = denied,
+        output = serde_json::Value::String(output.to_owned()),
     )
 }
 
@@ -249,6 +251,9 @@ const PROVIDER_ENV_PREFIXES: &[&str] = &[
     "GOOGLE_",
     "OPENCODE_",
 ];
+
+/// The one file a sweep agent writes in its bundle.
+const SWEEP_OUTPUT: &str = "findings.json";
 
 /// Marks the agent's path in the login shell's answer, between [`login_shell::PATH_MARK`] and
 /// [`login_shell::END_MARK`], so nothing its startup files print is mistaken for the answer.
@@ -377,6 +382,31 @@ impl AgentKind {
         bundle: &Path,
         prompt: &str,
     ) -> Result<Command, AgentError> {
+        self.restricted_command(located, bundle, prompt, SWEEP_OUTPUT)
+    }
+
+    /// Builds the command [`Self::sweep_command`] builds, for another read-only run such as a
+    /// review (`review`), whose one file to write in `bundle` is `output`, a plain file name
+    /// such as `decisions.json`. Where the CLI can limit writes to one file (claude, grok,
+    /// opencode), it is that file.
+    ///
+    /// # Errors
+    ///
+    /// Fails when Gemini CLI's policy cannot be written.
+    pub(crate) fn restricted_command(
+        self,
+        located: &Located,
+        bundle: &Path,
+        prompt: &str,
+        output: &str,
+    ) -> Result<Command, AgentError> {
+        debug_assert!(
+            !output.is_empty()
+                && output
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+            "the output is a plain file name: {output}"
+        );
         let mut command = Command::new(&located.binary);
         // Each variable is removed by name, not with `env_clear`: `cancel::supervised` copies
         // the command through `get_envs`, which does not carry `env_clear`, so the watchdog
@@ -387,8 +417,8 @@ impl AgentKind {
         set_up(&mut command, located, bundle);
         self.start_args(&mut command, located);
         match self {
-            Self::Claude => claude_sweep_args(&mut command, prompt),
-            Self::Grok => grok_sweep_args(&mut command, bundle, prompt),
+            Self::Claude => claude_sweep_args(&mut command, prompt, output),
+            Self::Grok => grok_sweep_args(&mut command, bundle, prompt, output),
             Self::Codex => codex_sweep_args(&mut command, bundle, prompt),
             Self::Gemini => {
                 let policy = bundle.join(GEMINI_POLICY);
@@ -403,7 +433,7 @@ impl AgentKind {
                 command.arg(policy);
             }
             Self::Opencode => {
-                command.env("OPENCODE_CONFIG_CONTENT", opencode_sweep_config());
+                command.env("OPENCODE_CONFIG_CONTENT", opencode_sweep_config(output));
                 // `--pure`: without the user's plugins, which run code on every tool call.
                 command.args(["--pure", "--agent", OPENCODE_SWEEP_AGENT, "--dir"]);
                 command.arg(bundle).arg(prompt);
@@ -565,12 +595,13 @@ fn set_up(command: &mut Command, located: &Located, dir: &Path) {
 /// `--setting-sources` is accepted (an unknown source is refused) by Claude Code 2.1.322; the
 /// Agent SDK's `settingSources: []` means the same. The cost: provider settings kept in
 /// `~/.claude/settings.json` (an `env` block for Bedrock, an `apiKeyHelper`) do not reach sweeps.
-fn claude_sweep_args(command: &mut Command, prompt: &str) {
+fn claude_sweep_args(command: &mut Command, prompt: &str, output: &str) {
     command.args(["-p", prompt, "--permission-mode", "dontAsk"]);
     command.args(["--setting-sources", "", "--strict-mcp-config"]);
     // `Write` creates `findings.json`; `Edit` rules govern it too.
     command.args(["--tools", "Read,Glob,Grep,Edit,Write"]);
-    command.args(["--allowedTools", "Read(//**)", "Edit(./findings.json)"]);
+    command.args(["--allowedTools", "Read(//**)"]);
+    command.arg(format!("Edit(./{output})"));
     command.args(["--disallowedTools", "mcp__*", "WebFetch", "WebSearch"]);
     command.args(claude_denied());
 }
@@ -581,7 +612,7 @@ fn claude_sweep_args(command: &mut Command, prompt: &str) {
 /// sandbox lets the kernel hold writes to the bundle, `~/.grok` and temporary folders whatever
 /// a rule allows (macOS Seatbelt; `18-sandbox.md`). Its network limits are a no-op on macOS, so
 /// they are not relied on. Tool ids from `14-headless-mode.md` and `07-mcp-servers.md`.
-fn grok_sweep_args(command: &mut Command, bundle: &Path, prompt: &str) {
+fn grok_sweep_args(command: &mut Command, bundle: &Path, prompt: &str, output: &str) {
     command.args(["-p", prompt, "--permission-mode", "default"]);
     command.args([
         "--sandbox",
@@ -592,7 +623,8 @@ fn grok_sweep_args(command: &mut Command, bundle: &Path, prompt: &str) {
     command.args(["--tools", "read_file,grep,list_dir,search_replace,write"]);
     command.args(["--disallowed-tools", "search_tool,use_tool"]);
     // A leading `//` is literal text in Grok's rules, unlike Claude Code's; `/**` is every path.
-    command.args(["--allow", "Read(/**)", "--allow", "Edit(./findings.json)"]);
+    command.args(["--allow", "Read(/**)", "--allow"]);
+    command.arg(format!("Edit(./{output})"));
     command.args(["--deny", "Bash", "--deny", "mcp__*"]);
     for rule in grok_denied() {
         command.arg("--deny").arg(rule);
@@ -1131,6 +1163,38 @@ mod tests {
     }
 
     #[test]
+    fn a_restricted_run_may_write_only_its_own_output() {
+        let at = Located::at(Path::new("/bin/x"));
+        let tmp = tempfile::tempdir().unwrap();
+        let args = |kind: AgentKind| {
+            words(
+                &kind
+                    .restricted_command(&at, tmp.path(), "P", "decisions.json")
+                    .unwrap(),
+            )
+        };
+        for kind in [AgentKind::Claude, AgentKind::Grok] {
+            let args = args(kind);
+            assert!(
+                args.contains(&"Edit(./decisions.json)".to_owned()),
+                "{kind}"
+            );
+            assert!(!args.iter().any(|a| a.contains("findings.json")), "{kind}");
+        }
+        let opencode = AgentKind::Opencode
+            .restricted_command(&at, tmp.path(), "P", "decisions.json")
+            .unwrap();
+        let Var::Set(config) = var(&opencode, "OPENCODE_CONFIG_CONTENT") else {
+            panic!("a restricted run defines its opencode agent");
+        };
+        let config: serde_json::Value = serde_json::from_str(&config.to_string_lossy()).unwrap();
+        let edit = &config["agent"][OPENCODE_SWEEP_AGENT]["permission"]["edit"];
+        assert_eq!(edit["decisions.json"], "allow");
+        assert_eq!(edit["*"], "deny");
+        assert!(edit.get("findings.json").is_none());
+    }
+
+    #[test]
     fn opencode_runs_its_own_agent_denied_by_default() {
         let at = Located::at(Path::new("/bin/x"));
         let tmp = tempfile::tempdir().unwrap();
@@ -1157,7 +1221,7 @@ mod tests {
             );
         }
         // The last matching rule wins, so each catch-all comes before what it lets through.
-        let raw = opencode_sweep_config();
+        let raw = opencode_sweep_config(SWEEP_OUTPUT);
         let first = |object: &str, rule: &str| {
             let inner = &raw[raw.find(object).unwrap()..];
             inner.find(rule).unwrap()

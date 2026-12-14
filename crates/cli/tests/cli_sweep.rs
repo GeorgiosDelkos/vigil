@@ -31,7 +31,7 @@ echo "args: $*"
 seen="$CLAUDE_FAKE_COUNTER.seen"
 mkdir -p "$seen"
 cp PROMPT.md "$seen/"
-for f in fix.json fixes.json; do if [ -f $f ]; then cp $f "$seen/"; fi; done
+for f in fix.json fixes.json items.json; do if [ -f $f ]; then cp $f "$seen/"; fi; done
 pwd > "$seen/dir"
 env > "$seen/env"
 echo "$*" > "$seen/args"
@@ -92,6 +92,24 @@ case "$CLAUDE_FAKE_MODE:$n" in
     else
       echo '{"findings": [], "issues": []}' > findings.json
     fi ;;
+  review-retry:*)
+    if [ ! -f decisions.rejected.json ]; then
+      set -- $(grep '^    "key": "' items.json | cut -d'"' -f4)
+      printf '{"summary": "s", "items": [{"key": "%s", "decision": "fix", "reason": "r"}]}\n' \
+        "$1" > decisions.json
+      exit 0
+    fi
+    set -- $(grep '^    "key": "' items.json | cut -d'"' -f4)
+    printf '{"summary": "Fix 1, dismiss 1.", "items": [
+      {"key": "%s", "decision": "fix", "reason": "redis listens on all addresses"},
+      {"key": "%s", "decision": "dismiss", "reason": "openssl is patched"}]}\n' \
+      "$1" "$2" > decisions.json ;;
+  review:*)
+    set -- $(grep '^    "key": "' items.json | cut -d'"' -f4)
+    printf '{"summary": "Fix 1, dismiss 1.", "items": [
+      {"key": "%s", "decision": "fix", "reason": "redis listens on all addresses"},
+      {"key": "%s", "decision": "dismiss", "reason": "openssl is patched"}]}\n' \
+      "$1" "$2" > decisions.json ;;
   fix-all:*)
     set -- $(grep -o '"key": "[0-9a-f]*"' fixes.json | cut -d'"' -f4)
     report "$1" fixed "stopped redis"
@@ -1897,4 +1915,122 @@ fn a_sweep_cancelled_in_its_second_target_keeps_the_first() {
     assert_eq!(folders.len(), 1, "{folders:?}");
     assert_eq!(folders[0].1, ["mac"], "the repository's folder is removed");
     assert!(sandbox.newest_report_path("mac").exists());
+}
+
+/// The review folders in the data folder.
+fn review_dirs(sandbox: &Sandbox) -> Vec<PathBuf> {
+    fs::read_dir(sandbox.path().join("data/reviews"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect()
+}
+
+#[test]
+fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let keys = web_keys(&sandbox);
+
+    let out = sandbox.cli("review", &["review"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("claude is reviewing 2 items"));
+    assert!(stdout.starts_with("Fix 1, dismiss 1.\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "Fix (1):\n  server/listening.txt on server:web (high) [{}]\n    redis listens on \
+             all addresses\n    fix: close redis\n",
+            keys[0]
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Dismiss (1):\n  server/system.json"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Leave for you"), "{stdout}");
+
+    // The agent ran restricted, writing only its decisions, and was told where the sweep's
+    // bundle is.
+    let args = sandbox.seen("args");
+    assert!(args.contains("Edit(./decisions.json)"), "{args}");
+    assert!(!args.contains("bypassPermissions"), "{args}");
+    assert!(
+        sandbox
+            .seen("PROMPT.md")
+            .starts_with("# Review the open findings")
+    );
+    let items: serde_json::Value = serde_json::from_str(&sandbox.seen("items.json")).unwrap();
+    let bundle = items[0]["sweep_bundle"].as_str().unwrap();
+    assert!(Path::new(bundle).join("PROMPT.md").is_file(), "{bundle}");
+    assert_eq!(items[0]["fix_kind"], "run");
+
+    let dirs = review_dirs(&sandbox);
+    assert_eq!(dirs.len(), 1);
+    let plan = json_file(&dirs[0].join("plan.json"));
+    assert_eq!(plan["agent"], "claude");
+    assert_eq!(plan["targets"][0]["target"], "server:web");
+    assert_eq!(plan["items"][0]["key"], keys[0].as_str());
+    assert_eq!(plan["items"][0]["decision"], "fix");
+    assert_eq!(plan["items"][1]["decision"], "dismiss");
+    assert_eq!(plan["items"][1]["findings"][0], keys[1].as_str());
+
+    // A second review keeps only its own folder, and prints the plan as JSON when asked.
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = sandbox.cli("review", &["review", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed["summary"], "Fix 1, dismiss 1.");
+    let now = review_dirs(&sandbox);
+    assert_eq!(now.len(), 1);
+    assert_ne!(now[0], dirs[0]);
+}
+
+#[test]
+fn a_rejected_plan_is_retried_once_with_its_problems() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let keys = web_keys(&sandbox);
+    let before: u32 = sandbox.runs().trim().parse().unwrap();
+
+    let out = sandbox.cli("review-retry", &["review"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let after: u32 = sandbox.runs().trim().parse().unwrap();
+    assert_eq!(after, before + 2);
+    let retry = sandbox.seen("args");
+    assert!(
+        retry.contains(&format!("- no decision for {}", keys[1])),
+        "{retry}"
+    );
+    let dir = &review_dirs(&sandbox)[0];
+    assert!(dir.join("bundle/decisions.rejected.json").is_file());
+    assert!(dir.join("agent-2.log").is_file());
+}
+
+#[test]
+fn a_review_with_nothing_open_runs_no_agent() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("ok").status.success());
+    let runs = sandbox.runs();
+    let out = sandbox.cli("review", &["review"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("nothing is open to review"));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(sandbox.runs(), runs);
+    assert_eq!(review_dirs(&sandbox), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_review_that_writes_no_plan_fails_and_keeps_its_log() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let out = sandbox.cli("crash", &["review"]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("no plan: claude exited with"), "{stderr}");
+    let dir = &review_dirs(&sandbox)[0];
+    assert!(dir.join("agent-1.log").is_file());
+    assert!(!dir.join("plan.json").exists());
 }

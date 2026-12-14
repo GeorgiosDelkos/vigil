@@ -1,0 +1,834 @@
+//! The review: after a sweep, an agent reads every open item on every target and writes a plan
+//! (owner's decision, 2026-12-14): fix it, dismiss it, or leave it for the user, each with a
+//! reason. The user approves the plan with one click instead of confirming each fix.
+//!
+//! The review is a second, independent look at what the sweep agent found. It runs as a sweep
+//! does: restricted, reading the Mac but not credential paths, with no shell or network, and
+//! writing only `decisions.json` ([`AgentKind::restricted_command`]). So it may read the sweep's
+//! evidence, which came from untrusted text; nothing it writes runs before the user approves.
+//!
+//! An item is what the popover lists ([`popover::items`]): an installed component with its open
+//! findings, or one issue. Its key is its lead finding's, the key a fix of it runs. Items whose
+//! fix was reported done, or opened a pull request still waiting, are left out: there is
+//! nothing to decide until a sweep has looked again.
+//!
+//! Each review is a folder `reviews/<time>/`: `bundle/` holds what the agent reads and its
+//! `decisions.json`, `agent-<n>.log` its output, and `plan.json` the plan Vigil validated. The
+//! plan names the sweep of each target it was made from, so a plan a later sweep overtook can
+//! be told apart. A review that ends with a plan removes the older review folders.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
+
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::agent::AgentError;
+use crate::agent::AgentKind;
+use crate::agent::Located;
+use crate::agent::PROMPT_LINE;
+use crate::cancel::Cancel;
+use crate::config::Config;
+use crate::config::ModelName;
+use crate::findings;
+use crate::findings::Confidence;
+use crate::findings::Severity;
+use crate::findings::is_forging;
+use crate::lifecycle;
+use crate::lifecycle::FindingKey;
+use crate::lifecycle::FixKind;
+use crate::lifecycle::FixState;
+use crate::lifecycle::StateError;
+use crate::paths;
+use crate::paths::DataDir;
+use crate::popover;
+use crate::popover::Listed;
+use crate::popover::PendingFix;
+use crate::prompts;
+use crate::prompts::Prompt;
+use crate::sweep;
+use crate::sweep::Lock;
+use crate::sweep::SweepError;
+use crate::sweep::plain;
+
+/// The one file the review agent writes in its bundle.
+const DECISIONS: &str = "decisions.json";
+
+/// The shape of `decisions.json`, given to the agent.
+const SCHEMA: &str = include_str!("review.schema.json");
+
+/// The most bytes of the plan's summary and of each reason: one line.
+const LINE_LIMIT: usize = 500;
+
+/// How many problems a retry prompt lists, as a sweep's does.
+const RETRY_PROBLEMS: usize = 20;
+
+/// The most characters of each problem in a retry prompt: a problem can quote the agent's text.
+const RETRY_PROBLEM_CHARS: usize = 300;
+
+/// What to do with an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    /// Run its fix.
+    Fix,
+    /// Dismiss its findings: they do not apply, or the risk is accepted.
+    Dismiss,
+    /// Leave it for the user.
+    Leave,
+}
+
+impl fmt::Display for Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fix => "fix",
+            Self::Dismiss => "dismiss",
+            Self::Leave => "leave",
+        })
+    }
+}
+
+/// A plan the review agent wrote and Vigil validated.
+#[derive(Debug, Serialize)]
+pub struct Plan {
+    /// When the review started.
+    pub reviewed: Timestamp,
+    /// The agent that wrote it.
+    pub agent: AgentKind,
+    /// The model it ran with, or `None` for the agent's default.
+    pub model: Option<String>,
+    /// The agent's one line on the whole plan.
+    pub summary: String,
+    /// Each target with items in the plan, and the sweep they came from.
+    pub targets: Vec<PlanTarget>,
+    /// Every item reviewed, in the order the popover ranks them per target.
+    pub items: Vec<PlanItem>,
+}
+
+impl Plan {
+    /// The items with `decision`.
+    pub fn with(&self, decision: Decision) -> impl Iterator<Item = &PlanItem> {
+        self.items.iter().filter(move |i| i.decision == decision)
+    }
+}
+
+/// A target a plan covers.
+#[derive(Debug, Serialize)]
+pub struct PlanTarget {
+    /// The target as configured: `mac`, `github:owner/name` or `server:name`.
+    pub target: String,
+    /// When the sweep the plan's items came from started.
+    pub swept: Timestamp,
+}
+
+/// One item of a plan.
+#[derive(Debug, Serialize)]
+pub struct PlanItem {
+    /// Its lead finding's key: the key its fix runs.
+    pub key: FindingKey,
+    /// Every finding in it, the lead first: what a dismissal dismisses.
+    pub findings: Vec<FindingKey>,
+    /// Its target as configured.
+    pub target: String,
+    /// The component and its version, or the issue's subject.
+    pub name: String,
+    /// The worst severity of its findings.
+    pub severity: Severity,
+    /// Whether any of its findings is exploited in the wild.
+    pub known_exploited: bool,
+    /// One line: what its fix does.
+    pub fix: String,
+    /// What Vigil can do with its fix.
+    pub fix_kind: FixKind,
+    /// What the agent decided.
+    pub decision: Decision,
+    /// Why, in the agent's words: one line.
+    pub reason: String,
+}
+
+/// What a review is doing, for a progress display.
+#[derive(Debug, Clone, Copy)]
+pub enum ReviewProgress {
+    /// The agent is reviewing `items` items; `attempt` is 2 when it was given its problems.
+    Agent {
+        /// The agent.
+        agent: AgentKind,
+        /// 1, or 2 for the retry.
+        attempt: u32,
+        /// How many items.
+        items: usize,
+    },
+}
+
+impl fmt::Display for ReviewProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Agent {
+                agent,
+                attempt: 1,
+                items,
+            } => write!(
+                f,
+                "{agent} is reviewing {}",
+                popover::plural(*items, "item")
+            ),
+            Self::Agent { agent, .. } => {
+                write!(f, "{agent} is correcting its plan")
+            }
+        }
+    }
+}
+
+/// Reviews every open item on every configured target and returns the plan, after saving it
+/// as `reviews/<time>/plan.json`. Returns `None`, without running the agent, when no item is
+/// open. Holds the sweeps lock throughout: one agent run at a time, and no sweep replaces a
+/// report while its items are read.
+///
+/// # Errors
+///
+/// Fails when a sweep or fix is running, no agent is configured or found, a report, the
+/// dismissals or the fix history cannot be read (a plan must not rest on a guess), the review
+/// folder cannot be written, the agent writes no valid plan in two attempts
+/// ([`ReviewError::NoPlan`]), or `cancel` stops it ([`ReviewError::Cancelled`], with its
+/// folder removed).
+pub fn review(
+    data_dir: &DataDir,
+    config: &Config,
+    progress: &mut dyn FnMut(ReviewProgress),
+    cancel: &Cancel,
+) -> Result<Option<Plan>, ReviewError> {
+    let _lock = Lock::acquire(&data_dir.sweeps_dir())?;
+    let reviewed = Timestamp::now();
+    let open = open_items(data_dir, config)?;
+    if open.iter().all(|t| t.items.is_empty()) {
+        return Ok(None);
+    }
+    let (agent, located) = sweep::locate_configured(config)?;
+    let reviews = data_dir.reviews_dir();
+    fs::create_dir_all(&reviews).map_err(|source| ReviewError::Write {
+        path: reviews.clone(),
+        source,
+    })?;
+    let dir = sweep::create_unique_dir(&reviews, &reviewed.strftime("%Y%m%dT%H%M%SZ").to_string())?;
+    let bundle = dir.join("bundle");
+    let write = |path: PathBuf, text: &str| {
+        fs::create_dir_all(&bundle)
+            .and_then(|()| fs::write(&path, text))
+            .map_err(|source| ReviewError::Write { path, source })
+    };
+    write(
+        bundle.join("PROMPT.md"),
+        &prompts::render(data_dir, Prompt::Review, "")?,
+    )?;
+    write(bundle.join("decisions.schema.json"), SCHEMA)?;
+    let input = serde_json::to_string_pretty(&input(&open)).expect("the items serialize");
+    write(bundle.join("items.json"), &input)?;
+
+    let run = Run {
+        dir: &dir,
+        agent,
+        located: &located,
+        cancel,
+    };
+    let answer = match judge(&run, &open, progress) {
+        Ok(answer) => answer,
+        Err(e) => {
+            if matches!(e, ReviewError::Cancelled) {
+                // Nothing in it is of use, and it is the newest folder.
+                drop(fs::remove_dir_all(&dir));
+            }
+            return Err(e);
+        }
+    };
+    let plan = plan(reviewed, agent, located.model(), answer, open);
+    let path = dir.join("plan.json");
+    let json = serde_json::to_string_pretty(&plan).expect("the plan serializes");
+    paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
+    remove_older(&reviews, &dir);
+    Ok(Some(plan))
+}
+
+/// One target's open items, as the review sees them.
+struct TargetItems {
+    target: String,
+    swept: Timestamp,
+    /// Its newest sweep's bundle, for the agent to read the advisories and inventory.
+    bundle: PathBuf,
+    items: Vec<Listed>,
+}
+
+/// The items to review on each configured target with a sweep: the open ones, without those
+/// whose fix opened a pull request still open. Fails when anything cannot be read.
+fn open_items(data_dir: &DataDir, config: &Config) -> Result<Vec<TargetItems>, ReviewError> {
+    let sweeps = data_dir.sweeps_dir();
+    let mut all = Vec::new();
+    for (target, dir_name) in sweep::configured_targets(config) {
+        let Some((report, _)) = lifecycle::newest_verdict(&sweeps, &dir_name)? else {
+            continue;
+        };
+        let latest = lifecycle::latest_of(data_dir, &target, &dir_name)?;
+        let Some(swept) = latest.swept else {
+            continue;
+        };
+        let items = popover::items(&target, latest.open)
+            .open
+            .into_iter()
+            .filter(|item| !matches!(item.pending_fix, Some(PendingFix::PullRequest)))
+            .collect();
+        let bundle = report.with_file_name("bundle");
+        all.push(TargetItems {
+            target,
+            swept,
+            bundle,
+            items,
+        });
+    }
+    Ok(all)
+}
+
+/// `items.json`: the items, with what the agent needs to judge each.
+fn input(open: &[TargetItems]) -> Vec<InputItem<'_>> {
+    open.iter()
+        .flat_map(|t| t.items.iter().map(move |item| (t, item)))
+        .map(|(t, item)| {
+            let lead = &item.lead;
+            InputItem {
+                key: lead.key,
+                target: &t.target,
+                name: &item.name,
+                version: lead.version.as_deref(),
+                severity: item.severity,
+                known_exploited: item.known_exploited,
+                place: &lead.place,
+                fix: InputFix {
+                    summary: &lead.fix,
+                    steps: &lead.steps,
+                    commands: &lead.commands,
+                },
+                fix_kind: lead.fix_kind,
+                earlier_fix: item
+                    .findings()
+                    .any(|f| matches!(f.fix_state, Some(FixState::NotHeld { .. })))
+                    .then_some("not_held"),
+                sweep_bundle: &t.bundle,
+                findings: item
+                    .findings()
+                    .map(|f| InputFinding {
+                        key: f.key,
+                        title: &f.title,
+                        advisories: &f.advisories,
+                        confidence: f.confidence,
+                        evidence: &f.evidence,
+                        explanation: &f.explanation,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+struct InputItem<'a> {
+    key: FindingKey,
+    target: &'a str,
+    name: &'a str,
+    version: Option<&'a str>,
+    severity: Severity,
+    known_exploited: bool,
+    place: &'a str,
+    fix: InputFix<'a>,
+    fix_kind: FixKind,
+    earlier_fix: Option<&'static str>,
+    sweep_bundle: &'a Path,
+    findings: Vec<InputFinding<'a>>,
+}
+
+#[derive(Serialize)]
+struct InputFix<'a> {
+    summary: &'a str,
+    steps: &'a [String],
+    commands: &'a [String],
+}
+
+#[derive(Serialize)]
+struct InputFinding<'a> {
+    key: FindingKey,
+    title: &'a str,
+    advisories: &'a [String],
+    confidence: Option<Confidence>,
+    evidence: &'a str,
+    explanation: &'a str,
+}
+
+/// `decisions.json` as the agent wrote it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    summary: String,
+    items: Vec<AnswerItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerItem {
+    key: String,
+    decision: Decision,
+    reason: String,
+}
+
+/// A validated answer: the summary, and each reviewed key's decision and reason.
+#[derive(Debug)]
+struct Decided {
+    summary: String,
+    decisions: Vec<(FindingKey, Decision, String)>,
+}
+
+/// Where and how the review agent runs.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    /// The review folder.
+    dir: &'a Path,
+    agent: AgentKind,
+    located: &'a Located,
+    cancel: &'a Cancel,
+}
+
+/// Runs the agent and validates its answer, once more with the problems if it is rejected, as
+/// a sweep judges its findings. A valid file counts even when the agent then exits non-zero.
+fn judge(
+    run: &Run<'_>,
+    open: &[TargetItems],
+    progress: &mut dyn FnMut(ReviewProgress),
+) -> Result<Decided, ReviewError> {
+    let Run {
+        dir,
+        agent,
+        located,
+        cancel,
+    } = *run;
+    let items = open.iter().map(|t| t.items.len()).sum();
+    let bundle = dir.join("bundle");
+    let path = bundle.join(DECISIONS);
+    let rejected = bundle.join("decisions.rejected.json");
+    let mut prompt = PROMPT_LINE.to_owned();
+    let mut last = Vec::new();
+    for attempt in 1..=2 {
+        progress(ReviewProgress::Agent {
+            agent,
+            attempt,
+            items,
+        });
+        let log = dir.join(format!("agent-{attempt}.log"));
+        let command = agent.restricted_command(located, &bundle, &prompt, DECISIONS)?;
+        let status = match agent.run(&command, &log, cancel) {
+            Err(AgentError::Cancelled { .. }) => return Err(ReviewError::Cancelled),
+            run => run?,
+        };
+        let problems = match findings::read(&path) {
+            Ok(text) => match validate(&text, open) {
+                Ok(decided) => return Ok(decided),
+                Err(problems) => problems,
+            },
+            Err(_) if !status.success() => {
+                return Err(ReviewError::NoPlan {
+                    why: format!(
+                        "{agent} exited with {status} without writing {DECISIONS}; see {} (is \
+                         it logged in?)",
+                        log.display()
+                    ),
+                });
+            }
+            Err(e) => vec![format!("{DECISIONS} could not be read: {e}")],
+        };
+        if let Err(e) = fs::rename(&path, &rejected)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(ReviewError::Write {
+                path: rejected,
+                source: e,
+            });
+        }
+        prompt = retry_prompt(&problems);
+        last = problems;
+    }
+    Err(ReviewError::NoPlan {
+        why: format!("{agent}'s plan was rejected twice: {}", last.join("; ")),
+    })
+}
+
+/// The prompt of the second attempt, with the first [`RETRY_PROBLEMS`] problems.
+fn retry_prompt(problems: &[String]) -> String {
+    let listed: Vec<String> = problems
+        .iter()
+        .take(RETRY_PROBLEMS)
+        .map(|p| plain(p).chars().take(RETRY_PROBLEM_CHARS).collect())
+        .collect();
+    let more = match problems.len().saturating_sub(RETRY_PROBLEMS) {
+        0 => String::new(),
+        n => format!("\n- and {n} more like these"),
+    };
+    format!(
+        "{PROMPT_LINE} Your {DECISIONS} was rejected and moved to decisions.rejected.json; fix \
+         these problems and write {DECISIONS} again:\n- {}{more}",
+        listed.join("\n- ")
+    )
+}
+
+/// Checks `text` as `decisions.json` for the items in `open`: every item decided exactly once,
+/// no other key, `fix` only for an item Vigil can run the fix of, and each line one line of
+/// plain text. Returns every problem found.
+fn validate(text: &str, open: &[TargetItems]) -> Result<Decided, Vec<String>> {
+    let answer: Answer = serde_json::from_str(text).map_err(|e| {
+        vec![format!(
+            "{DECISIONS} is not valid: {}",
+            plain(&e.to_string())
+        )]
+    })?;
+    let mut problems = Vec::new();
+    check_line("summary", &answer.summary, &mut problems);
+    let kinds: Vec<(FindingKey, FixKind)> = open
+        .iter()
+        .flat_map(|t| &t.items)
+        .map(|item| (item.lead.key, item.lead.fix_kind))
+        .collect();
+    let mut decisions: Vec<(FindingKey, Decision, String)> = Vec::new();
+    for (i, entry) in answer.items.iter().enumerate() {
+        let at = format!("items[{i}]");
+        check_line(&format!("{at}.reason"), &entry.reason, &mut problems);
+        let Some((key, kind)) = entry
+            .key
+            .parse::<FindingKey>()
+            .ok()
+            .and_then(|key| kinds.iter().find(|(k, _)| *k == key))
+        else {
+            problems.push(format!(
+                "{at}.key {:?} is not the key of an item in items.json",
+                plain(&entry.key)
+            ));
+            continue;
+        };
+        if decisions.iter().any(|(k, _, _)| k == key) {
+            problems.push(format!("{at}.key {key} is decided more than once"));
+            continue;
+        }
+        if entry.decision == Decision::Fix && *kind != FixKind::Run {
+            problems.push(format!(
+                "{at}: {key} cannot be `fix`: its fix_kind is {}, so Vigil has nothing to run; \
+                 decide `dismiss` or `leave`",
+                kind_name(*kind)
+            ));
+        }
+        decisions.push((*key, entry.decision, entry.reason.clone()));
+    }
+    let missing: Vec<String> = kinds
+        .iter()
+        .filter(|(key, _)| !decisions.iter().any(|(k, _, _)| k == key))
+        .map(|(key, _)| key.to_string())
+        .collect();
+    if !missing.is_empty() {
+        problems.push(format!("no decision for {}", missing.join(", ")));
+    }
+    if problems.is_empty() {
+        Ok(Decided {
+            summary: answer.summary,
+            decisions,
+        })
+    } else {
+        Err(problems)
+    }
+}
+
+fn kind_name(kind: FixKind) -> &'static str {
+    match kind {
+        FixKind::Run => "run",
+        FixKind::Manual => "manual",
+        FixKind::NoRelease => "no_release",
+    }
+}
+
+/// Checks one line the user reads: not empty, at most [`LINE_LIMIT`] bytes, without control or
+/// invisible characters, and with every web address in ASCII.
+fn check_line(at: &str, value: &str, problems: &mut Vec<String>) {
+    if value.trim().is_empty() {
+        problems.push(format!("{at} is empty"));
+    }
+    if value.chars().any(is_forging) {
+        problems.push(format!(
+            "{at} is not one line without control or invisible characters"
+        ));
+    }
+    findings::check_length_and_addresses(at, value, LINE_LIMIT, problems);
+}
+
+/// The plan from a validated answer, in the order of `open`.
+fn plan(
+    reviewed: Timestamp,
+    agent: AgentKind,
+    model: Option<&ModelName>,
+    answer: Decided,
+    open: Vec<TargetItems>,
+) -> Plan {
+    let mut targets = Vec::new();
+    let mut items = Vec::new();
+    for t in open {
+        if t.items.is_empty() {
+            continue;
+        }
+        targets.push(PlanTarget {
+            target: t.target.clone(),
+            swept: t.swept,
+        });
+        for item in t.items {
+            let (_, decision, reason) = answer
+                .decisions
+                .iter()
+                .find(|(k, _, _)| *k == item.lead.key)
+                .expect("validation decided every item");
+            items.push(PlanItem {
+                key: item.lead.key,
+                findings: item.findings().map(|f| f.key).collect(),
+                target: t.target.clone(),
+                name: match &item.lead.version {
+                    Some(version) => plain(&format!("{} {version}", item.name)),
+                    None => plain(&item.name),
+                },
+                severity: item.severity,
+                known_exploited: item.known_exploited,
+                fix: plain(&item.lead.fix),
+                fix_kind: item.lead.fix_kind,
+                decision: *decision,
+                reason: reason.clone(),
+            });
+        }
+    }
+    Plan {
+        reviewed,
+        agent,
+        model: model.map(|m| m.as_str().to_owned()),
+        summary: answer.summary,
+        targets,
+        items,
+    }
+}
+
+/// Removes every review folder in `reviews` but `keep`. Best effort: a folder left behind is
+/// removed by the next review.
+fn remove_older(reviews: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(reviews) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != keep && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            drop(fs::remove_dir_all(&path));
+        }
+    }
+}
+
+/// Error that ends a review without a plan.
+#[derive(Debug, thiserror::Error)]
+pub enum ReviewError {
+    /// The sweeps lock, the agent or the prompt.
+    #[error(transparent)]
+    Sweep(#[from] SweepError),
+    /// The agent could not be started or followed.
+    #[error(transparent)]
+    Agent(#[from] AgentError),
+    /// A report, the dismissals or the fix history could not be read.
+    #[error(transparent)]
+    State(#[from] StateError),
+    /// The review folder could not be written.
+    #[error("cannot write {}", path.display())]
+    Write {
+        /// The file or folder.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
+    /// The agent wrote no valid plan.
+    #[error("no plan: {why}")]
+    NoPlan {
+        /// Why, with where its log is.
+        why: String,
+    },
+    /// The review was cancelled.
+    #[error("the review was cancelled")]
+    Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(keys: &[(u64, FixKind)]) -> TargetItems {
+        TargetItems {
+            target: "mac".to_owned(),
+            swept: Timestamp::UNIX_EPOCH,
+            bundle: PathBuf::from("/b"),
+            items: keys.iter().map(|&(k, kind)| listed(k, kind)).collect(),
+        }
+    }
+
+    fn listed(key: u64, fix_kind: FixKind) -> Listed {
+        let open = lifecycle::Open {
+            key: fk(key),
+            severity: Severity::High,
+            title: "t".to_owned(),
+            name: "curl".to_owned(),
+            version: Some("8.1.2".to_owned()),
+            component: None,
+            advisories: vec!["CVE-2023-38545".to_owned()],
+            place: "Homebrew".to_owned(),
+            known_exploited: false,
+            confidence: None,
+            evidence: "e".to_owned(),
+            explanation: "x".to_owned(),
+            fix: "upgrade curl".to_owned(),
+            steps: Vec::new(),
+            commands: vec!["brew upgrade curl".to_owned()],
+            fix_kind,
+            first_seen: None,
+            new: false,
+            fix_state: None,
+        };
+        popover::items("mac", vec![open]).open.remove(0)
+    }
+
+    fn fk(n: u64) -> FindingKey {
+        FindingKey::new(&[&n.to_string()])
+    }
+
+    fn key(n: u64) -> String {
+        fk(n).to_string()
+    }
+
+    fn answer(entries: &[(String, &str, &str)]) -> String {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(k, d, r)| serde_json::json!({"key": k, "decision": d, "reason": r}))
+            .collect();
+        serde_json::json!({"summary": "Fix 1, leave 1.", "items": items}).to_string()
+    }
+
+    #[test]
+    fn a_plan_deciding_every_item_once_is_valid() {
+        let open = [target(&[(1, FixKind::Run), (2, FixKind::Manual)])];
+        let text = answer(&[
+            (key(1), "fix", "8.1.2 is in range; 8.4.0 fixes it"),
+            (key(2), "leave", "manual step"),
+        ]);
+        let decided = validate(&text, &open).unwrap();
+        assert_eq!(decided.summary, "Fix 1, leave 1.");
+        assert_eq!(decided.decisions.len(), 2);
+        assert_eq!(decided.decisions[0].1, Decision::Fix);
+    }
+
+    #[test]
+    fn missing_unknown_and_repeated_keys_are_refused() {
+        let open = [target(&[(1, FixKind::Run), (2, FixKind::Run)])];
+        let text = answer(&[
+            (key(1), "fix", "r"),
+            (key(1), "leave", "r"),
+            (key(9), "dismiss", "r"),
+            ("nope".to_owned(), "dismiss", "r"),
+        ]);
+        let problems = validate(&text, &open).unwrap_err();
+        let all = problems.join("\n");
+        assert!(all.contains("decided more than once"), "{all}");
+        assert!(
+            all.contains(&format!("{:?} is not the key", key(9))),
+            "{all}"
+        );
+        assert!(all.contains("\"nope\" is not the key"), "{all}");
+        assert!(
+            all.contains(&format!("no decision for {}", key(2))),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn fix_is_refused_for_a_fix_vigil_cannot_run() {
+        for kind in [FixKind::Manual, FixKind::NoRelease] {
+            let open = [target(&[(1, kind)])];
+            let problems = validate(&answer(&[(key(1), "fix", "r")]), &open).unwrap_err();
+            assert!(problems[0].contains("cannot be `fix`"), "{problems:?}");
+            assert!(validate(&answer(&[(key(1), "dismiss", "r")]), &open).is_ok());
+        }
+    }
+
+    #[test]
+    fn reasons_and_the_summary_must_be_plain_lines() {
+        let open = [target(&[(1, FixKind::Run)])];
+        for reason in ["", "two\nlines", "a\u{202e}b", &"x".repeat(LINE_LIMIT + 1)] {
+            let problems = validate(&answer(&[(key(1), "fix", reason)]), &open).unwrap_err();
+            assert!(
+                problems[0].starts_with("items[0].reason"),
+                "{reason:?}: {problems:?}"
+            );
+        }
+        let text = serde_json::json!({"summary": " ", "items": [
+            {"key": key(1), "decision": "fix", "reason": "r"}]})
+        .to_string();
+        assert_eq!(validate(&text, &open).unwrap_err(), ["summary is empty"]);
+    }
+
+    #[test]
+    fn unknown_fields_and_decisions_are_refused() {
+        let open = [target(&[(1, FixKind::Run)])];
+        for text in [
+            r#"{"summary": "s", "items": [], "extra": 1}"#.to_owned(),
+            answer(&[(key(1), "ignore", "r")]),
+            "not json".to_owned(),
+        ] {
+            let problems = validate(&text, &open).unwrap_err();
+            assert!(
+                problems[0].starts_with("decisions.json is not valid"),
+                "{problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plan_keeps_the_order_and_names_each_target_sweep() {
+        let open = vec![
+            target(&[(1, FixKind::Run), (2, FixKind::Manual)]),
+            TargetItems {
+                target: "server:web".to_owned(),
+                ..target(&[])
+            },
+        ];
+        let text = answer(&[(key(2), "leave", "manual"), (key(1), "fix", "in range")]);
+        let decided = validate(&text, &open).unwrap();
+        let plan = plan(
+            Timestamp::UNIX_EPOCH,
+            AgentKind::Claude,
+            None,
+            decided,
+            open,
+        );
+        assert_eq!(
+            plan.targets.len(),
+            1,
+            "a target with nothing open is left out"
+        );
+        assert_eq!(plan.targets[0].target, "mac");
+        let keys: Vec<String> = plan.items.iter().map(|i| i.key.to_string()).collect();
+        assert_eq!(keys, [key(1), key(2)]);
+        assert_eq!(plan.items[0].name, "curl 8.1.2");
+        assert_eq!(plan.with(Decision::Fix).count(), 1);
+    }
+
+    #[test]
+    fn the_retry_prompt_lists_the_problems() {
+        let prompt = retry_prompt(&["no decision for 1".to_owned()]);
+        assert!(prompt.starts_with(PROMPT_LINE));
+        assert!(prompt.contains("- no decision for 1"));
+        let long = retry_prompt(&["x".repeat(1000)]);
+        assert!(long.ends_with(&format!("- {}", "x".repeat(RETRY_PROBLEM_CHARS))));
+    }
+}

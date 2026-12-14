@@ -36,6 +36,7 @@ and the user can approve a fix the agent then performs.
 | Concurrency | One agent run per target, sequential |
 | UI | Tauri 2 + SolidJS/TS; one popover holding findings, details and settings; every value it shows is worked out in Rust, the UI only lays it out |
 | Storage | Files in `~/Library/Application Support/io.github.georgiosdelkos.vigil/` |
+| Review and plan | After a sweep, an agent reviews every open item on every target and writes a plan: fix, dismiss, or leave for the user, each with a reason; the user approves the plan with one click (decided 2026-12-14, see "Review"). The review runs restricted like a sweep; approving runs the fixes and dismissals; nothing runs unapproved |
 | CLI | Yes, thin CLI over the same core |
 | Distribution | Personal build first; signed + notarized DMG later; launch at login |
 | v1 | All three targets |
@@ -71,7 +72,7 @@ Core modules (one concept each):
 ~/Library/Application Support/io.github.georgiosdelkos.vigil/
   config.toml
   report.html (the HTML report, replaced each time it is asked for)
-  prompts/{sweep,sweep-github,sweep-server,fix,fix-all}.md
+  prompts/{sweep,sweep-github,sweep-server,fix,fix-all,review}.md
   prompts/<name>.default.md (the built-in prompt when it last differed from a copy the user edited)
   feeds/osv/<id>.json, feeds/nvd/<product>.json
   state/.lock, state/dismissals.json, state/fixes.jsonl
@@ -81,6 +82,9 @@ Core modules (one concept each):
     (only while the fix runs: deleted once its run is in state/fixes.jsonl)
   sweeps/<utc-timestamp>[-n]/<target>/{bundle/, agent-1.log, agent-2.log, report.json, report.md}
     (<target> is `mac`, `github-<owner>--<name>` or `server-<name>`)
+  reviews/<utc-timestamp>[-n]/{bundle/{PROMPT.md, items.json, decisions.schema.json,
+    decisions.json}, agent-1.log, agent-2.log, plan.json}
+    (only the newest review with a plan is kept; see "Review")
 ```
 
 Permissions (decided 2026-11-12): the data folder is created with mode 0700, and
@@ -1063,6 +1067,34 @@ The owner asked for a Fix all button on a target's screen and chose "one run, on
 - CLI: `vigil fix all <target> [--yes]` shows every item, asks once, runs, prints a line per
   item and exits non-zero unless every item was fixed with exit code 0.
 
+### Review (decided 2026-12-14)
+
+The owner asked that the user not have to click Fix on each finding: after a sweep, an agent
+reviews what is open and proposes what to fix, and one button carries the plan out. Built in
+steps: (1) the review and `vigil review`; (2) applying a plan, `vigil apply`; (3) the app's plan
+screen and Approve, a review after each scheduled sweep (a setting turns it off), and a sweep
+of the targets a plan fixed once it has run; (4) docs. Decided with the owner:
+
+- A separate agent run, not part of the sweep: a second, independent look over every target
+  at once, which can be run again without sweeping.
+- The review runs restricted, as a sweep does (`AgentKind::restricted_command`): it reads the
+  Mac but not credential paths, has no shell or network, and writes only `decisions.json`. So
+  it may read the sweep's evidence, which came from untrusted text, and each target's sweep
+  bundle (`sweep_bundle` in `items.json`), to check the advisory records itself.
+- It decides per item as the popover lists them: a component with its findings, or an issue,
+  keyed by its lead finding. `fix` only for an item whose `FixKind` is `run`; `dismiss` (the
+  finding does not apply, or the risk is accepted); `leave` for the user (a risky fix, one it
+  could not check, nothing to run yet). Each with a one-line reason. Items whose fix was
+  reported done or opened a pull request still waiting are left out.
+- Vigil validates `decisions.json` strictly (every item exactly once, no other key, `fix` only
+  for `run`, plain one-line reasons and summary) and retries once with the problems, as a
+  sweep does; then writes `plan.json` with each target's sweep time, so a plan a later sweep
+  overtook can be refused, and removes the older review folders.
+- Approving covers the dismissals too: a person still approves, each dismissal shows its
+  reason, and any item can be unticked first. No fully automatic fixing: server fixes run
+  with full access over SSH, and nothing changes before the user approves.
+- One agent at a time: the review holds `sweeps/.lock` throughout.
+
 ### Agent adapters
 
 One `match` on `AgentKind` builds the `Command` (headless flag, permission flags, prompt as an
@@ -1649,7 +1681,7 @@ The owner's decisions, and why:
 `vigil sweep [--target <id>]`, `findings [--json]`, `report [--open]`,
 `dismiss <key> --reason <text>`, `undismiss <key>`, `fix <key> [--yes]` (shows the fix and
 asks to confirm), `fix all <target> [--yes]` (every fixable item of a target in one run;
-see "Fix all"). Same core, same files.
+see "Fix all"), `review [--json]` (see "Review"). Same core, same files.
 
 - `sweep --target` takes a report name (`mac`, `github:<owner>/<name>`, `server:<name>`) of a
   configured target and sweeps only it; an unknown name fails before anything runs.
