@@ -923,11 +923,28 @@ Issues on a server name a file (`server/listening.txt`); there are no settings.
    with none; the report counts those as `out_of_range`.
 4. Bundle: app writes `bundle/` = `inventory.json`, filtered `advisories.jsonl` with each
    candidate's verdict and reason, `findings.schema.json`, rendered prompt.
-5. Agent run: headless CLI in `bundle/` as cwd; agent writes `findings.json`.
+5. Agent run: headless CLI in `bundle/` as cwd; agent writes `findings.json`. Skipped when
+   the bundle is unchanged (see "Unchanged bundles").
 6. Validate with serde (strict). On failure, one retry with the error appended; then mark the
    target failed.
 7. Key each finding and issue, apply dismissals, compare with the target's last sweep (see
    "Lifecycle"), write the report; the tray app updates and notifies on new critical/high.
+
+### Unchanged bundles (decided 2026-12-14)
+
+A scheduled sweep of a target where nothing changed handed the agent the same files every
+time, at full cost. Before the agent runs, the new bundle is compared with the bundle of the
+target's newest report with a verdict, byte for byte: every file, records included, but not
+what an agent writes there (`findings.json`, `findings.rejected.json`, Gemini CLI's policy).
+When they match and `judged-by.json` in that target folder names the same agent and model as
+now, that bundle's `findings.json` is validated against the new bundle, as an agent's would
+be, and used as the verdict; the agent does not run. The report's `reused` names that sweep
+folder, and `report.md` says the agent was not run. Anything that differs or cannot be read
+(an upgraded package, a changed or new advisory, a KEV change, an edited or newer prompt, a
+target file, another model, a link or FIFO in the old bundle, no `judged-by.json` from before
+this change) runs the agent as before. A file the old bundle has and the new one lacks counts
+as a difference too. `judged-by.json` is written beside the logs whenever a verdict is taken,
+from the agent or reused, so an unchanged target keeps reusing it.
 
 ### Fix flow
 

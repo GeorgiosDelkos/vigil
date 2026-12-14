@@ -24,8 +24,11 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde::Serialize;
 
+use serde_json::json;
+
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
+use crate::agent::GEMINI_POLICY;
 use crate::agent::Located;
 use crate::agent::PROMPT_LINE;
 use crate::bundle;
@@ -34,6 +37,7 @@ use crate::cancel;
 use crate::cancel::Cancel;
 use crate::config::Config;
 use crate::config::History;
+use crate::config::ModelName;
 use crate::config::RepoSlug;
 use crate::config::Server;
 use crate::feeds::FeedError;
@@ -247,6 +251,11 @@ pub struct Report {
     pub unchecked: Unchecked,
     /// Why the agent's verdict is missing, when it is.
     pub failure: Option<String>,
+    /// The sweep folder (`20261214T110006Z`) whose verdict this one reuses, when the bundle was
+    /// that sweep's byte for byte and the same agent and model judged it, so the agent did not
+    /// run (spec, "Unchanged bundles"). Written only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused: Option<String>,
     /// The target's folder: bundle, agent logs and this report.
     pub dir: PathBuf,
 }
@@ -270,6 +279,7 @@ impl Report {
             problems: Vec::new(),
             unchecked: Unchecked::default(),
             failure: None,
+            reused: None,
             dir,
         }
     }
@@ -764,11 +774,18 @@ impl Shared<'_> {
         };
         let known = bundle::write(&dir.join("bundle"), &contents, self.sources.kev)?;
 
-        let judged = self.judge(&dir, &known, progress);
+        let (judged, reused) = match self.reuse(&dir, &collected.dir_name, &known) {
+            Some((verdict, from)) => (Ok(verdict), Some(from)),
+            None => (self.judge(&dir, &known, progress), None),
+        };
         // A cancelled agent fails its run; that is no verdict to record.
         self.sources.cancel.check()?;
         let (verdict, failure) = match judged {
-            Ok(verdict) => (verdict, None),
+            Ok(verdict) => {
+                // Best effort: without it the next sweep runs the agent.
+                drop(fs::write(dir.join(JUDGED_BY), self.judged_by()));
+                (verdict, None)
+            }
             Err(failure) => (Verdict::default(), Some(plain(&failure))),
         };
         let mut issues = self.keyed_issues(&collected.target, &known, verdict.issues);
@@ -827,8 +844,38 @@ impl Shared<'_> {
         report.problems = problems.iter().map(|p| plain(p)).collect();
         report.unchecked = unchecked;
         report.failure = failure;
+        report.reused = reused;
         self.save(&dir, &mut report);
         Ok(report)
+    }
+
+    /// What judged a verdict, as [`JUDGED_BY`] holds it: the agent and its model.
+    fn judged_by(&self) -> String {
+        json!({
+            "agent": self.agent.name(),
+            "model": self.located.model().map(ModelName::as_str),
+        })
+        .to_string()
+    }
+
+    /// The verdict of the target's last sweep with one, and that sweep's folder name, when its
+    /// bundle is this one byte for byte and the same agent and model judged it: the agent would
+    /// read exactly what it read then. `None` whenever anything differs or cannot be read, and
+    /// then the agent runs. The verdict is validated again, as an agent's would be.
+    fn reuse(&self, dir: &Path, dir_name: &str, known: &Known) -> Option<(Verdict, String)> {
+        let sweeps = self.data_dir.sweeps_dir();
+        let (report, _) = lifecycle::newest_verdict(&sweeps, dir_name).ok()??;
+        let last = report.parent()?;
+        let judged_by = paths::read_capped(&last.join(JUDGED_BY), 4096).ok()?;
+        if judged_by != self.judged_by().into_bytes()
+            || !same_bundle(&last.join("bundle"), &dir.join("bundle"))
+        {
+            return None;
+        }
+        let text = findings::read(&last.join("bundle").join("findings.json")).ok()?;
+        let verdict = findings::validate(&text, known).ok()?;
+        let sweep = last.parent()?.file_name()?.to_str()?.to_owned();
+        Some((verdict, sweep))
     }
 
     /// The findings and issues of the target's newest readable report with a verdict that this
@@ -1049,6 +1096,50 @@ fn issue_key(target: &str, subject: &Subject, known: &Known) -> FindingKey {
             FindingKey::new(&[target, "keyboard", path, identity])
         }
     }
+}
+
+/// The file in a target's folder naming the agent and model that judged its verdict, which
+/// the next sweep compares before it reuses that verdict (see `Shared::reuse`).
+const JUDGED_BY: &str = "judged-by.json";
+
+/// The files at the top of a bundle that an agent writes, which are not its input: the
+/// verdict, a rejected one, and Gemini CLI's policy.
+const AGENT_FILES: [&str; 3] = ["findings.json", "findings.rejected.json", GEMINI_POLICY];
+
+/// Whether the bundle `new`, just written, holds exactly the files of `last` other than
+/// [`AGENT_FILES`], with the same bytes. Anything that is not a regular file or a folder in
+/// either (a link, or a FIFO an agent could leave) makes them differ, and is not opened.
+fn same_bundle(last: &Path, new: &Path) -> bool {
+    fn files(root: &Path) -> Option<BTreeMap<PathBuf, u64>> {
+        let mut found = BTreeMap::new();
+        let mut folders = vec![PathBuf::new()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(root.join(&folder)).ok()? {
+                let entry = entry.ok()?;
+                let relative = folder.join(entry.file_name());
+                let meta = entry.metadata().ok()?;
+                if meta.is_dir() {
+                    folders.push(relative);
+                } else if meta.is_file() {
+                    found.insert(relative, meta.len());
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(found)
+    }
+    let (Some(mut last_files), Some(new_files)) = (files(last), files(new)) else {
+        return false;
+    };
+    for name in AGENT_FILES {
+        last_files.remove(Path::new(name));
+    }
+    last_files == new_files
+        && new_files.iter().all(|(file, len)| {
+            let read = |root: &Path| paths::read_capped(&root.join(file), len + 1).ok();
+            matches!((read(last), read(new)), (Some(a), Some(b)) if a == b)
+        })
 }
 
 /// The most problems the retry prompt lists. The prompt is one command-line argument, and macOS
@@ -1525,6 +1616,12 @@ pub fn report_markdown(report: &Report) -> String {
         report.advisories,
         report.out_of_range
     );
+    if let Some(sweep) = &report.reused {
+        out.push_str(&format!(
+            "The agent was not run: what it would read is the same as in the sweep {sweep}, \
+             whose verdict is used again.\n\n"
+        ));
+    }
     out.push_str(&headline(report));
     if let Some(changes) = &report.changes {
         out.push_str(&format!(
@@ -2417,6 +2514,7 @@ mod tests {
             problems: problems.iter().map(|p| (*p).to_owned()).collect(),
             unchecked: Unchecked::default(),
             failure: None,
+            reused: None,
             dir: PathBuf::from("/tmp/s"),
         }
     }
@@ -3148,6 +3246,50 @@ mod tests {
             again[0].carried_from, previous.started,
             "from the last check"
         );
+    }
+
+    #[test]
+    fn same_bundle_compares_every_input_byte_and_ignores_what_the_agent_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (last, new) = (tmp.path().join("last"), tmp.path().join("new"));
+        for dir in [&last, &new] {
+            fs::create_dir_all(dir.join("records")).unwrap();
+            fs::write(dir.join("PROMPT.md"), "p").unwrap();
+            fs::write(dir.join("records/nvd-CVE-1.json"), "{}").unwrap();
+        }
+        for name in AGENT_FILES {
+            fs::write(last.join(name), "written by the agent").unwrap();
+        }
+        assert!(same_bundle(&last, &new));
+
+        fs::write(new.join("records/nvd-CVE-1.json"), "{ }").unwrap();
+        assert!(!same_bundle(&last, &new), "a record changed");
+        fs::write(new.join("records/nvd-CVE-1.json"), "[]").unwrap();
+        assert!(!same_bundle(&last, &new), "same length, other bytes");
+        fs::write(new.join("records/nvd-CVE-1.json"), "{}").unwrap();
+
+        fs::write(new.join("records/nvd-CVE-2.json"), "{}").unwrap();
+        assert!(!same_bundle(&last, &new), "an advisory more");
+        fs::remove_file(new.join("records/nvd-CVE-2.json")).unwrap();
+        fs::write(last.join("records/extra.json"), "{}").unwrap();
+        assert!(
+            !same_bundle(&last, &new),
+            "a file the agent left in a folder counts"
+        );
+        fs::remove_file(last.join("records/extra.json")).unwrap();
+        assert!(same_bundle(&last, &new));
+
+        fs::remove_file(last.join("PROMPT.md")).unwrap();
+        std::os::unix::fs::symlink(new.join("PROMPT.md"), last.join("PROMPT.md")).unwrap();
+        assert!(!same_bundle(&last, &new), "a link is not followed");
+        fs::remove_file(last.join("PROMPT.md")).unwrap();
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(last.join("PROMPT.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(!same_bundle(&last, &new), "a FIFO is not opened");
+        assert!(!same_bundle(&last, &tmp.path().join("missing")));
     }
 
     #[test]

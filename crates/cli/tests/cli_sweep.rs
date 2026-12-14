@@ -1233,6 +1233,8 @@ fn dismissals_hold_across_sweeps_and_changes_are_counted() {
     let again = sandbox.run(&["undismiss", &key]);
     assert!(text(&again.stderr).contains(&format!("finding {key} is not dismissed")));
     assert!(sandbox.sweep("issue").status.success());
+    // The fake agent answers the same bundle differently from here on; a real fix changes it.
+    forget_who_judged(&sandbox);
     let third = sandbox.newest_report("github-o--r");
     assert_eq!(
         third["changes"]["new"],
@@ -1935,6 +1937,70 @@ fn sweep_and_interrupt(sandbox: &Sandbox, mode: &str) -> (Output, String) {
 }
 
 /// The folders under `data/sweeps`, each with its target folders.
+/// Removes every target folder's record of the agent that judged it, so the next sweep runs the
+/// agent even on an unchanged bundle: for a fake agent told to answer differently.
+fn forget_who_judged(sandbox: &Sandbox) {
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("the folder exists")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    for sweep in folders(&sandbox.path().join("data/sweeps")) {
+        for target in folders(&sweep) {
+            drop(fs::remove_file(target.join("judged-by.json")));
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    assert!(sandbox.sweep("issue").status.success());
+    let first = sandbox.newest_report_path("github-o--r");
+    let first_sweep = first
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap();
+    let key = sandbox.issue_key("github-o--r");
+
+    // An agent that would fail: it is not run.
+    let out = sandbox.sweep("crash");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let second = sandbox.newest_report("github-o--r");
+    assert_eq!(second["reused"], first_sweep.to_str().unwrap(), "{second}");
+    assert_eq!(second["issues"][0]["key"], key.as_str(), "{second}");
+    assert_eq!(second["changes"]["new"], serde_json::json!([]));
+    let folder = sandbox.newest_report_path("github-o--r");
+    let folder = folder.parent().unwrap();
+    assert!(
+        !folder.join("agent-1.log").exists(),
+        "the agent did not run"
+    );
+    assert!(
+        text(&out.stdout).contains("The agent was not run"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // Another model is another judge.
+    let config = fs::read_to_string(sandbox.path().join("data/config.toml")).unwrap();
+    fs::write(
+        sandbox.path().join("data/config.toml"),
+        format!("{config}\n[models]\nclaude = \"other\"\n"),
+    )
+    .unwrap();
+    assert!(sandbox.sweep("ok").status.success());
+    let third = sandbox.newest_report("github-o--r");
+    assert!(third.get("reused").is_none(), "{third}");
+    assert_eq!(third["changes"]["resolved"], serde_json::json!([key]));
+}
+
 fn sweep_folders(sandbox: &Sandbox) -> Vec<(String, Vec<String>)> {
     let names = |dir: &Path| -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)

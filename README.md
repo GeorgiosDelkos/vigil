@@ -350,6 +350,7 @@ other users can write to or that belongs to another user. It also holds:
 | `sweeps/<time>/<target>/report.{json,md}` | The target's report |
 | `sweeps/<time>/<target>/bundle/` | What the agent read, and the `findings.json` it wrote |
 | `sweeps/<time>/<target>/agent-<n>.log` | The agent's output, one log per attempt |
+| `sweeps/<time>/<target>/judged-by.json` | The agent and model that judged the verdict; a later sweep with the same bundle and judge reuses it instead of running the agent |
 | `fixes/<time>-<key>/` | A running fix's prompt, the agent's log and its result; deleted once the run is recorded |
 | `reviews/<time>/` | The newest review: what the agent read (`bundle/`), its log, `plan.json`, the plan Vigil validated, and `applied.json` once it is applied |
 | `state/dismissals.json` | Dismissed findings and issues, with reasons |
