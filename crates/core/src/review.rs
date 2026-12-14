@@ -17,6 +17,7 @@
 //! plan names the sweep of each target it was made from, so a plan a later sweep overtook can
 //! be told apart. A review that ends with a plan removes the older review folders.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -274,12 +275,15 @@ pub fn review(
             .and_then(|()| fs::write(&path, text))
             .map_err(|source| ReviewError::Write { path, source })
     };
-    write(
-        bundle.join("PROMPT.md"),
-        &prompts::render(data_dir, Prompt::Review, "")?,
-    )?;
+    let prompt = prompts::render(data_dir, Prompt::Review, "")?;
+    write(bundle.join("PROMPT.md"), &prompt)?;
     write(bundle.join("decisions.schema.json"), SCHEMA)?;
-    let input = serde_json::to_string_pretty(&input(&open)).expect("the items serialize");
+    let judge_now = Judge {
+        agent: agent.name().to_owned(),
+        model: located.model().map(|m| m.as_str().to_owned()),
+    };
+    let reused = reusable(data_dir, &prompt, &judge_now, &open);
+    let input = serde_json::to_string_pretty(&input(&open, &reused)).expect("the items serialize");
     write(bundle.join("items.json"), &input)?;
 
     let run = Run {
@@ -288,23 +292,143 @@ pub fn review(
         agent,
         located: &located,
         cancel,
+        reused: &reused,
     };
-    let answer = match judge(&run, &open, progress) {
-        Ok(answer) => answer,
-        Err(e) => {
-            if matches!(e, ReviewError::Cancelled) {
-                // Nothing in it is of use, and it is the newest folder.
-                drop(fs::remove_dir_all(&dir));
+    let asked = count_items(&open) - reused.len();
+    let answer = if asked == 0 {
+        Decided {
+            summary: format!(
+                "Nothing changed since the last review: its {} decisions stand.",
+                reused.len()
+            ),
+            decisions: Vec::new(),
+        }
+    } else {
+        match judge(&run, &open, progress) {
+            Ok(mut answer) => {
+                if !reused.is_empty() {
+                    answer.summary = format!(
+                        "{} {} unchanged items keep the last review's decisions.",
+                        answer.summary,
+                        reused.len()
+                    );
+                }
+                answer
             }
-            return Err(e);
+            Err(e) => {
+                if matches!(e, ReviewError::Cancelled) {
+                    // Nothing in it is of use, and it is the newest folder.
+                    drop(fs::remove_dir_all(&dir));
+                }
+                return Err(e);
+            }
         }
     };
+    let mut answer = answer;
+    answer.decisions.extend(
+        reused
+            .iter()
+            .map(|(key, (decision, reason))| (*key, *decision, reason.clone())),
+    );
+    let decided = record(&judge_now, &open, &answer);
+    let path = dir.join(DECIDED);
+    let json = serde_json::to_string(&decided).expect("the decisions serialize");
+    paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
     let plan = plan(reviewed, agent, located.model(), answer, open);
     let path = dir.join("plan.json");
     let json = serde_json::to_string_pretty(&plan).expect("the plan serializes");
     paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
     remove_older(&reviews, &dir);
     Ok(Some(plan))
+}
+
+/// The file in a review folder with each item the agent judged, as it judged it, and the
+/// decision, which the next review reuses for the items that have not changed.
+const DECIDED: &str = "decided.json";
+
+/// Decisions the last review made that hold for items unchanged since, by item key.
+type Reused = BTreeMap<FindingKey, (Decision, String)>;
+
+/// The agent and model of a review.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Judge {
+    agent: String,
+    model: Option<String>,
+}
+
+/// What [`DECIDED`] holds.
+#[derive(Debug, Serialize, Deserialize)]
+struct DecidedFile {
+    judge: Judge,
+    items: Vec<DecidedItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DecidedItem {
+    key: FindingKey,
+    /// The item as the agent judged it ([`judged_input`]).
+    input: serde_json::Value,
+    decision: Decision,
+    reason: String,
+}
+
+/// The last review's decisions that still hold: those of the newest review with a plan, when
+/// it ran the same prompt with the same agent and model, for each open item whose input is the
+/// same as when its decision was made. Anything that cannot be read reuses nothing.
+fn reusable(data_dir: &DataDir, prompt: &str, judge: &Judge, open: &[TargetItems]) -> Reused {
+    let Ok(Some(last)) = crate::apply::latest_plan(data_dir) else {
+        return Reused::new();
+    };
+    let dir = last.dir();
+    let same_prompt = paths::read_capped(&dir.join("bundle").join("PROMPT.md"), 1 << 20)
+        .is_ok_and(|bytes| bytes == prompt.as_bytes());
+    let decided = paths::read_capped(&dir.join(DECIDED), 64 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DecidedFile>(&bytes).ok());
+    let Some(decided) = decided.filter(|d| same_prompt && d.judge == *judge) else {
+        return Reused::new();
+    };
+    open.iter()
+        .flat_map(|t| t.items.iter().map(move |item| (t, item)))
+        .filter_map(|(t, item)| {
+            let key = item.lead.key;
+            let input = judged_input(t, item);
+            let earlier = decided
+                .items
+                .iter()
+                .find(|d| d.key == key && d.input == input)?;
+            Some((key, (earlier.decision, earlier.reason.clone())))
+        })
+        .collect()
+}
+
+/// [`DECIDED`] for this review: every open item with its decision, the agent's or reused.
+fn record(judge: &Judge, open: &[TargetItems], answer: &Decided) -> DecidedFile {
+    let items = open
+        .iter()
+        .flat_map(|t| t.items.iter().map(move |item| (t, item)))
+        .filter_map(|(t, item)| {
+            let key = item.lead.key;
+            let (decision, reason) = answer
+                .decisions
+                .iter()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, d, r)| (*d, r.clone()))?;
+            Some(DecidedItem {
+                key,
+                input: judged_input(t, item),
+                decision,
+                reason,
+            })
+        })
+        .collect();
+    DecidedFile {
+        judge: Judge {
+            agent: judge.agent.clone(),
+            model: judge.model.clone(),
+        },
+        items,
+    }
 }
 
 /// One target's open items, as the review sees them.
@@ -348,45 +472,63 @@ pub(crate) fn open_items(
     Ok(all)
 }
 
-/// `items.json`: the items, with what the agent needs to judge each.
-fn input(open: &[TargetItems]) -> Vec<InputItem<'_>> {
+/// `items.json`: the items the last review's decisions do not cover (`reused`), with what the
+/// agent needs to judge each.
+fn input<'a>(open: &'a [TargetItems], reused: &Reused) -> Vec<InputItem<'a>> {
     open.iter()
         .flat_map(|t| t.items.iter().map(move |item| (t, item)))
-        .map(|(t, item)| {
-            let lead = &item.lead;
-            InputItem {
-                key: lead.key,
-                target: &t.target,
-                name: &item.name,
-                version: lead.version.as_deref(),
-                severity: item.severity,
-                known_exploited: item.known_exploited,
-                place: &lead.place,
-                fix: InputFix {
-                    summary: &lead.fix,
-                    steps: &lead.steps,
-                    commands: &lead.commands,
-                },
-                fix_kind: lead.fix_kind,
-                earlier_fix: item
-                    .findings()
-                    .any(|f| matches!(f.fix_state, Some(FixState::NotHeld { .. })))
-                    .then_some("not_held"),
-                sweep_bundle: &t.bundle,
-                findings: item
-                    .findings()
-                    .map(|f| InputFinding {
-                        key: f.key,
-                        title: &f.title,
-                        advisories: &f.advisories,
-                        confidence: f.confidence,
-                        evidence: &f.evidence,
-                        explanation: &f.explanation,
-                    })
-                    .collect(),
-            }
-        })
+        .filter(|(_, item)| !reused.contains_key(&item.lead.key))
+        .map(|(t, item)| input_item(t, item))
         .collect()
+}
+
+/// The items to review across `open`.
+fn count_items(open: &[TargetItems]) -> usize {
+    open.iter().map(|t| t.items.len()).sum()
+}
+
+/// `item` of `t` as `items.json` shows it.
+fn input_item<'a>(t: &'a TargetItems, item: &'a Listed) -> InputItem<'a> {
+    let lead = &item.lead;
+    InputItem {
+        key: lead.key,
+        target: &t.target,
+        name: &item.name,
+        version: lead.version.as_deref(),
+        severity: item.severity,
+        known_exploited: item.known_exploited,
+        place: &lead.place,
+        fix: InputFix {
+            summary: &lead.fix,
+            steps: &lead.steps,
+            commands: &lead.commands,
+        },
+        fix_kind: lead.fix_kind,
+        earlier_fix: item
+            .findings()
+            .any(|f| matches!(f.fix_state, Some(FixState::NotHeld { .. })))
+            .then_some("not_held"),
+        sweep_bundle: Some(&t.bundle),
+        findings: item
+            .findings()
+            .map(|f| InputFinding {
+                key: f.key,
+                title: &f.title,
+                advisories: &f.advisories,
+                confidence: f.confidence,
+                evidence: &f.evidence,
+                explanation: &f.explanation,
+            })
+            .collect(),
+    }
+}
+
+/// What the agent judged of `item`: its `items.json` entry without the sweep folder, whose name
+/// changes with every sweep although what is in it may not.
+fn judged_input(t: &TargetItems, item: &Listed) -> serde_json::Value {
+    let mut input = input_item(t, item);
+    input.sweep_bundle = None;
+    serde_json::to_value(input).expect("an item serializes")
 }
 
 #[derive(Serialize)]
@@ -401,7 +543,8 @@ struct InputItem<'a> {
     fix: InputFix<'a>,
     fix_kind: FixKind,
     earlier_fix: Option<&'static str>,
-    sweep_bundle: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sweep_bundle: Option<&'a Path>,
     findings: Vec<InputFinding<'a>>,
 }
 
@@ -454,6 +597,8 @@ struct Run<'a> {
     agent: AgentKind,
     located: &'a Located,
     cancel: &'a Cancel,
+    /// The items the last review's decisions cover, which the agent is not asked about.
+    reused: &'a Reused,
 }
 
 /// Runs the agent and validates its answer, once more with the problems if it is rejected, as
@@ -469,8 +614,9 @@ fn judge(
         agent,
         located,
         cancel,
+        reused,
     } = *run;
-    let items = open.iter().map(|t| t.items.len()).sum();
+    let items = count_items(open) - reused.len();
     let bundle = dir.join("bundle");
     let path = bundle.join(DECISIONS);
     let rejected = bundle.join("decisions.rejected.json");
@@ -494,7 +640,7 @@ fn judge(
             run => run?,
         };
         let problems = match findings::read(&path) {
-            Ok(text) => match validate(&text, open) {
+            Ok(text) => match validate(&text, open, reused) {
                 Ok(decided) => return Ok(decided),
                 Err(problems) => problems,
             },
@@ -546,7 +692,7 @@ fn retry_prompt(problems: &[String]) -> String {
 /// Checks `text` as `decisions.json` for the items in `open`: every item decided exactly once,
 /// no other key, `fix` only for an item Vigil can run the fix of, and each line one line of
 /// plain text. Returns every problem found.
-fn validate(text: &str, open: &[TargetItems]) -> Result<Decided, Vec<String>> {
+fn validate(text: &str, open: &[TargetItems], reused: &Reused) -> Result<Decided, Vec<String>> {
     let answer: Answer = serde_json::from_str(text).map_err(|e| {
         vec![format!(
             "{DECISIONS} is not valid: {}",
@@ -558,6 +704,7 @@ fn validate(text: &str, open: &[TargetItems]) -> Result<Decided, Vec<String>> {
     let kinds: Vec<(FindingKey, FixKind)> = open
         .iter()
         .flat_map(|t| &t.items)
+        .filter(|item| !reused.contains_key(&item.lead.key))
         .map(|item| (item.lead.key, item.lead.fix_kind))
         .collect();
     let mut decisions: Vec<(FindingKey, Decision, String)> = Vec::new();
@@ -652,7 +799,7 @@ fn plan(
                 .decisions
                 .iter()
                 .find(|(k, _, _)| *k == item.lead.key)
-                .expect("validation decided every item");
+                .expect("every item is decided, by the agent or the last review");
             items.push(PlanItem {
                 key: item.lead.key,
                 findings: item.findings().map(|f| f.key).collect(),
@@ -788,7 +935,7 @@ mod tests {
             (key(1), "fix", "8.1.2 is in range; 8.4.0 fixes it"),
             (key(2), "leave", "manual step"),
         ]);
-        let decided = validate(&text, &open).unwrap();
+        let decided = validate(&text, &open, &Reused::new()).unwrap();
         assert_eq!(decided.summary, "Fix 1, leave 1.");
         assert_eq!(decided.decisions.len(), 2);
         assert_eq!(decided.decisions[0].1, Decision::Fix);
@@ -803,7 +950,7 @@ mod tests {
             (key(9), "dismiss", "r"),
             ("nope".to_owned(), "dismiss", "r"),
         ]);
-        let problems = validate(&text, &open).unwrap_err();
+        let problems = validate(&text, &open, &Reused::new()).unwrap_err();
         let all = problems.join("\n");
         assert!(all.contains("decided more than once"), "{all}");
         assert!(
@@ -821,9 +968,10 @@ mod tests {
     fn fix_is_refused_for_a_fix_vigil_cannot_run() {
         for kind in [FixKind::Manual, FixKind::NoRelease] {
             let open = [target(&[(1, kind)])];
-            let problems = validate(&answer(&[(key(1), "fix", "r")]), &open).unwrap_err();
+            let problems =
+                validate(&answer(&[(key(1), "fix", "r")]), &open, &Reused::new()).unwrap_err();
             assert!(problems[0].contains("cannot be `fix`"), "{problems:?}");
-            assert!(validate(&answer(&[(key(1), "dismiss", "r")]), &open).is_ok());
+            assert!(validate(&answer(&[(key(1), "dismiss", "r")]), &open, &Reused::new()).is_ok());
         }
     }
 
@@ -831,7 +979,8 @@ mod tests {
     fn reasons_and_the_summary_must_be_plain_lines() {
         let open = [target(&[(1, FixKind::Run)])];
         for reason in ["", "two\nlines", "a\u{202e}b", &"x".repeat(LINE_LIMIT + 1)] {
-            let problems = validate(&answer(&[(key(1), "fix", reason)]), &open).unwrap_err();
+            let problems =
+                validate(&answer(&[(key(1), "fix", reason)]), &open, &Reused::new()).unwrap_err();
             assert!(
                 problems[0].starts_with("items[0].reason"),
                 "{reason:?}: {problems:?}"
@@ -840,7 +989,10 @@ mod tests {
         let text = serde_json::json!({"summary": " ", "items": [
             {"key": key(1), "decision": "fix", "reason": "r"}]})
         .to_string();
-        assert_eq!(validate(&text, &open).unwrap_err(), ["summary is empty"]);
+        assert_eq!(
+            validate(&text, &open, &Reused::new()).unwrap_err(),
+            ["summary is empty"]
+        );
     }
 
     #[test]
@@ -851,7 +1003,7 @@ mod tests {
             answer(&[(key(1), "ignore", "r")]),
             "not json".to_owned(),
         ] {
-            let problems = validate(&text, &open).unwrap_err();
+            let problems = validate(&text, &open, &Reused::new()).unwrap_err();
             assert!(
                 problems[0].starts_with("decisions.json is not valid"),
                 "{problems:?}"
@@ -869,7 +1021,7 @@ mod tests {
             },
         ];
         let text = answer(&[(key(2), "leave", "manual"), (key(1), "fix", "in range")]);
-        let decided = validate(&text, &open).unwrap();
+        let decided = validate(&text, &open, &Reused::new()).unwrap();
         let plan = plan(
             Timestamp::UNIX_EPOCH,
             AgentKind::Claude,
@@ -921,7 +1073,7 @@ mod tests {
                 reviewed,
                 AgentKind::Claude,
                 None,
-                validate(&answer(&[]), &[]).unwrap(),
+                validate(&answer(&[]), &[], &Reused::new()).unwrap(),
                 Vec::new(),
             );
             plan.finished = took.map(|s| reviewed + SignedDuration::from_secs(s));

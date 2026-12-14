@@ -2045,15 +2045,58 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     assert_eq!(plan["items"][1]["decision"], "dismiss");
     assert_eq!(plan["items"][1]["findings"][0], keys[1].as_str());
 
-    // A second review keeps only its own folder, and prints the plan as JSON when asked.
+    // A second review of the same items keeps the decisions without asking the agent (one
+    // that would crash), keeps only its own folder, and prints the plan as JSON when asked.
     std::thread::sleep(Duration::from_millis(1100));
-    let out = sandbox.cli("review", &["review", "--json"]);
+    let before: u32 = sandbox.runs().trim().parse().unwrap();
+    let out = sandbox.cli("crash", &["review", "--json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before);
     let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(printed["summary"], "Fix 1, dismiss 1.");
+    assert_eq!(
+        printed["summary"],
+        "Nothing changed since the last review: its 2 decisions stand."
+    );
+    assert_eq!(printed["items"][0]["decision"], "fix");
+    assert_eq!(printed["items"][1]["decision"], "dismiss");
+    assert_eq!(printed["items"][1]["reason"], plan["items"][1]["reason"]);
     let now = review_dirs(&sandbox);
     assert_eq!(now.len(), 1);
     assert_ne!(now[0], dirs[0]);
+
+    // An item that changed is asked about alone; the other keeps its decision.
+    let decided = now[0].join("decided.json");
+    let mut file = json_file(&decided);
+    file["items"][0]["input"]["severity"] = "low".into();
+    fs::write(&decided, file.to_string()).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = sandbox.cli("review-fix-every", &["review", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 1);
+    let asked = json_file(&review_dirs(&sandbox)[0].join("bundle/items.json"));
+    assert_eq!(asked.as_array().unwrap().len(), 1, "{asked}");
+    assert_eq!(asked[0]["key"], keys[0].as_str());
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        printed["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("1 unchanged items keep the last review's decisions."),
+        "{printed}"
+    );
+    assert_eq!(printed["items"][1]["decision"], "dismiss", "{printed}");
+
+    // Another model is another reviewer: nothing is reused, and the agent is asked.
+    let config = sandbox.path().join("data/config.toml");
+    let text_now = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{text_now}\n[models]\nclaude = \"other\"\n"),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!sandbox.cli("crash", &["review"]).status.success());
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 2);
 }
 
 #[test]

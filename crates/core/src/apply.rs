@@ -71,6 +71,11 @@ pub struct SavedPlan {
 }
 
 impl SavedPlan {
+    /// Its review folder.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// The plan.
     pub fn plan(&self) -> &Plan {
         &self.plan
