@@ -38,6 +38,7 @@ import {
 } from "./overview.ts";
 import { Menu } from "./Menu.tsx";
 import { Orbit, TargetFigures } from "./Orbit.tsx";
+import { reviewPercent } from "./progress.ts";
 import { Settings } from "./Settings.tsx";
 import type { Section } from "./settings.ts";
 import { Glyph, Icon, type IconName } from "./icons.tsx";
@@ -1118,12 +1119,14 @@ function Bar(props: {
   openEnded: boolean;
   ticks: readonly number[];
   label: string;
+  /** The bar's name for screen readers. */
+  name?: string;
 }) {
   return (
     <div
       class="sweep-bar"
       role="progressbar"
-      aria-label="Sweep progress"
+      aria-label={props.name ?? "Sweep progress"}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={props.percent}
@@ -1220,15 +1223,26 @@ function Busy(props: { status: Status; now: Date; onCancel: () => void }) {
                 <h1>Reviewing</h1>
                 <p class="sub">what is open · started {ago(r().started, props.now)}</p>
               </div>
+              <span class="pct" aria-hidden="true">
+                {reviewPercent(r(), props.now)}%
+              </span>
             </div>
+            <Bar
+              percent={reviewPercent(r(), props.now)}
+              targetEnd={100}
+              openEnded={r().open_ended}
+              ticks={[]}
+              label={r().step}
+              name="Review progress"
+            />
             <div class="group steps">
               <div class="step now">
                 <span class="spin" />
                 <span class="step-text">
-                  <span class="step-name">Checking each finding and its fix</span>
+                  <span class="step-name">{r().step}</span>
                   <span class="step-detail">The agent only reads; nothing changes.</span>
                 </span>
-                <span class="st">{since(r().started, props.now)}</span>
+                <span class="st">{since(r().step_started, props.now)}</span>
               </div>
             </div>
             <div class="busy-foot">
@@ -1671,11 +1685,7 @@ function Footer(props: {
         {props.overview?.agent ?? "no agent"} · {props.overview?.schedule ?? ""}
       </span>
       <span class="spacer" />
-      <Menu
-        onSettings={props.onSettings}
-        onReview={() => void invoke("review_now").catch((e: unknown) => props.onError(String(e)))}
-        onError={props.onError}
-      />
+      <Menu onSettings={props.onSettings} onError={props.onError} />
     </footer>
   );
 }

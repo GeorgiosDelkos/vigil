@@ -4,12 +4,9 @@ import { Show, createSignal, onMount } from "solid-js";
 
 import { Icon } from "./icons.tsx";
 
-/** The settings button and its menu: Review what is open, Settings, Launch at login and Quit. */
-export function Menu(props: {
-  onSettings: () => void;
-  onReview: () => void;
-  onError: (error: string) => void;
-}) {
+/** The settings button and its menu: Settings, Launch at login and Quit. A review starts from
+ * the main view, where its progress shows (owner's request, 2026-12-14). */
+export function Menu(props: { onSettings: () => void; onError: (error: string) => void }) {
   const [login, setLogin] = createSignal(false);
   const [menu, setMenu] = createSignal(false);
   onMount(() => {
@@ -54,16 +51,6 @@ export function Menu(props: {
             }}
           >
             Settings…
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setMenu(false);
-              props.onReview();
-            }}
-          >
-            Review what is open
           </button>
           <label class="menuitem">
             <input id="login" type="checkbox" checked={login()} onChange={toggleLogin} />

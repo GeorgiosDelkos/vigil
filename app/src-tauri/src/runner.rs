@@ -30,6 +30,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use jiff::SignedDuration;
 use jiff::Timestamp;
 use tauri::AppHandle;
 use tauri::Emitter as _;
@@ -51,6 +52,7 @@ use vigil_core::LogTail;
 use vigil_core::Progress;
 use vigil_core::Report;
 use vigil_core::ReviewError;
+use vigil_core::ReviewProgress;
 use vigil_core::SweepError;
 use vigil_core::Targets;
 use vigil_core::alerts;
@@ -204,10 +206,21 @@ pub(crate) enum Status {
     },
     /// The agent is reviewing what is open, to plan what to fix (`vigil_core::review`).
     Reviewing {
-        /// When it started.
-        started: Timestamp,
+        /// Its current step, one line.
+        step: String,
+        /// How far it is, in thousandths ([`ReviewProgress::thousandths`]).
+        thousandths: usize,
+        /// Whether the current step has no known length ([`ReviewProgress::open_ended`]).
+        open_ended: bool,
+        /// How long the whole review is expected to take, which paces the bar while the agent
+        /// runs ([`vigil_core::expected_review_duration`]).
+        expected: SignedDuration,
         /// Whether the user cancelled it, and it is stopping.
         stopping: bool,
+        /// When it started.
+        started: Timestamp,
+        /// When the current step started.
+        step_started: Timestamp,
     },
     /// An approved plan is being applied: its dismissals, then one fix run per target.
     Applying {
@@ -497,17 +510,19 @@ fn start_sweep(
 pub(crate) fn start_review(app: &AppHandle) -> Result<(), &'static str> {
     let runner = app.state::<Runner>();
     let config = runner.config();
-    let cancel = runner.claim(Status::Reviewing {
-        started: Timestamp::now(),
-        stopping: false,
-    })?;
+    let expected = vigil_core::expected_review_duration(runner.data_dir());
+    let cancel = runner.claim(reviewing(Timestamp::now(), expected))?;
     changed(app);
     let app = app.clone();
     thread::spawn(move || {
         let status = panic::catch_unwind(AssertUnwindSafe(|| {
             let runner = app.state::<Runner>();
             let config = config?;
-            match review(runner.data_dir(), &config, &mut |_| {}, &cancel) {
+            let mut progress = |p: ReviewProgress| {
+                advance_review(&mut runner.lock().status, p);
+                changed(&app);
+            };
+            match review(runner.data_dir(), &config, &mut progress, &cancel) {
                 Ok(Some(plan)) => {
                     let fix = plan.with(Decision::Fix).count();
                     let dismiss = plan.with(Decision::Dismiss).count();
@@ -535,6 +550,37 @@ pub(crate) fn start_review(app: &AppHandle) -> Result<(), &'static str> {
         changed(&app);
     });
     Ok(())
+}
+
+/// The status of a review that starts at `now` and is `expected` to take that long.
+fn reviewing(now: Timestamp, expected: SignedDuration) -> Status {
+    Status::Reviewing {
+        step: "starting".to_owned(),
+        thousandths: 0,
+        open_ended: false,
+        expected,
+        stopping: false,
+        started: now,
+        step_started: now,
+    }
+}
+
+/// Moves a running review's status on by one progress event.
+fn advance_review(status: &mut Status, progress: ReviewProgress) {
+    let Status::Reviewing {
+        step,
+        thousandths,
+        open_ended,
+        step_started,
+        ..
+    } = status
+    else {
+        return;
+    };
+    *step = progress.to_string();
+    *thousandths = progress.thousandths();
+    *open_ended = progress.open_ended();
+    *step_started = Timestamp::now();
 }
 
 /// The status of a sweep of `pending` that starts at `now`.
@@ -1203,12 +1249,42 @@ mod tests {
     }
 
     #[test]
+    fn a_review_moves_on_by_its_steps_and_nothing_else_does() {
+        let expected = SignedDuration::from_secs(102);
+        let mut status = reviewing(Timestamp::UNIX_EPOCH, expected);
+        advance_review(&mut status, ReviewProgress::Listing);
+        advance_review(
+            &mut status,
+            ReviewProgress::Agent {
+                agent: vigil_core::AgentKind::Claude,
+                attempt: 1,
+                items: 25,
+            },
+        );
+        let Status::Reviewing {
+            step,
+            thousandths,
+            open_ended,
+            expected: kept,
+            step_started,
+            ..
+        } = &status
+        else {
+            panic!("still reviewing");
+        };
+        assert_eq!(step, "claude is reviewing 25 items");
+        assert_eq!((*thousandths, *open_ended, *kept), (50, true, expected));
+        assert!(*step_started > Timestamp::UNIX_EPOCH);
+
+        let mut idle = Status::Idle;
+        advance_review(&mut idle, ReviewProgress::Listing);
+        assert!(matches!(idle, Status::Idle));
+    }
+
+    #[test]
     fn a_review_or_a_plan_holds_the_runner_too() {
         let runner = nowhere();
-        let reviewing = Status::Reviewing {
-            started: Timestamp::UNIX_EPOCH,
-            stopping: false,
-        };
+        let reviewing = reviewing(Timestamp::UNIX_EPOCH, SignedDuration::from_secs(60));
         runner.claim(reviewing.clone()).unwrap();
         assert!(runner.status().is_busy());
         let sweep = sweeping(Vec::new(), Timestamp::UNIX_EPOCH);

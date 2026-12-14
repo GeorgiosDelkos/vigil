@@ -150,6 +150,7 @@ pub use crate::review::PlanItem;
 pub use crate::review::PlanTarget;
 pub use crate::review::ReviewError;
 pub use crate::review::ReviewProgress;
+pub use crate::review::expected_duration as expected_review_duration;
 pub use crate::review::review;
 pub use crate::settings::SaveSettingError;
 pub use crate::settings::Setting;
