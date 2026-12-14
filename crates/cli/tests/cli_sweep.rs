@@ -1962,7 +1962,10 @@ fn forget_who_judged(sandbox: &Sandbox) {
 #[test]
 fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
-    assert!(sandbox.sweep("issue").status.success());
+    // The repository alone: what the Mac's bundle holds can change between two sweeps on a
+    // busy machine, and then its agent runs, as it should.
+    let sweep = |mode: &str| sandbox.cli(mode, &["sweep", "--target", "github:o/r"]);
+    assert!(sweep("issue").status.success());
     let first = sandbox.newest_report_path("github-o--r");
     let first_sweep = first
         .parent()
@@ -1974,7 +1977,7 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     let key = sandbox.issue_key("github-o--r");
 
     // An agent that would fail: it is not run.
-    let out = sandbox.sweep("crash");
+    let out = sweep("crash");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let second = sandbox.newest_report("github-o--r");
     assert_eq!(second["reused"], first_sweep.to_str().unwrap(), "{second}");
@@ -1993,7 +1996,7 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     );
 
     // And again: the verdict reused is in this bundle too, still dated by the first sweep.
-    let out = sandbox.sweep("crash");
+    let out = sweep("crash");
     assert!(out.status.success(), "{}", text(&out.stderr));
     let third = sandbox.newest_report("github-o--r");
     assert_eq!(third["reused"], first_sweep.to_str().unwrap(), "{third}");
@@ -2006,7 +2009,7 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
         format!("{config}\n[models]\nclaude = \"other\"\n"),
     )
     .unwrap();
-    assert!(sandbox.sweep("ok").status.success());
+    assert!(sweep("ok").status.success());
     let fourth = sandbox.newest_report("github-o--r");
     assert!(fourth.get("reused").is_none(), "{fourth}");
     assert_eq!(fourth["changes"]["resolved"], serde_json::json!([key]));
@@ -2121,16 +2124,85 @@ fn review_plans_every_open_item_restricted_and_keeps_the_newest_plan() {
     assert_eq!(plan["items"][0]["decision"], "fix");
     assert_eq!(plan["items"][1]["decision"], "dismiss");
     assert_eq!(plan["items"][1]["findings"][0], keys[1].as_str());
+}
 
-    // A second review keeps only its own folder, and prints the plan as JSON when asked.
+#[test]
+fn a_review_asks_only_about_items_that_changed_since_the_last() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let keys = web_keys(&sandbox);
+    assert!(sandbox.cli("review", &["review"]).status.success());
+    let dirs = review_dirs(&sandbox);
+    let plan = json_file(&dirs[0].join("plan.json"));
+
+    // A second review of the same items keeps the decisions without asking the agent (one
+    // that would crash), keeps only its own folder, and prints the plan as JSON when asked.
     std::thread::sleep(Duration::from_millis(1100));
-    let out = sandbox.cli("review", &["review", "--json"]);
+    let before: u32 = sandbox.runs().trim().parse().unwrap();
+    let out = sandbox.cli("crash", &["review", "--json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before);
     let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(printed["summary"], "Fix 1, dismiss 1.");
+    assert_eq!(
+        printed["summary"],
+        "Nothing changed since the last review: all 2 items keep its decisions."
+    );
+    // It took no time, so it does not pace the next review's progress bar.
+    assert!(printed["finished"].is_null(), "{printed}");
+    assert_eq!(printed["items"][0]["decision"], "fix");
+    assert_eq!(printed["items"][1]["decision"], "dismiss");
+    assert_eq!(printed["items"][1]["reason"], plan["items"][1]["reason"]);
     let now = review_dirs(&sandbox);
     assert_eq!(now.len(), 1);
     assert_ne!(now[0], dirs[0]);
+
+    // An item that changed is asked about alone; the other keeps its decision.
+    let decided = now[0].join("decided.json");
+    let mut file = json_file(&decided);
+    file["items"][0]["input"]["severity"] = "low".into();
+    fs::write(&decided, file.to_string()).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = sandbox.cli("review-fix-every", &["review", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 1);
+    assert!(
+        text(&out.stderr).contains("claude is reviewing 1 item\n"),
+        "{}",
+        text(&out.stderr)
+    );
+    let asked = json_file(&review_dirs(&sandbox)[0].join("bundle/items.json"));
+    assert_eq!(asked.as_array().unwrap().len(), 1, "{asked}");
+    assert_eq!(asked[0]["key"], keys[0].as_str());
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        printed["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("1 unchanged items keep the last review's decisions."),
+        "{printed}"
+    );
+    assert_eq!(printed["items"][1]["decision"], "dismiss", "{printed}");
+
+    // Decisions that cannot be read keep nothing: the agent is asked about every item.
+    fs::write(review_dirs(&sandbox)[0].join("decided.json"), "{").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = sandbox.cli("review-fix-every", &["review"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 2);
+    let asked = json_file(&review_dirs(&sandbox)[0].join("bundle/items.json"));
+    assert_eq!(asked.as_array().unwrap().len(), 2, "{asked}");
+
+    // Another model is another reviewer: nothing is reused, and the agent is asked.
+    let config = sandbox.path().join("data/config.toml");
+    let text_now = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{text_now}\n[models]\nclaude = \"other\"\n"),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!sandbox.cli("crash", &["review"]).status.success());
+    assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before + 3);
 }
 
 #[test]
