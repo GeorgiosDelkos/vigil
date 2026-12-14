@@ -235,9 +235,13 @@ pub(crate) fn create(app: &AppHandle) -> tauri::Result<()> {
     let bar = bar(app);
     let quit = MenuItem::with_id(app, QUIT_ID, "Quit Vigil", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&quit])?;
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon(look.image(bar))
-        .icon_as_template(look.template())
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    let builder = if look.template() {
+        builder.icon_templated(look.image(bar))
+    } else {
+        builder.icon(look.image(bar))
+    };
+    builder
         .tooltip(look.tooltip())
         // Tauri opens a tray menu on a left click by default; a left click toggles the
         // popover instead, so the menu opens on a right click only.
@@ -272,9 +276,13 @@ pub(crate) fn refresh(app: &AppHandle) {
     };
     let look = look(app);
     // Best effort: a stale icon is corrected by the next change.
-    // One call for both, as tauri's `TrayIcon::set_icon_with_as_template` docs advise:
-    // `set_icon` then `set_icon_as_template` redraws twice, flashing the untinted pixels.
-    drop(tray.set_icon_with_as_template(Some(look.image(bar(app))), look.template()));
+    // One call sets the image and whether it is a template, so the icon is drawn once.
+    let image = Some(look.image(bar(app)));
+    drop(if look.template() {
+        tray.set_icon_templated(image)
+    } else {
+        tray.set_icon(image)
+    });
     drop(tray.set_tooltip(Some(look.tooltip())));
 }
 
