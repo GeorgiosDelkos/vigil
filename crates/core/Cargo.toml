@@ -10,7 +10,7 @@ publish = false
 # dependency it adds ships in the tray app, the CLI and every agent-run sweep.
 [dependencies]
 # std: date and timestamp parsing. serde: `Timestamp` fields in feed records and caches.
-jiff = { version = "0.2.39", default-features = false, features = ["serde", "std"] }
+jiff = { version = "1.1.0", default-features = false, features = ["serde", "std"] }
 # Only the `O_NOFOLLOW`, `O_NONBLOCK` and `ELOOP` constants, for opening files an agent wrote
 # (findings.json, the fix's result files, every agent log) without following a link or waiting
 # on a FIFO. Already in the tree through security-framework.
