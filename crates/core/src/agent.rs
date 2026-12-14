@@ -157,7 +157,7 @@ fn opencode_sweep_config(output: &str) -> String {
 /// The file in the bundle holding Gemini CLI's sweep policy, passed with `--admin-policy`.
 /// Inside the bundle, so it needs no other folder; Gemini CLI can edit bundle files, but it reads
 /// the policy once at start, and the app writes it again before each run.
-const GEMINI_POLICY: &str = "gemini-policy.toml";
+pub(crate) const GEMINI_POLICY: &str = "gemini-policy.toml";
 
 /// Gemini CLI's sweep policy: no shell, web, memory or MCP tools, no content search or
 /// multi-file read, and no tool call whose path argument names one of [`CREDENTIAL_PATHS`]. Its
