@@ -1,4 +1,4 @@
-//! End-to-end tests of `init`, `config` and `report`.
+//! End-to-end tests of `init`, `config`, `report` and `usage`.
 
 use std::fs;
 use std::path::Path;
@@ -169,4 +169,73 @@ fn report_before_init_says_to_run_init() {
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("run `vigil init` first"));
     assert!(!tmp.path().join("report.html").exists());
+}
+
+#[test]
+fn usage_sums_the_ledger_by_job_and_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run(tmp.path(), &["usage"]);
+    assert!(out.status.success());
+    assert!(text(&out.stdout).contains("Only Claude Code runs report"));
+
+    fs::create_dir_all(tmp.path().join("state")).unwrap();
+    let line = |job: &str| {
+        format!(
+            r#"{{"at":"2099-01-01T00:00:00Z","job":"{job}","target":"mac","agent":"claude","turns":3,"duration_ms":9,"error":false,"models":{{"m\u001b]52":{{"input":1,"output":20,"cache_read":300,"cache_write":4,"cost_usd":0.25}}}}}}"#
+        )
+    };
+    let ledger = format!(
+        "{}\n{}\n{}\nnot json\n",
+        line("sweep"),
+        line("sweep"),
+        line("review")
+    );
+    fs::write(tmp.path().join("state/usage.jsonl"), ledger).unwrap();
+
+    let out = run(tmp.path(), &["usage", "--days", "1"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        stdout.contains("last 1 days that reported usage: 3"),
+        "{stdout}"
+    );
+    let sweep = stdout.lines().find(|l| l.starts_with("sweep")).unwrap();
+    assert!(
+        sweep.contains("   2 ") && sweep.contains("$0.50"),
+        "{sweep}"
+    );
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    let total = stdout.lines().find(|l| l.starts_with("total")).unwrap();
+    let columns: Vec<&str> = total.split_whitespace().collect();
+    assert_eq!(
+        columns,
+        ["total", "3", "15", "900", "60", "$0.75"],
+        "input counts cache writes: {total}"
+    );
+    assert!(
+        stdout.contains("1 ledger lines could not be read."),
+        "{stdout}"
+    );
+    assert!(sweep.split_whitespace().any(|c| c == "10"), "{sweep}");
+
+    fs::write(
+        tmp.path().join("state/usage.jsonl"),
+        format!("{}\n", line("fix")),
+    )
+    .unwrap();
+    let out = run(tmp.path(), &["usage"]);
+    assert!(
+        !text(&out.stdout).contains("could not be read"),
+        "{}",
+        text(&out.stdout)
+    );
+    fs::write(
+        tmp.path().join("state/usage.jsonl"),
+        format!("{}\n{}\n{}\n", line("sweep"), line("sweep"), line("review")),
+    )
+    .unwrap();
+
+    let out = run(tmp.path(), &["usage", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["jobs"]["review"]["runs"], 1);
 }

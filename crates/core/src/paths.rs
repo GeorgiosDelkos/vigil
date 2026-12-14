@@ -287,6 +287,25 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Replaces the contents of `path`, a file an agent may have swapped, in place, only when it is
+/// a regular file: like [`open_regular`], the open refuses a link and does not block on a FIFO
+/// (opening one to write with no reader fails at once). Not atomic; for a file read only once
+/// its writer has ended, such as an agent's log.
+pub(crate) fn overwrite_regular(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
 /// At most `limit` bytes from the start of `path`, a file an agent wrote, opened with
 /// [`open_regular`].
 pub(crate) fn read_capped(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -334,6 +353,33 @@ pub(crate) fn release_fifo(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwrite_regular_replaces_a_file_and_refuses_a_link_or_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("agent.log");
+        fs::write(&file, "a long first text").unwrap();
+        overwrite_regular(&file, b"short").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"short");
+
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::write(&elsewhere, "kept").unwrap();
+        let link = tmp.path().join("link.log");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(overwrite_regular(&link, b"x").is_err());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+
+        let fifo = tmp.path().join("fifo.log");
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(
+            overwrite_regular(&fifo, b"x").is_err(),
+            "and it did not block"
+        );
+    }
 
     #[test]
     fn init_writes_default_config_once() {
