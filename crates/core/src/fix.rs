@@ -676,6 +676,7 @@ pub fn run_fix(
         data_dir,
         job: Job::Fix,
         target: &finding.target,
+        counted: None,
     };
     let ran = run_agent(&plan.setup, &dir, cancel, &ledger);
     progress(FixProgress::Recording);
@@ -823,8 +824,8 @@ fn run_agent(setup: &Setup, dir: &Path, cancel: &Cancel, ledger: &Ledger<'_>) ->
         .agent
         .run(&command, &dir.join(AGENT_LOG), cancel, ledger)
     {
-        Ok(status) => Ran {
-            exit_code: status.code(),
+        Ok(exited) => Ran {
+            exit_code: exited.status.code(),
             stopped: None,
         },
         Err(e @ (AgentError::Cancelled { .. } | AgentError::Watch { .. })) => Ran {
@@ -1182,6 +1183,7 @@ pub fn run_fix_all(
         data_dir,
         job: Job::FixAll,
         target: &plan.target,
+        counted: None,
     };
     let ran = run_agent(&plan.setup, &dir, cancel, &ledger);
     progress(FixProgress::Recording);
