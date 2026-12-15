@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -1434,10 +1435,12 @@ const READERS: usize = 6;
 #[derive(Debug)]
 struct Checker<'a> {
     cancel: &'a Cancel,
-    /// The signature of each file checked so far, by its path as the item gives it. A check
-    /// in progress holds its path's lock, so another item that runs the same file waits for
-    /// it instead of checking again.
-    checked: Mutex<HashMap<PathBuf, Arc<Mutex<Option<Signature>>>>>,
+    /// The signature of each file checked so far, by its path's exact bytes as the item gives
+    /// it. Not a `PathBuf`, whose equality ignores a trailing `/` and `.` parts: `helper/` is no
+    /// file where `helper` is one, and must not take its signature. A check in progress holds
+    /// its path's lock, so another item that runs the same file waits for it instead of
+    /// checking again.
+    checked: Mutex<HashMap<OsString, Arc<Mutex<Option<Signature>>>>>,
     /// How many checks ran, for the tests to see that a file was checked once.
     #[cfg(test)]
     runs: AtomicUsize,
@@ -1461,7 +1464,7 @@ impl<'a> Checker<'a> {
             self.checked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .entry(path.clone())
+                .entry(path.as_os_str().to_owned())
                 .or_default(),
         );
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2402,6 +2405,28 @@ TeamIdentifier=not set
         assert_eq!(read, expected);
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
         assert_eq!(checker.runs.load(Ordering::Relaxed), 1 + READERS);
+    }
+
+    #[test]
+    fn paths_that_compare_equal_but_name_other_files_are_checked_apart() {
+        // `Path` equality ignores a trailing `/` and `.` parts, but the file system does not:
+        // `helper/` is not the file `helper`. Missing paths, so that no `codesign` runs.
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("helper");
+        let spellings = [
+            helper.clone(),
+            PathBuf::from(format!("{}/", helper.display())),
+            tmp.path().join(".").join("helper"),
+        ];
+        let cancel = Cancel::new();
+        let checker = Checker::new(&cancel);
+        let mut failures = Vec::new();
+        for path in spellings.iter().chain(&spellings) {
+            let checked = checker.check(path.clone(), &mut failures);
+            assert_eq!(checked.path.as_os_str(), path.as_os_str());
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(checker.runs.load(Ordering::Relaxed), spellings.len());
     }
 
     #[test]
