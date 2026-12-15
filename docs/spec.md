@@ -1406,15 +1406,19 @@ A confirmed fix runs with full access, in its fix folder (flags checked 2026-11-
 
 A fix loads none of what it does not need and every turn would pay for (checked 2026-12-15):
 claude also gets `--strict-mcp-config --disable-slash-commands` and
-`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 ENABLE_CLAUDEAI_MCP_SERVERS=false` (no MCP server, claude.ai
-connector, skill, `CLAUDE.md` or auto memory; a trivial run went from 31.4k to 26.9k input
-tokens), grok `GROK_MEMORY=0` and `GROK_{CLAUDE,CURSOR}_{AGENTS,MCPS,RULES,SKILLS}_ENABLED=false`,
-and codex `--disable apps`. The user's settings still load: `--setting-sources ""`, which
-sweeps and reviews pass, would also drop the user's deny rules, sandbox and hooks, which still
-hold under `bypassPermissions`, so a fix keeps them; grok keeps its Claude Code and Cursor
-hooks for the same reason. Codex keeps its `config.toml` and command rules, gemini its
-extensions and opencode its plugins, as no flag leaves out only their MCP servers or
-instruction files.
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
+ENABLE_CLAUDEAI_MCP_SERVERS=false` (no MCP server, claude.ai connector, skill, `CLAUDE.md` or
+auto memory; a trivial run went from 31.4k to 26.9k input tokens), grok `GROK_MEMORY=0` and
+`GROK_{CLAUDE,CURSOR}_{AGENTS,MCPS,RULES,SKILLS}_ENABLED=false`, and codex `--disable apps`.
+For grok only the Claude Code and Cursor compatibility sources are off: its own skills and MCP
+servers under `~/.grok` and its native `AGENTS.md` still load, as it has no switch for them.
+The user's settings still load: `--setting-sources ""`, which sweeps and reviews pass, would
+also drop the user's deny rules, sandbox and hooks, which still hold under
+`bypassPermissions`, so a fix keeps them; grok keeps its Claude Code and Cursor hooks for the
+same reason. A fix thus runs the user's hooks without their MCP servers: a hook that requires
+an MCP call before an edit (a recall gate, say) blocks the fix. Codex keeps its `config.toml`
+and command rules, gemini its extensions and opencode its plugins, as no flag leaves out only
+their MCP servers or instruction files.
 
 Model (decided 2026-11-07, at the owner's request to choose provider and model): `[models]` in
 `config.toml` maps an agent to the model it runs with (`claude = "opus"`, `opencode =
