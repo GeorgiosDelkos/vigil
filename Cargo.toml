@@ -96,3 +96,12 @@ format_push_string = "allow"
 # it buys `# Panics: never` boilerplate. Misuse panics get a `# Panics` section by PAN-2,
 # checked in review.
 missing_panics_doc = "allow"
+
+# The shipped CLI and app. Thin LTO and one codegen unit let the optimizer work across crates,
+# and strip drops the symbol tables (a panic's backtrace then shows addresses, not names), at
+# the cost of a slower release build. Measured 2026-12-15 on arm64: the CLI went from 7.6 MB to
+# 5.1 MB and the app binary from 22.8 MB to 13.6 MB.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

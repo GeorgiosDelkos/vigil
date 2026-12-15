@@ -3,6 +3,7 @@
 use std::io::Read as _;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -64,6 +65,38 @@ impl Http {
         read(&shown, request.call())
     }
 
+    /// GETs `url` unless it is unchanged since the response `validators` came from: a 304
+    /// answers [`Conditional::NotModified`], a 2xx the body with its own validators.
+    pub(crate) fn get_conditional(
+        &self,
+        url: &str,
+        validators: &Validators,
+    ) -> Result<Conditional, FeedError> {
+        let mut request = self.agent.get(url);
+        if let Some(etag) = &validators.etag {
+            request = request.header("if-none-match", etag);
+        }
+        if let Some(last_modified) = &validators.last_modified {
+            request = request.header("if-modified-since", last_modified);
+        }
+        let response = request.call().map_err(|source| not_sent(url, source))?;
+        if response.status() == 304 {
+            return Ok(Conditional::NotModified);
+        }
+        let header = |name: &str| {
+            let value = response.headers().get(name)?.to_str().ok()?;
+            Some(value.to_owned())
+        };
+        let validators = Validators {
+            etag: header("etag"),
+            last_modified: header("last-modified"),
+        };
+        Ok(Conditional::Modified {
+            body: read_body(url, response)?,
+            validators,
+        })
+    }
+
     /// POSTs `body` as JSON to `url` and returns the response body.
     pub(crate) fn post_json(&self, url: &str, body: &impl Serialize) -> Result<String, FeedError> {
         let body = serde_json::to_string(body)
@@ -75,6 +108,26 @@ impl Http {
             .send(body);
         read(url, response)
     }
+}
+
+/// What a server said identifies a response's content, to ask later whether it changed: its
+/// `ETag` and `Last-Modified` headers, as sent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Validators {
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+}
+
+/// The answer to [`Http::get_conditional`].
+#[derive(Debug)]
+pub(crate) enum Conditional {
+    /// 304: the content is the one the validators came from.
+    NotModified,
+    /// The content, new or changed, and its validators.
+    Modified {
+        body: String,
+        validators: Validators,
+    },
 }
 
 /// Parses `text`, a response from `url`, as JSON.
@@ -92,10 +145,22 @@ fn read(
     url: &str,
     response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<String, FeedError> {
-    let mut response = response.map_err(|source| FeedError::Http {
+    read_body(url, response.map_err(|source| not_sent(url, source))?)
+}
+
+/// The error for a request to `url` that got no answer.
+fn not_sent(url: &str, source: ureq::Error) -> FeedError {
+    FeedError::Http {
         url: url.to_owned(),
         source: Box::new(source),
-    })?;
+    }
+}
+
+/// [`read`] for a response that arrived.
+fn read_body(
+    url: &str,
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<String, FeedError> {
     let status = response.status().as_u16();
     let reader = response.body_mut().with_config().reader();
     let body_err = |source| FeedError::Body {

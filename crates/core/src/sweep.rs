@@ -395,7 +395,15 @@ pub fn sweep(
 
     let feeds = Feeds::new(data_dir, nvd_access(&mut notes));
     let kev = match feeds.kev() {
-        Ok(kev) => Some(kev),
+        Ok(catalog) => {
+            if let Some(e) = &catalog.stale {
+                notes.push(format!(
+                    "CISA KEV catalog could not be asked again, so its cached copy was used: {}",
+                    error_chain(e)
+                ));
+            }
+            Some(catalog.kev)
+        }
         Err(e) => {
             notes.push(format!(
                 "CISA KEV catalog, so known_exploited is unknown and crowded OS packages keep \
