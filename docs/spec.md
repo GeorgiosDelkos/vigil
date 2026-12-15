@@ -1219,11 +1219,17 @@ Applying a plan (step 2, `apply`):
 
 In the app (step 3):
 
-- A scheduled sweep that got a verdict for every target is followed by a review, unless
-  `[schedule] review = false` (Settings > Schedule > Review). Sweep now and the sweep after a
-  plan are not, so nothing loops. A review is a busy state like a sweep (tray: sweeping icon,
-  "reviewing what is open") and can be cancelled, as it only reads. A plan with something to
-  fix or dismiss raises a notification: "A plan is ready: fix 3, dismiss 1".
+- A scheduled sweep that got a verdict for every target it took is followed by a review,
+  unless `[schedule] review = false` (Settings > Schedule > Review). Sweep now and the sweep
+  after a plan are not, so nothing loops. A review is a busy state like a sweep (tray: sweeping
+  icon, "reviewing what is open") and can be cancelled, as it only reads. A plan with something
+  to fix or dismiss raises a notification: "A plan is ready: fix 3, dismiss 1". Not when the
+  plan before it is still waiting, not applied, with exactly the same items to fix and to
+  dismiss (reasons and summary aside; decided 2026-12-15 after an efficiency audit): a review
+  that kept every decision writes the same plan after each scheduled sweep, and the user was
+  told of it once (`worth_notifying`). Accepted: a new advisory joining an item already
+  planned does not notify again, as the item's decision is unchanged; the sweep that found
+  it notified when it was critical or high.
 - Starting one by hand, and its progress, are in the main view (owner's request after using
   0.4.0, 2026-12-14; it was first a menu item). With items open and no plan waiting, the card
   under the vortex is "Review what is open": the number of items, and what the agent does. A
@@ -1244,8 +1250,17 @@ In the app (step 3):
   and Fix all do. An out-of-date plan has no button, only Review again.
 - Applying shows in the fixing view, one step per run ("dismissing 1 item", "fixing 2 on This
   Mac", "fixing <title>"), with no Cancel; its results show in the results view, every run's
-  rows together. Closing them sweeps the targets it fixed, so the fixes are confirmed without
-  replacing results the user is still reading.
+  rows together. Closing them sweeps the targets whose fix may have changed them in place, so
+  the fixes are confirmed without replacing results the user is still reading
+  (`Applied::to_sweep_again`, decided 2026-12-15 after an efficiency audit): this Mac and
+  servers whose run ended `fixed`, `partial` or `unknown`, or ended in an error that may have
+  come after the agent ran (`state/fixes.jsonl` not written, say), each once, in one sweep.
+  Not a repository, whose fixes open pull requests and leave its default branch as it was
+  until one is merged (the schedule sweeps it then); not a run that reported `failed`, which
+  changed nothing, or one a check refused before its agent started (`FixError::nothing_ran`,
+  kept as `never_started` in `applied.json`). A plan with none of those sweeps nothing. A
+  target removed from the config before the results are closed is left out of that sweep;
+  the others are still swept.
 
 ### Marking a fix done by hand (decided 2026-12-14)
 
@@ -1790,9 +1805,18 @@ Built in step 9a (2026-11-06):
   descendant is the one thing that can outlive the app. A sweep folder holds a `.running`
   marker while its sweep runs; at the next start, and before every sweep, the unfinished
   target folders of a sweep that never ended are removed.
-- The schedule is checked every minute (`Schedule::due` against the newest sweep folder's
-  start, failed ones included, so a failing sweep is not retried at once); a Mac that wakes
-  after a missed sweep runs it within a minute.
+- The schedule is checked every minute and kept per target (decided 2026-12-15 after an
+  audit: a sweep of one target, `vigil sweep --target mac` or the sweep after a plan, used to
+  postpone every other target's by up to a full interval). A target is due when its own last
+  sweep is a full interval old (`Schedule::due` against `last_swept`: the start of the newest
+  sweep folder holding its folder, failed ones included, so a failing sweep is not retried at
+  once); one never swept, such as a newly added server, is due at once. Once one is due, the
+  scheduled sweep takes it and every other target whose last sweep is at least half an
+  interval old (`Schedule::due_targets`), in sweep order, in one sweep folder under one lock
+  (`Targets::Among`), so sweeps from the CLI and the app still share one schedule. The half
+  interval brings a target swept out of step back with the others within an interval;
+  without it, each one-target sweep would leave a second sweep, and a second review, in every
+  interval for good. A Mac that wakes after a missed sweep runs it within a minute.
 - A sweep that finds new, open, critical or high findings or issues raises one notification
   listing up to three of them (`alerts`; on a target's first sweep with a verdict every such
   one is new, and when its last report cannot be read none is, so nothing is notified twice).
@@ -1808,10 +1832,14 @@ Built in step 9a (2026-11-06):
 - CI: `app.yml` builds the UI and then lints and tests the app crate in the release
   configuration (`--features custom-protocol`, which embeds the built UI); it is not a
   default workspace member, and cargo-mutants skips it. Its decisions live in the core
-  (`Schedule::due`, `alerts`, `last_sweep_started`), where they are mutation-tested.
-- The schedule also counts when the app last started a sweep, so one that fails before it
-  writes its folder (no agent chosen, a CLI sweep running) is not retried every minute; a
-  sweep that panics leaves a failed status, not a stuck "sweeping".
+  (`Schedule::due`, `Schedule::due_targets`, `alerts`, `last_swept`,
+  `Applied::to_sweep_again`, `FixError::nothing_ran`, `worth_notifying`), where they are
+  mutation-tested.
+- The schedule also counts when the app last started a sweep of each target, so one that
+  fails before it writes the target's folder (no agent chosen, a CLI sweep running, a cancel)
+  is not retried every minute; that is kept in memory, so after a restart such a target is
+  tried once more at once. A sweep that panics leaves a failed status, not a stuck
+  "sweeping".
 - Run it: `cargo tauri dev` from `app/src-tauri` (starts the UI dev server), or `cargo tauri
   build` for `Vigil.app`.
 

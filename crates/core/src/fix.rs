@@ -1899,6 +1899,46 @@ pub enum FixError {
     },
 }
 
+impl FixError {
+    /// Whether it is known that nothing ran: the fix was refused by a check before its agent
+    /// started (a stale or changed item, another sweep or fix holding the lock, no agent). The
+    /// other errors can come after the agent ran (its log, `state/fixes.jsonl`, the folder), so
+    /// the target may have changed.
+    pub fn nothing_ran(&self) -> bool {
+        match self {
+            Self::Stale { .. }
+            | Self::Changed { .. }
+            | Self::Dismissed { .. }
+            | Self::Malformed { .. }
+            | Self::Manual { .. }
+            | Self::NoRelease { .. }
+            | Self::Item { .. }
+            | Self::ListChanged { .. }
+            | Self::NotATarget { .. }
+            | Self::FixAllRepository { .. }
+            | Self::NothingToFixAll { .. }
+            | Self::NotInFixAll { .. }
+            | Self::UnknownTarget { .. }
+            | Self::OtherRepository { .. }
+            | Self::NoAccess { .. }
+            | Self::RepoUnread { .. } => true,
+            Self::Sweep(e) => matches!(
+                e,
+                SweepError::Busy { .. }
+                    | SweepError::NoAgent
+                    | SweepError::AgentNotFound { .. }
+                    | SweepError::UnknownTarget { .. }
+                    | SweepError::DataDir(_)
+            ),
+            Self::Remove { .. }
+            | Self::Agent(_)
+            | Self::State(_)
+            | Self::Read { .. }
+            | Self::Write { .. } => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1910,6 +1950,18 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, toml).unwrap();
         Config::load(&path, Path::new("/home")).unwrap()
+    }
+
+    #[test]
+    fn only_a_check_before_the_agent_says_nothing_ran() {
+        assert!(FixError::NoAccess { prompt: "fix.md" }.nothing_ran());
+        assert!(FixError::Sweep(SweepError::NoAgent).nothing_ran());
+        assert!(!FixError::Sweep(SweepError::Cancelled).nothing_ran());
+        let write = FixError::Write {
+            path: PathBuf::from("/x"),
+            source: io::Error::other("full"),
+        };
+        assert!(!write.nothing_ran(), "it may have come after the agent ran");
     }
 
     #[test]

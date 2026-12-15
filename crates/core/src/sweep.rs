@@ -363,17 +363,12 @@ pub fn sweep(
     progress: &mut dyn FnMut(Progress<'_>),
     cancel: &Cancel,
 ) -> Result<Vec<Report>, SweepError> {
-    if let Targets::Only(only) = targets
-        && !configured_targets(config).iter().any(|(t, _)| t == only)
-    {
+    if let Some(unknown) = targets.unknown(&target_names(config)) {
         return Err(SweepError::UnknownTarget {
-            target: only.to_owned(),
+            target: unknown.to_owned(),
         });
     }
-    let wanted = |target: &str| match targets {
-        Targets::All => true,
-        Targets::Only(only) => only == target,
-    };
+    let wanted = |target: &str| targets.wants(target);
     let (agent, located) = locate_configured(config, AgentJob::Sweep)?;
     // Before anything is written or deleted: the inventory and agent logs are private, and
     // the folder is checked before the sweep deletes older sweeps in it.
@@ -509,6 +504,30 @@ pub enum Targets<'a> {
     All,
     /// One of them, by its report name: `mac`, `github:owner/name` or `server:name`.
     Only(&'a str),
+    /// Some of them, by report name, swept in one sweep folder under one lock, in the order a
+    /// sweep of every target takes them.
+    Among(&'a [String]),
+}
+
+impl<'a> Targets<'a> {
+    /// Whether the sweep covers `target`, by report name.
+    fn wants(self, target: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(only) => only == target,
+            Self::Among(among) => among.iter().any(|t| t == target),
+        }
+    }
+
+    /// The first target named that is not among `configured`, by report name.
+    fn unknown(self, configured: &[String]) -> Option<&'a str> {
+        let known = |target: &&str| configured.iter().any(|c| c == target);
+        match self {
+            Self::All => None,
+            Self::Only(only) => Some(only).filter(|t| !known(t)),
+            Self::Among(among) => among.iter().map(String::as_str).find(|t| !known(t)),
+        }
+    }
 }
 
 /// The report names of every configured target, in the order a sweep takes them: `mac`, then
@@ -2189,6 +2208,46 @@ mod tests {
         assert_eq!(
             target_names(&config),
             ["mac", "github:o/a", "github:o/b", "server:web"]
+        );
+    }
+
+    #[test]
+    fn a_sweep_of_some_targets_takes_those_and_refuses_one_not_configured() {
+        let configured = ["mac".to_owned(), "server:web".to_owned()];
+        let some = ["server:web".to_owned()];
+        assert!(Targets::All.wants("server:web"));
+        assert!(Targets::Only("mac").wants("mac"));
+        assert!(!Targets::Only("mac").wants("server:web"));
+        assert!(Targets::Among(&some).wants("server:web"));
+        assert!(!Targets::Among(&some).wants("mac"));
+        assert!(!Targets::Among(&[]).wants("mac"));
+
+        assert_eq!(Targets::All.unknown(&configured), None);
+        assert_eq!(Targets::Only("mac").unknown(&configured), None);
+        assert_eq!(
+            Targets::Only("server:db").unknown(&configured),
+            Some("server:db")
+        );
+        assert_eq!(Targets::Among(&configured).unknown(&configured), None);
+        let with_gone = ["mac".to_owned(), "server:db".to_owned()];
+        assert_eq!(
+            Targets::Among(&with_gone).unknown(&configured),
+            Some("server:db")
+        );
+
+        // Refused before anything runs: no agent is configured here.
+        let tmp = tempfile::tempdir().unwrap();
+        let err = sweep(
+            &DataDir::new(tmp.path()),
+            &Config::default_for_tests(),
+            Targets::Among(&with_gone),
+            &mut |_| {},
+            &Cancel::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, SweepError::UnknownTarget { target } if target == "server:db"),
+            "{err}"
         );
     }
     use crate::feeds::Endpoints;
