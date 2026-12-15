@@ -24,6 +24,7 @@ use crate::config::Config;
 use crate::config::DEFAULT_CONFIG;
 use crate::config::LoadConfigError;
 use crate::config::expand_home;
+use crate::paths;
 use crate::paths::DataDir;
 
 /// One change to the config.
@@ -337,25 +338,15 @@ fn servers(doc: &mut DocumentMut) -> Result<&mut ArrayOfTables, NotEditable> {
         .ok_or(("servers", Shape::Tables))
 }
 
-/// Takes the exclusive lock that keeps saves apart, creating the config's folder first.
+/// Takes the exclusive lock that keeps saves apart, creating the config's folder first. Any
+/// failure names the lock file, even one to make the folder.
 fn lock(path: &Path) -> Result<fs::File, SaveSettingError> {
     let dir = path.parent().expect("the config file has a folder");
-    let lock_path = dir.join(".config.toml.lock");
-    let lock_err = |source| SaveSettingError::Write {
-        path: lock_path.clone(),
+    let name = ".config.toml.lock";
+    paths::hold_lock(dir, name).map_err(|(_, source)| SaveSettingError::Write {
+        path: dir.join(name),
         source,
-    };
-    fs::create_dir_all(dir).map_err(lock_err)?;
-    // Not truncated: the file only carries the lock, and truncating would empty whatever a
-    // link planted under its name points to.
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(lock_err)?;
-    file.lock().map_err(lock_err)?;
-    Ok(file)
+    })
 }
 
 /// Writes `text` to a temporary name with the file's permissions, syncs it, renames it over

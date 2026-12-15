@@ -66,6 +66,10 @@ case "$CLAUDE_FAKE_MODE:$n" in
   retry:1) echo '{"findings": [], "issues": [], "bogus": 1}' > findings.json ;;
   retry:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   bad:*) echo 'not json' > findings.json ;;
+  twice:1) echo 'first answer' > findings.json ;;
+  twice:*) echo 'second answer' > findings.json ;;
+  link-crash:1) ln -s /etc/hosts findings.json; exit 3 ;;
+  link-crash:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   silent:*) ;;
   partial:*) echo '{"outcome": "partial", "summary": "half"}' > result.json ;;
   fix:*)
@@ -613,6 +617,36 @@ fn rejected_findings_are_retried_once_with_the_problems() {
         rejected.contains("bogus"),
         "the first answer is kept: {rejected}"
     );
+}
+
+#[test]
+fn an_unreadable_answer_is_retried_even_after_a_failed_exit() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n");
+    let out = sandbox.sweep("link-crash");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim(), "2");
+    let log = fs::read_to_string(sandbox.sweep_dir().join("agent-2.log")).unwrap();
+    assert!(
+        log.contains("could not be read and was moved to findings.rejected.json"),
+        "{log}"
+    );
+}
+
+#[test]
+fn twice_rejected_findings_keep_both_answers() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n");
+    let out = sandbox.sweep("twice");
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("rejected twice"),
+        "{}",
+        text(&out.stderr)
+    );
+    let bundle = sandbox.sweep_dir().join("bundle");
+    let first = fs::read_to_string(bundle.join("findings.rejected.json")).unwrap();
+    assert_eq!(first.trim(), "first answer");
+    let second = fs::read_to_string(bundle.join("findings.json")).unwrap();
+    assert_eq!(second.trim(), "second answer");
 }
 
 #[test]

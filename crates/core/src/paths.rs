@@ -306,6 +306,46 @@ pub(crate) fn overwrite_regular(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+/// Opens the lock file `name` in the folder `dir`, creating both, for the caller to lock.
+/// Returns it and its path. Not truncated: the file only carries the lock, and truncating would
+/// empty whatever a link planted under its name points to. Never deleted either: a holder that
+/// deleted it could let the next one lock a new file of the same name while a third still holds
+/// the old one. The system releases a lock when the file closes.
+///
+/// # Errors
+///
+/// Fails with the path that could not be made, the folder or the file, and why.
+pub(crate) fn open_lock(
+    dir: &Path,
+    name: &str,
+) -> Result<(fs::File, PathBuf), (PathBuf, io::Error)> {
+    fs::create_dir_all(dir).map_err(|e| (dir.to_owned(), e))?;
+    let path = dir.join(name);
+    match fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => Ok((file, path)),
+        Err(e) => Err((path, e)),
+    }
+}
+
+/// Opens the lock file `name` in `dir` as [`open_lock`] does and waits until it holds the
+/// lock, which lasts until the returned file closes.
+///
+/// # Errors
+///
+/// Fails as [`open_lock`] does, or with the file's path when it cannot be locked.
+pub(crate) fn hold_lock(dir: &Path, name: &str) -> Result<fs::File, (PathBuf, io::Error)> {
+    let (file, path) = open_lock(dir, name)?;
+    match file.lock() {
+        Ok(()) => Ok(file),
+        Err(e) => Err((path, e)),
+    }
+}
+
 /// At most `limit` bytes from the start of `path`, a file an agent wrote, opened with
 /// [`open_regular`].
 pub(crate) fn read_capped(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
