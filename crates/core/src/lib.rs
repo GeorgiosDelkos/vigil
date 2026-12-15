@@ -179,6 +179,7 @@ pub use crate::sweep::Progress;
 pub use crate::sweep::Report;
 pub use crate::sweep::ReportFinding;
 pub use crate::sweep::ReportIssue;
+pub use crate::sweep::ReuseMiss;
 pub use crate::sweep::SweepError;
 pub use crate::sweep::SweepsLock;
 pub use crate::sweep::Targets;

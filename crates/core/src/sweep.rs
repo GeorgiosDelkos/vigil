@@ -92,11 +92,16 @@ use crate::server;
 use crate::text::error_chain;
 use crate::text::plain;
 use crate::text::plural;
+
+mod reuse_miss;
+
 use crate::unchecked;
 use crate::unchecked::OsvUnchecked;
 use crate::unchecked::Unchecked;
 use crate::usage::Job;
 use crate::usage::Ledger;
+use reuse_miss::MissReason;
+pub use reuse_miss::ReuseMiss;
 
 /// How often [`Lock::acquire`] tries, and how long it waits between tries. Arbitrary: 100 ms in
 /// all is far longer than starting a process takes, and nothing a user would notice.
@@ -262,6 +267,11 @@ pub struct Report {
     /// retention; the name dates the verdict. Written only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reused: Option<String>,
+    /// Why the target's last verdict was not reused, when it has one and the agent ran
+    /// instead, to measure what reuse per advisory group would save (spec, "Unchanged
+    /// bundles"). Written only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_miss: Option<ReuseMiss>,
     /// The target's folder: bundle, agent logs and this report.
     pub dir: PathBuf,
 }
@@ -286,6 +296,7 @@ impl Report {
             unchecked: Unchecked::default(),
             failure: None,
             reused: None,
+            reuse_miss: None,
             dir,
         }
     }
@@ -779,7 +790,7 @@ impl Shared<'_> {
         };
         let known = bundle::write(&dir.join("bundle"), &contents, self.sources.kev)?;
 
-        let (judged, reused) = self.verdict(
+        let (judged, reused, reuse_miss) = self.verdict(
             sweep_dir,
             (&collected.dir_name, &collected.target),
             &known,
@@ -848,29 +859,31 @@ impl Shared<'_> {
         report.unchecked = unchecked;
         report.failure = failure;
         report.reused = reused;
+        report.reuse_miss = reuse_miss;
         self.save(&dir, &mut report);
         Ok(report)
     }
 
     /// The verdict for the bundle of the target `target` in `<sweep_dir>/<dir_name>`: the last one when it can be reused
     /// (see [`Self::reuse`]), with the sweep where the agent gave it, else the agent's. A verdict
-    /// taken is recorded in [`JUDGED_BY`] for the next sweep.
+    /// taken is recorded in [`JUDGED_BY`] for the next sweep. Also why the last verdict was not
+    /// reused, when there is one.
     fn verdict(
         &self,
         sweep_dir: &Path,
         (dir_name, target): (&str, &str),
         known: &Known,
         progress: &mut dyn FnMut(Progress<'_>),
-    ) -> (Result<Verdict, String>, Option<String>) {
+    ) -> (Result<Verdict, String>, Option<String>, Option<ReuseMiss>) {
         let dir = sweep_dir.join(dir_name);
         let this_sweep = sweep_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
         let now = this_sweep.as_deref().and_then(lifecycle::folder_time);
-        let reusable = now.and_then(|now| self.reuse(&dir, dir_name, known, now));
-        let (judged, reused) = match reusable {
-            Some((verdict, judged_in)) => (Ok(verdict), Some(judged_in)),
-            None => (self.judge(&dir, target, known, progress), None),
+        let reusable = now.map_or(Err(None), |now| self.reuse(&dir, dir_name, known, now));
+        let (judged, reused, miss) = match reusable {
+            Ok((verdict, judged_in)) => (Ok(verdict), Some(judged_in), None),
+            Err(miss) => (self.judge(&dir, target, known, progress), None, miss),
         };
         if judged.is_ok()
             && let Some(sweep) = reused.clone().or(this_sweep)
@@ -880,7 +893,7 @@ impl Shared<'_> {
             // Best effort: without it the next sweep runs the agent.
             drop(fs::write(dir.join(JUDGED_BY), judged_by));
         }
-        (judged, reused)
+        (judged, reused, miss)
     }
 
     /// This sweep's agent and model, for a verdict the agent gave in the sweep folder `sweep`.
@@ -896,34 +909,52 @@ impl Shared<'_> {
     /// The verdict of the target's last sweep with one, and the sweep folder where the agent
     /// gave it, when that bundle is this one byte for byte, the same agent and model judged
     /// it, and the agent gave it within [`MAX_REUSE_AGE`] of `now`, this sweep's start: the
-    /// agent would read exactly what it read then. `None` whenever anything differs, is too old
-    /// or cannot be read, and then the agent runs. The verdict is validated again, as an agent's
-    /// would be, and written into this bundle, so the next unchanged sweep finds it here.
+    /// agent would read exactly what it read then. Else why not, when the target has a last
+    /// verdict: anything that differs, is too old or cannot be read runs the agent. The verdict
+    /// is validated again, as an agent's would be, and written into this bundle, so the next
+    /// unchanged sweep finds it here.
     fn reuse(
         &self,
         dir: &Path,
         dir_name: &str,
         known: &Known,
         now: Timestamp,
-    ) -> Option<(Verdict, String)> {
+    ) -> Result<(Verdict, String), Option<ReuseMiss>> {
         let sweeps = self.data_dir.sweeps_dir();
-        let (report, _) = lifecycle::newest_verdict(&sweeps, dir_name).ok()??;
-        let last = report.parent()?;
-        let judged_by: JudgedBy =
-            serde_json::from_slice(&paths::read_capped(&last.join(JUDGED_BY), 4096).ok()?).ok()?;
+        let Ok(Some((report, _))) = lifecycle::newest_verdict(&sweeps, dir_name) else {
+            return Err(None);
+        };
+        let last = report.parent().ok_or(None)?;
+        let miss = |reason| Some(ReuseMiss::new(reason));
+        let judged_by = paths::read_capped(&last.join(JUDGED_BY), 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<JudgedBy>(&bytes).ok());
         // The sweep where the agent gave the verdict is carried through every reuse, so this is
         // the age of the agent's judgement, not of the last copy.
-        let judged = lifecycle::folder_time(&judged_by.sweep)?;
-        if judged_by != self.judged_by(judged_by.sweep.clone())
-            || !within(judged, now, MAX_REUSE_AGE)
-            || !same_bundle(&last.join("bundle"), &dir.join("bundle"))
-        {
-            return None;
+        let Some((judged_by, judged)) =
+            judged_by.and_then(|j| lifecycle::folder_time(&j.sweep).map(|at| (j, at)))
+        else {
+            return Err(miss(MissReason::NoEarlierVerdict));
+        };
+        if judged_by != self.judged_by(judged_by.sweep.clone()) {
+            return Err(miss(MissReason::DifferentAgentOrModelOrEffort));
         }
-        let text = findings::read(&last.join("bundle").join("findings.json")).ok()?;
-        let verdict = findings::validate(&text, known).ok()?;
-        fs::write(dir.join("bundle").join("findings.json"), &text).ok()?;
-        Some((verdict, judged_by.sweep))
+        if !within(judged, now, MAX_REUSE_AGE) {
+            return Err(miss(MissReason::TooOld));
+        }
+        let (last_bundle, bundle) = (last.join("bundle"), dir.join("bundle"));
+        if !same_bundle(&last_bundle, &bundle) {
+            return Err(Some(ReuseMiss::compare(&last_bundle, &bundle)));
+        }
+        let verdict = findings::read(&last_bundle.join("findings.json"))
+            .ok()
+            .and_then(|text| {
+                let verdict = findings::validate(&text, known).ok()?;
+                fs::write(bundle.join("findings.json"), &text).ok()?;
+                Some(verdict)
+            })
+            .ok_or_else(|| miss(MissReason::EarlierVerdictUnusable))?;
+        Ok((verdict, judged_by.sweep))
     }
 
     /// The findings and issues of the target's newest readable report with a verdict that this
@@ -1159,26 +1190,7 @@ const AGENT_FILES: [&str; 3] = ["findings.json", "findings.rejected.json", GEMIN
 /// [`AGENT_FILES`], with the same bytes. Anything that is not a regular file or a folder in
 /// either (a link, or a FIFO an agent could leave) makes them differ, and is not opened.
 fn same_bundle(last: &Path, new: &Path) -> bool {
-    fn files(root: &Path) -> Option<BTreeMap<PathBuf, u64>> {
-        let mut found = BTreeMap::new();
-        let mut folders = vec![PathBuf::new()];
-        while let Some(folder) = folders.pop() {
-            for entry in fs::read_dir(root.join(&folder)).ok()? {
-                let entry = entry.ok()?;
-                let relative = folder.join(entry.file_name());
-                let meta = entry.metadata().ok()?;
-                if meta.is_dir() {
-                    folders.push(relative);
-                } else if meta.is_file() {
-                    found.insert(relative, meta.len());
-                } else {
-                    return None;
-                }
-            }
-        }
-        Some(found)
-    }
-    let (Some(mut last_files), Some(new_files)) = (files(last), files(new)) else {
+    let (Some(mut last_files), Some(new_files)) = (bundle_files(last), bundle_files(new)) else {
         return false;
     };
     for name in AGENT_FILES {
@@ -1189,6 +1201,28 @@ fn same_bundle(last: &Path, new: &Path) -> bool {
             let read = |root: &Path| paths::read_capped(&root.join(file), len + 1).ok();
             matches!((read(last), read(new)), (Some(a), Some(b)) if a == b)
         })
+}
+
+/// Every file under `root` by path relative to it, with its length; `None` when a folder cannot
+/// be read or holds anything that is not a regular file or a folder.
+fn bundle_files(root: &Path) -> Option<BTreeMap<PathBuf, u64>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(root.join(&folder)).ok()? {
+            let entry = entry.ok()?;
+            let relative = folder.join(entry.file_name());
+            let meta = entry.metadata().ok()?;
+            if meta.is_dir() {
+                folders.push(relative);
+            } else if meta.is_file() {
+                found.insert(relative, meta.len());
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(found)
 }
 
 /// The most problems the retry prompt lists. The prompt is one command-line argument, and macOS
@@ -1655,6 +1689,9 @@ pub fn report_markdown(report: &Report) -> String {
             "The agent was not run: what it would read has not changed, so its verdict from \
              the sweep {sweep} is used again.\n\n"
         ));
+    }
+    if let Some(miss) = &report.reuse_miss {
+        out.push_str(&miss.markdown());
     }
     out.push_str(&headline(report));
     if let Some(changes) = &report.changes {
@@ -2664,6 +2701,7 @@ mod tests {
             unchecked: Unchecked::default(),
             failure: None,
             reused: None,
+            reuse_miss: None,
             dir: PathBuf::from("/tmp/s"),
         }
     }
@@ -3403,10 +3441,17 @@ mod tests {
         );
     }
 
-    /// Sweeps of one unchanged Mac: a verdict is reused only within a week of the sweep where
-    /// the agent gave it, however many sweeps reused it since.
-    #[test]
-    fn a_verdict_is_reused_for_a_week_from_when_the_agent_gave_it() {
+    /// Runs `steps` on sweeps of one unchanged Mac, given a sweep in the folder named (which
+    /// returns the report's `reused`), the count of agent runs so far, and the report's
+    /// `reuse_miss` in the folder named.
+    fn mac_sweeps(
+        steps: impl FnOnce(
+            &dyn Fn(&str) -> Option<String>,
+            &dyn Fn() -> usize,
+            &dyn Fn(&str) -> Value,
+            &DataDir,
+        ),
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(tmp.path().join("data"));
         let server = feeds_server();
@@ -3469,40 +3514,118 @@ mod tests {
                 .count()
         };
 
-        assert_eq!(sweep("20261105T100000Z"), None);
-        assert_eq!(agent_runs(), 1);
-        // Reused, and reused again, each copy dated by the sweep where the agent judged.
-        assert_eq!(
-            sweep("20261108T100000Z").as_deref(),
-            Some("20261105T100000Z")
-        );
-        assert_eq!(
-            sweep("20261112T095959Z").as_deref(),
-            Some("20261105T100000Z")
-        );
-        assert_eq!(agent_runs(), 1);
-        // A week after the agent judged, it judges again, though the last copy is a second old.
-        assert_eq!(sweep("20261112T100000Z"), None);
-        assert_eq!(agent_runs(), 2);
-        assert_eq!(
-            sweep("20261112T100001Z").as_deref(),
-            Some("20261112T100000Z")
-        );
-        assert_eq!(agent_runs(), 2);
+        let miss = |stamp: &str| {
+            let report = data_dir.sweeps_dir().join(stamp).join("mac/report.json");
+            let report: Value = serde_json::from_str(&fs::read_to_string(report).unwrap()).unwrap();
+            report["reuse_miss"].clone()
+        };
 
-        // A record whose sweep is no sweep folder's name dates nothing: the agent runs.
-        let judged = data_dir
-            .sweeps_dir()
-            .join("20261112T100001Z/mac")
-            .join(JUDGED_BY);
-        let text = fs::read_to_string(&judged).unwrap();
-        fs::write(&judged, text.replace("20261112T100000Z", "elsewhere")).unwrap();
-        assert_eq!(sweep("20261112T100002Z"), None);
-        assert_eq!(agent_runs(), 3);
+        steps(&sweep, &agent_runs, &miss, &data_dir);
+    }
 
-        // Nor does a sweep folder of its own that is not named by its time.
-        assert_eq!(sweep("unnamed"), None);
-        assert_eq!(agent_runs(), 4);
+    /// Sweeps of one unchanged Mac: a verdict is reused only within a week of the sweep where
+    /// the agent gave it, however many sweeps reused it since.
+    #[test]
+    fn a_verdict_is_reused_for_a_week_from_when_the_agent_gave_it() {
+        mac_sweeps(|sweep, agent_runs, miss, data_dir| {
+            assert_eq!(sweep("20261105T100000Z"), None);
+            assert_eq!(agent_runs(), 1);
+            assert_eq!(
+                miss("20261105T100000Z"),
+                Value::Null,
+                "no earlier verdict to miss"
+            );
+            // Reused, and reused again, each copy dated by the sweep where the agent judged.
+            assert_eq!(
+                sweep("20261108T100000Z").as_deref(),
+                Some("20261105T100000Z")
+            );
+            assert_eq!(
+                sweep("20261112T095959Z").as_deref(),
+                Some("20261105T100000Z")
+            );
+            assert_eq!(agent_runs(), 1);
+            // A week after the agent judged, it judges again, though the last copy is a second old.
+            assert_eq!(sweep("20261112T100000Z"), None);
+            assert_eq!(agent_runs(), 2);
+            assert_eq!(miss("20261112T100000Z"), json!({"reason": "too_old"}));
+            assert_eq!(
+                sweep("20261112T100001Z").as_deref(),
+                Some("20261112T100000Z")
+            );
+            assert_eq!(agent_runs(), 2);
+
+            // A record whose sweep is no sweep folder's name dates nothing: the agent runs.
+            let judged = data_dir
+                .sweeps_dir()
+                .join("20261112T100001Z/mac")
+                .join(JUDGED_BY);
+            let text = fs::read_to_string(&judged).unwrap();
+            fs::write(&judged, text.replace("20261112T100000Z", "elsewhere")).unwrap();
+            assert_eq!(sweep("20261112T100002Z"), None);
+            assert_eq!(agent_runs(), 3);
+            assert_eq!(
+                miss("20261112T100002Z"),
+                json!({"reason": "no_earlier_verdict"})
+            );
+
+            // Nor does a sweep folder of its own that is not named by its time.
+            assert_eq!(sweep("unnamed"), None);
+            assert_eq!(agent_runs(), 4);
+            assert_eq!(miss("unnamed"), Value::Null, "no reuse was tried");
+        });
+    }
+
+    /// A sweep that cannot reuse the last verdict says why in its report.
+    #[test]
+    fn a_missed_reuse_says_why() {
+        mac_sweeps(|sweep, agent_runs, miss, data_dir| {
+            assert_eq!(sweep("20261112T100002Z"), None);
+            // A file the new bundle lacks.
+            let last = data_dir.sweeps_dir().join("20261112T100002Z/mac");
+            fs::write(last.join("bundle/mac-extra"), "x").unwrap();
+            assert_eq!(sweep("20261112T100003Z"), None);
+            let bundle_changed = json!({
+                "reason": "bundle_changed",
+                "context_changed": ["mac-extra"],
+                "context_changed_count": 1,
+                "inventory_changed": false,
+                "groups": {"total": 0, "changed": 0, "advisories": 0, "advisories_changed": 0}
+            });
+            assert_eq!(miss("20261112T100003Z"), bundle_changed);
+            let text =
+                fs::read_to_string(data_dir.sweeps_dir().join("20261112T100003Z/mac/report.md"))
+                    .unwrap();
+            assert!(
+                text.contains("The last verdict was not reused: the bundle changed;"),
+                "{text}"
+            );
+
+            // Another agent.
+            let judged = data_dir
+                .sweeps_dir()
+                .join("20261112T100003Z/mac")
+                .join(JUDGED_BY);
+            let text = fs::read_to_string(&judged).unwrap();
+            fs::write(&judged, text.replace("Claude Code", "Codex")).unwrap();
+            assert_eq!(sweep("20261112T100004Z"), None);
+            assert_eq!(
+                miss("20261112T100004Z"),
+                json!({"reason": "different_agent_or_model_or_effort"})
+            );
+
+            // A verdict that no longer validates.
+            let findings = data_dir
+                .sweeps_dir()
+                .join("20261112T100004Z/mac/bundle/findings.json");
+            fs::write(findings, "{}").unwrap();
+            assert_eq!(sweep("20261112T100005Z"), None);
+            assert_eq!(
+                miss("20261112T100005Z"),
+                json!({"reason": "earlier_verdict_unusable"})
+            );
+            assert_eq!(agent_runs(), 4);
+        });
     }
 
     #[test]
