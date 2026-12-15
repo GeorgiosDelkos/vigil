@@ -21,11 +21,12 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use jiff::SignedDuration;
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::age::MAX_REUSE_AGE;
+use crate::age::within;
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
 use crate::agent::GEMINI_POLICY;
@@ -848,7 +849,7 @@ impl Shared<'_> {
         let this_sweep = sweep_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
-        let now = this_sweep.as_deref().and_then(folder_time);
+        let now = this_sweep.as_deref().and_then(lifecycle::folder_time);
         let reusable = now.and_then(|now| self.reuse(&dir, dir_name, known, now));
         let (judged, reused) = match reusable {
             Some((verdict, judged_in)) => (Ok(verdict), Some(judged_in)),
@@ -894,9 +895,9 @@ impl Shared<'_> {
             serde_json::from_slice(&paths::read_capped(&last.join(JUDGED_BY), 4096).ok()?).ok()?;
         // The sweep where the agent gave the verdict is carried through every reuse, so this is
         // the age of the agent's judgement, not of the last copy.
-        let judged = folder_time(&judged_by.sweep)?;
+        let judged = lifecycle::folder_time(&judged_by.sweep)?;
         if judged_by != self.judged_by(judged_by.sweep.clone())
-            || !judged_recently(judged, now)
+            || !within(judged, now, MAX_REUSE_AGE)
             || !same_bundle(&last.join("bundle"), &dir.join("bundle"))
         {
             return None;
@@ -1116,31 +1117,6 @@ fn issue_key(target: &str, subject: &Subject, known: &Known) -> FindingKey {
 /// sweep where it did, which the next sweep compares before it reuses that verdict (see
 /// `Shared::reuse`).
 const JUDGED_BY: &str = "judged-by.json";
-
-/// How long after an agent judged a bundle, or a review agent decided an item, its answer may
-/// be reused for an unchanged one; after that the agent is asked again. Unchanged input does
-/// not mean an unchanged answer: the sweep agent may read files outside the bundle, and an
-/// agent CLI's defaults change with its version, which no record shows. A week is arbitrary:
-/// a daily sweep still runs the agent once a week per unchanged target, and no answer outlives
-/// a week of such changes.
-pub(crate) const MAX_REUSE_AGE: SignedDuration = SignedDuration::from_hours(24 * 7);
-
-/// Whether an answer an agent gave at `judged` may still be reused at `now` ([`MAX_REUSE_AGE`]).
-/// One given in the future (the clock moved back) may not.
-pub(crate) fn judged_recently(judged: Timestamp, now: Timestamp) -> bool {
-    let age = now.duration_since(judged);
-    age >= SignedDuration::ZERO && age < MAX_REUSE_AGE
-}
-
-/// The start second a sweep folder is named by (`20261106T101500Z`, or `-2` and so on after
-/// it, [`create_unique_dir`]); `None` for any other name.
-fn folder_time(name: &str) -> Option<Timestamp> {
-    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", name.get(..16)?)
-        .ok()?
-        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-        .ok()
-        .map(|z| z.timestamp())
-}
 
 /// What [`JUDGED_BY`] holds.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -2320,7 +2296,7 @@ mod tests {
             cached["checked"] = json!(checked.to_string());
             fs::write(&path, cached.to_string()).unwrap();
         };
-        age(Timestamp::now() - SignedDuration::from_hours(24 * 6));
+        age(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 6));
         *answer.lock().unwrap() = (503, "down".to_owned());
         let (found, notes) = notes_of(&fresh);
         assert!(found, "the cache stands in");
@@ -2334,7 +2310,16 @@ mod tests {
         age("2025-01-01T00:00:00Z".parse().unwrap());
         let (found, notes) = notes_of(&fresh);
         assert!(!found, "too old to stand in");
-        assert!(notes[0].contains("known_exploited is unknown"), "{notes:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "CISA KEV catalog, so known_exploited is unknown and crowded OS packages keep \
+                 every advisory: the cached copy from 2025-01-01 is more than a week old and was \
+                 not used: "
+            ),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains("503"), "the CISA error too: {notes:?}");
 
         let (found, notes) = notes_of(&feeds(&tmp.path().join("empty")));
         assert!(!found, "nothing cached");
@@ -3495,32 +3480,6 @@ mod tests {
         // Nor does a sweep folder of its own that is not named by its time.
         assert_eq!(sweep("unnamed"), None);
         assert_eq!(agent_runs(), 4);
-    }
-
-    #[test]
-    fn verdicts_are_reused_for_under_a_week_and_never_from_the_future() {
-        assert_eq!(MAX_REUSE_AGE, SignedDuration::from_hours(168));
-        let at = |name: &str| folder_time(name).unwrap();
-        let judged = at("20261105T100000Z");
-        assert!(judged_recently(judged, judged));
-        assert!(judged_recently(judged, at("20261112T095959Z")));
-        assert!(!judged_recently(judged, at("20261112T100000Z")));
-        assert!(!judged_recently(at("20261105T100001Z"), judged));
-        assert_eq!(
-            judged.to_string(),
-            "2026-11-05T10:00:00Z",
-            "a folder is named by its start second in UTC"
-        );
-        assert_eq!(at("20261105T100000Z-12"), judged);
-        for not_a_time in [
-            "",
-            "20261105T100000",
-            "20261105T1000Z",
-            "20261305T100000Z",
-            "x",
-        ] {
-            assert_eq!(folder_time(not_a_time), None, "{not_a_time}");
-        }
     }
 
     #[test]

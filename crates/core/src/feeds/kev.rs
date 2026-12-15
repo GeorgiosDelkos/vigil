@@ -14,6 +14,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::age::WEEK;
+use crate::age::within;
 use crate::feeds::FeedError;
 use crate::feeds::Feeds;
 use crate::feeds::KevCatalog;
@@ -55,10 +57,9 @@ const FRESH: SignedDuration = SignedDuration::from_hours(1);
 
 /// How long after CISA last served or confirmed the catalog it may stand in when CISA cannot be
 /// asked or its catalog is refused. Past this the catalog counts as not checked, as when nothing
-/// is cached, so a sweep is never all clear on a catalog weeks out of date. A week, as for NVD's
-/// stand-in cache (`nvd::STALE_LIMIT`): long enough to ride out an outage, short enough that
-/// the gap shows.
-const STALE_LIMIT: SignedDuration = SignedDuration::from_hours(24 * 7);
+/// is cached, so a sweep is never all clear on a catalog weeks out of date; as for NVD's
+/// stand-in cache.
+const STALE_LIMIT: SignedDuration = WEEK;
 
 /// The cache file: `<feeds dir>/kev/catalog.json`.
 const KIND: &str = "kev";
@@ -90,7 +91,7 @@ impl Cached {
 /// Returns the catalog, from the cache while it is fresh, else asking CISA whether it changed
 /// since it was cached. When asking fails, or CISA serves a catalog that fails the checks of
 /// [`parse`], a cached catalog checked within [`STALE_LIMIT`] is returned with the error as
-/// `stale`; an older one is not used, and the error is returned.
+/// `stale`; an older one is not used, and the error is returned as [`FeedError::TooOld`].
 ///
 /// The cache only saves requests, so it never costs the catalog: a cache that cannot be read is
 /// treated as absent, and one that cannot be written leaves the catalog CISA sent returned, with
@@ -136,7 +137,13 @@ pub(super) fn fetch(feeds: &Feeds) -> Result<KevCatalog, FeedError> {
         (Err(error), Some(cached)) if within(cached.checked, now, STALE_LIMIT) => {
             return Ok(cached.catalog(Some(error), None));
         }
-        (Err(error), _) => return Err(error),
+        (Err(error), Some(cached)) => {
+            return Err(FeedError::TooOld {
+                checked: cached.checked,
+                source: Box::new(error),
+            });
+        }
+        (Err(error), None) => return Err(error),
     };
     let write_error = feeds.cache.write(KIND, KEY, &current).err();
     Ok(current.catalog(None, write_error.or(read_error)))
@@ -146,13 +153,6 @@ pub(super) fn fetch(feeds: &Feeds) -> Result<KevCatalog, FeedError> {
 /// clock moved back) is not.
 fn is_fresh(checked: Timestamp, now: Timestamp) -> bool {
     within(checked, now, FRESH)
-}
-
-/// Whether `at` lies within `span` before `now`. A time in the future (the clock moved back) does
-/// not.
-fn within(at: Timestamp, now: Timestamp, span: SignedDuration) -> bool {
-    let age = now.duration_since(at);
-    age >= SignedDuration::ZERO && age < span
 }
 
 /// Parses and checks a catalog served from `url`: it must name its version, list at least
@@ -430,7 +430,11 @@ mod tests {
 
         *answer.lock().unwrap() = (503, None, "down".to_owned());
         assert!(
-            matches!(feeds.kev(), Err(FeedError::Status { status: 503, .. })),
+            matches!(
+                feeds.kev(),
+                Err(FeedError::TooOld { source, .. })
+                    if matches!(*source, FeedError::Status { status: 503, .. })
+            ),
             "a week-old catalog counts as not checked"
         );
 
@@ -440,7 +444,11 @@ mod tests {
             json!({"catalogVersion": "1", "vulnerabilities": []}).to_string(),
         );
         assert!(
-            matches!(feeds.kev(), Err(FeedError::Unexpected { .. })),
+            matches!(
+                feeds.kev(),
+                Err(FeedError::TooOld { source, .. })
+                    if matches!(*source, FeedError::Unexpected { .. })
+            ),
             "nor when the catalog is refused"
         );
 
@@ -451,23 +459,6 @@ mod tests {
             "the old cache still answers a 304: CISA confirmed it"
         );
         assert!(confirmed.stale.is_none());
-    }
-
-    #[test]
-    fn the_stand_in_limit_is_a_week_and_never_starts_in_the_future() {
-        assert_eq!(STALE_LIMIT, SignedDuration::from_hours(168));
-        let now = Timestamp::now();
-        assert!(within(
-            now - STALE_LIMIT + SignedDuration::from_secs(1),
-            now,
-            STALE_LIMIT
-        ));
-        assert!(!within(now - STALE_LIMIT, now, STALE_LIMIT));
-        assert!(!within(
-            now + SignedDuration::from_secs(1),
-            now,
-            STALE_LIMIT
-        ));
     }
 
     #[test]

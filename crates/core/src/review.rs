@@ -29,6 +29,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::age::MAX_REUSE_AGE;
+use crate::age::within;
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
 use crate::agent::Located;
@@ -391,7 +393,7 @@ struct DecidedItem {
 /// The last review's decisions that still hold: those of the newest review with a plan, when
 /// it ran the same prompt with the same agent and model, for each open item whose input is the
 /// same as when its decision was made, and whose decision the agent made within
-/// [`sweep::MAX_REUSE_AGE`] of `now`, this review's start. An item with a fix reported is asked
+/// [`MAX_REUSE_AGE`] of `now`, this review's start. An item with a fix reported is asked
 /// about again: its entry does not show that fix. Anything that cannot be read reuses nothing.
 fn reusable(
     data_dir: &DataDir,
@@ -429,7 +431,7 @@ fn reusable(
                 .iter()
                 .find(|d| d.key == key && d.input == input)?;
             let decided_at = earlier.decided_at.unwrap_or(last_reviewed);
-            sweep::judged_recently(decided_at, now)
+            within(decided_at, now, MAX_REUSE_AGE)
                 .then(|| (key, (earlier.decision, earlier.reason.clone(), decided_at)))
         })
         .collect()

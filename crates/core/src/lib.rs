@@ -8,6 +8,7 @@
 //!
 //! State lives in plain files under a [`DataDir`], configured by [`Config`].
 
+mod age;
 mod agent;
 mod apply;
 mod ask;
