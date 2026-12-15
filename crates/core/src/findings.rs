@@ -95,7 +95,7 @@ fn entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, Fi
 }
 
 /// The checked fixes of a `findings.json` by id, and the ids a finding or an issue used.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Fixes {
     by_id: BTreeMap<String, Fix>,
     used: BTreeSet<String>,
