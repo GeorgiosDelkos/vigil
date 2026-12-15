@@ -284,14 +284,15 @@ fn set_job(
         }
     }
     // A table left empty goes only when nothing of the user's goes with it: the agent's
-    // table unless comments are above it, the others only when they have no header.
+    // table unless comments are above it, the others only when they have no header, which
+    // is also where their comments would be.
     if own.is_empty() && !commented(own) {
         drop(one.remove(agent.binary()));
     }
-    if one.is_empty() && one.is_implicit() && !commented(one) {
+    if one.is_empty() && one.is_implicit() {
         drop(jobs.remove(job.name()));
     }
-    if jobs.is_empty() && jobs.is_implicit() && !commented(jobs) {
+    if jobs.is_empty() && jobs.is_implicit() {
         drop(doc.remove("jobs"));
     }
     Ok(())
@@ -856,6 +857,15 @@ mod tests {
         assert!(config.jobs.is_empty());
         let text = fs::read_to_string(data_dir.config_file()).unwrap();
         assert_eq!(text, "# mine\n[jobs]\n");
+
+        fs::write(
+            data_dir.config_file(),
+            "[jobs.review]\n[jobs.review.grok]\nmodel = \"g\"\n",
+        )
+        .unwrap();
+        save(&data_dir, unset(AgentJob::Review, AgentKind::Grok)).unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(text, "[jobs.review]\n");
 
         let commented = "# for big repos\n[jobs.sweep.claude]\nmodel = \"opus\"\n";
         fs::write(data_dir.config_file(), commented).unwrap();

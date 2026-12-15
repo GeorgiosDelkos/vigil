@@ -1401,7 +1401,7 @@ with `-`; which levels a model takes is the CLI's to check. The effort a sweep o
 with is part of the record compared before its verdict or decisions are reused
 (`judged-by.json`, `decided.json`), left out when none was set so earlier records still match;
 a fix's question says it ("claude with the model opus at high effort"). In the settings the
-three jobs' fields are folded under the model, open once one is set, and saved per job.
+three jobs' fields are folded under the model, open at first when one is set, and saved per job; clearing a job removes only tables Vigil would have written itself, never a header or comment of the user's.
 
 The prompt argument is one line pointing at `PROMPT.md` in the bundle, so the real prompt is a
 file the user can read and edit (`prompts/sweep.md` in the data dir, copied from the built-in
