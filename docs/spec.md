@@ -85,7 +85,8 @@ Core modules (one concept each):
     `agent-3.log` only when a resumed retry fell back to a fresh run, see "Sweep flow")
   reviews/<utc-timestamp>[-n]/{bundle/{PROMPT.md, items.json, decisions.schema.json,
     decisions.json}, agent-1.log, agent-2.log, plan.json, applied.json}
-    (only the newest review with a plan is kept; see "Review")
+    (only the newest review with a plan is kept; see "Review"; one log per agent run, and
+    `agent-3.log` as for a sweep)
 ```
 
 Permissions (decided 2026-11-12): the data folder is created with mode 0700, and
@@ -938,10 +939,15 @@ Issues on a server name a file (`server/listening.txt`); there are no settings.
    prompt and the bundle again. Every other flag is the same as the first run's, so the
    sandbox, the denied credential paths and the absent MCP servers and network are too. A
    session id is used only if it is 1 to 64 ASCII letters, digits and hyphens starting with a
-   letter or digit, and it is not stored. A resumed run that exits non-zero without writing the
-   file (its session was not kept) is followed by a fresh run, as is every retry of the other
-   agents, which report no session in text mode: the one-line prompt, then the problems. Both
-   runs are counted in the usage ledger.
+   letter or digit, and it is not stored. Resuming relies on Claude Code keeping the session
+   on disk, as it does by default: sweep and review commands must never get
+   `--no-session-persistence`. A resumed run that exits non-zero without writing the file (its
+   session was not kept) is followed by one fresh run, as is every retry of the other agents,
+   which report no session in text mode: the one-line prompt, then the problems. So an answer
+   takes at most three runs. Every run is counted in the usage ledger; a resumed run's result
+   reports the totals of the whole session (`modelUsage`, `total_cost_usd`; checked with
+   Claude Code on 2026-12-15), so its line is what it added to the first run's totals, per
+   model and field, never below zero.
 7. Key each finding and issue, apply dismissals, compare with the target's last sweep (see
    "Lifecycle"), write the report; the tray app updates and notifies on new critical/high.
 
@@ -1382,8 +1388,8 @@ models by provider.
 
 The prompt argument is one line pointing at `PROMPT.md` in the bundle, so the real prompt is a
 file the user can read and edit (`prompts/sweep.md` in the data dir, copied from the built-in
-default on first use). The agent's stdout and stderr go to `agent-<attempt>.log` beside the
-bundle.
+default on first use). The agent's stdout and stderr go to `agent-<n>.log` beside the
+bundle, one per agent run, `n` counting from 1.
 
 Prompt updates (decided 2026-11-10): an improved built-in prompt must reach existing installs
 without overwriting what the user wrote. At the start of each sweep, under the sweeps lock,
@@ -1425,7 +1431,8 @@ log, which reads as before, and appends one line to `state/usage.jsonl`: `at`, `
 `duration_ms`, `error`, and per model `input`, `output`, `cache_read`, `cache_write` and
 `cost_usd` (Claude Code's own list-price figure). Nothing else of the result is kept (it also
 carries a credential expiry, and a session id, which a retry uses in memory to continue the
-run; see "Sweep flow"). An error result without `result`
+run; see "Sweep flow"). A resumed run's model figures are the session's totals, so its line
+holds what it added to them. An error result without `result`
 (`error_max_turns`, `error_during_execution`) leaves its subtype and `errors` in the log
 instead, so a failed run still says why. Only the result's line changes, in place: the log is
 rewritten only as a regular file (no link, no FIFO, which a full-access fix agent could leave),
@@ -1910,7 +1917,7 @@ see "Fix all"), `review [--json]` and `apply [--skip <key>]... [--yes]` (see "Re
   restricted and prompts mark the bundle data as untrusted; fixes have full access, gated by
   per-fix confirmation. The report escapes agent text, so it cannot forge Markdown or send
   terminal escapes.
-- Sweep runs have no timeout and no transcript (user's choice). `agent-<attempt>.log` captures
+- Sweep runs have no timeout and no transcript (user's choice). `agent-<n>.log` captures
   stdout and stderr only.
 - A review reads the same untrusted text as a sweep and could be steered to plan a wrong
   dismissal or fix. It runs restricted, its plan is validated like findings, and nothing in

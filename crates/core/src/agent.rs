@@ -50,6 +50,7 @@ use crate::login_shell::PATH_MARK;
 use crate::paths;
 use crate::usage;
 use crate::usage::Ledger;
+use crate::usage::Session;
 
 /// The one line every agent is given; the real instructions are in the bundle's `PROMPT.md`.
 pub(crate) const PROMPT_LINE: &str =
@@ -515,7 +516,7 @@ impl AgentKind {
     /// it stops when this process ends, and `cancel` stops it and everything it started.
     /// Returns its exit status: what a failure means depends on whether it wrote its result
     /// file, which is the caller's to check. A Claude Code run's usage goes to `ledger`, its
-    /// log is left as text, and its session id is returned (`usage::take_claude_result`). There
+    /// log is left as text, and its session is returned (`usage::take_claude_result`). There
     /// is no time limit: an agent can take many minutes, and the user chose to let it run.
     ///
     /// # Errors
@@ -582,7 +583,7 @@ pub(crate) struct Exited {
     pub(crate) status: ExitStatus,
     /// The session it ran in, which [`AgentKind::resume`] can continue: Claude Code's, when
     /// its result named one.
-    pub(crate) session: Option<String>,
+    pub(crate) session: Option<Session>,
 }
 
 impl fmt::Display for AgentKind {
@@ -855,6 +856,7 @@ mod tests {
             data_dir,
             job: Job::Sweep,
             target: "mac",
+            counted: None,
         }
     }
 
@@ -1483,7 +1485,7 @@ mod tests {
             let text = fs::read_to_string(&log).unwrap();
             let ledger = data_dir.state_dir().join("usage.jsonl");
             if kind == AgentKind::Claude {
-                assert_eq!(exited.session.as_deref(), Some("s-1"));
+                assert_eq!(exited.session.map(|s| s.id).as_deref(), Some("s-1"));
                 assert_eq!(text, "Fixed it.\n");
                 assert!(
                     fs::read_to_string(ledger)

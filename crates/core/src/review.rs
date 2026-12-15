@@ -638,6 +638,7 @@ fn judge(
         data_dir,
         job: Job::Review,
         target: "all",
+        counted: None,
     };
     let asked = ask::Run {
         agent,

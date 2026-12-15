@@ -63,6 +63,23 @@ pub(crate) struct Ledger<'a> {
     pub(crate) job: Job,
     /// `mac`, `github:owner/name`, `server:name`, or `all` for a review.
     pub(crate) target: &'a str,
+    /// For a run that resumes a Claude Code session, the session's totals so far
+    /// ([`Session::usage`]): a resumed run reports the totals of the whole session, so only what
+    /// it adds to these is its own.
+    pub(crate) counted: Option<&'a Models>,
+}
+
+/// Usage by model id.
+pub(crate) type Models = BTreeMap<String, ModelUsage>;
+
+/// A Claude Code session a later run can continue (`--resume`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Session {
+    /// Its id, as [`session_id`] accepts it.
+    pub(crate) id: String,
+    /// Its usage up to the end of the run that reported it, by model: the totals of the whole
+    /// session, which a resumed run's result reports, not of that run alone.
+    pub(crate) usage: Models,
 }
 
 /// Tokens and cost of one model in one run.
@@ -81,6 +98,18 @@ pub struct ModelUsage {
 }
 
 impl ModelUsage {
+    /// What `self`, a session's totals, adds to `earlier`, the same session's totals before:
+    /// field by field, none below zero.
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+            cost_usd: (self.cost_usd - earlier.cost_usd).max(0.0),
+        }
+    }
+
     fn add(&mut self, other: &Self) {
         self.input += other.input;
         self.output += other.output;
@@ -153,11 +182,12 @@ struct ClaudeModelUsage {
 }
 
 /// After a Claude Code run: finds its JSON result in `log`, puts the final message back in its
-/// place so the log reads as in text mode, and records the usage in `ledger`. Returns the run's
-/// session id, when the result has one that [`session_id`] accepts. Best effort: a log without a
-/// result (the run was stopped, or a stand-in agent wrote text) stays as it is and gives no
-/// session, and a ledger that cannot be written loses that run's line, not the run.
-pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<String> {
+/// place so the log reads as in text mode, and records the usage in `ledger`: for a resumed run,
+/// what it adds to [`Ledger::counted`]. Returns the run's session, when the result names one
+/// that [`session_id`] accepts. Best effort: a log without a result (the run was stopped, or a
+/// stand-in agent wrote text) stays as it is and gives no session, and a ledger that cannot be
+/// written loses that run's line, not the run.
+pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<Session> {
     let bytes = paths::read_capped(log, LOG_LIMIT + 1).ok()?;
     if bytes.len() as u64 > LOG_LIMIT {
         return None;
@@ -175,8 +205,7 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<Stri
     readable.extend_from_slice(&bytes[line.end..]);
     drop(paths::overwrite_regular(log, &readable));
 
-    let session = result.session_id.as_deref().and_then(session_id);
-    let models = result
+    let totals: Models = result
         .model_usage
         .into_iter()
         .map(|(model, u)| {
@@ -190,6 +219,14 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<Stri
             (model, usage)
         })
         .collect();
+    let models = totals
+        .iter()
+        .map(|(model, total)| {
+            let earlier = ledger.counted.and_then(|counted| counted.get(model));
+            let usage = earlier.map_or_else(|| total.clone(), |earlier| total.since(earlier));
+            (model.clone(), usage)
+        })
+        .collect();
     let entry = Entry {
         at: Timestamp::now(),
         job: ledger.job,
@@ -201,7 +238,8 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<Stri
         models,
     };
     drop(append(ledger.data_dir, &entry));
-    session
+    let id = session_id(result.session_id.as_deref()?)?;
+    Some(Session { id, usage: totals })
 }
 
 /// `id` as a session id to pass to `--resume`: Claude Code's are UUIDs. Anything else is refused
@@ -317,6 +355,7 @@ mod tests {
             data_dir,
             job: Job::Sweep,
             target: "mac",
+            counted: None,
         }
     }
 
@@ -346,11 +385,12 @@ mod tests {
         )
         .unwrap();
 
-        let session = take_claude_result(&log, &ledger(&data_dir));
+        let session = take_claude_result(&log, &ledger(&data_dir)).unwrap();
 
+        assert_eq!(session.id, "0f8fad5b-d9cb-469f-a165-70867728950e");
         assert_eq!(
-            session.as_deref(),
-            Some("0f8fad5b-d9cb-469f-a165-70867728950e")
+            session.usage["claude-opus-5-5"].output, 200,
+            "the session's totals"
         );
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
@@ -378,6 +418,81 @@ mod tests {
                 cost_usd: 0.5,
             }
         );
+    }
+
+    #[test]
+    fn a_resumed_run_records_what_it_added_to_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent-2.log");
+        fs::write(&log, format!("{}\n", result("Fixed."))).unwrap();
+        let earlier = ModelUsage {
+            input: 4,
+            output: 50,
+            cache_read: 3000,
+            cache_write: 500,
+            cost_usd: 0.2,
+        };
+        let counted = Models::from([
+            ("claude-opus-5-5".to_owned(), earlier),
+            ("other".to_owned(), ModelUsage::default()),
+        ]);
+        let resumed = Ledger {
+            counted: Some(&counted),
+            ..ledger(&data_dir)
+        };
+
+        let session = take_claude_result(&log, &resumed).unwrap();
+
+        assert_eq!(
+            session.usage["claude-opus-5-5"].output, 200,
+            "the next run is counted from the session's totals"
+        );
+        let ledger = fs::read_to_string(data_dir.state_dir().join(LEDGER)).unwrap();
+        let entry: Entry = serde_json::from_str(ledger.trim()).unwrap();
+        let added = &entry.models["claude-opus-5-5"];
+        assert_eq!(
+            (
+                added.input,
+                added.output,
+                added.cache_read,
+                added.cache_write
+            ),
+            (6, 150, 0, 0),
+            "per field, none below zero"
+        );
+        assert!((added.cost_usd - 0.3).abs() < 1e-9, "{}", added.cost_usd);
+        assert_eq!(entry.models.len(), 1, "only the models in the result");
+    }
+
+    #[test]
+    fn the_since_of_usage_never_goes_below_zero() {
+        let less = ModelUsage {
+            input: 1,
+            output: 1,
+            cache_read: 1,
+            cache_write: 1,
+            cost_usd: 0.1,
+        };
+        let more = ModelUsage {
+            input: 3,
+            output: 5,
+            cache_read: 7,
+            cache_write: 9,
+            cost_usd: 0.5,
+        };
+        assert_eq!(less.since(&more), ModelUsage::default());
+        let added = more.since(&less);
+        assert_eq!(
+            (
+                added.input,
+                added.output,
+                added.cache_read,
+                added.cache_write
+            ),
+            (2, 4, 6, 8)
+        );
+        assert!((added.cost_usd - 0.4).abs() < 1e-9);
     }
 
     #[test]

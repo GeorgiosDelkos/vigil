@@ -69,11 +69,14 @@ case "$CLAUDE_FAKE_MODE:$n" in
     echo '{"findings": [], "issues": [], "bogus": 1}' > findings.json
     # Claude Code's JSON result: a retry continues its session.
     echo '{"type": "result", "result": "first", "session_id": "'"$SESSION"'",
-      "modelUsage": {"m": {"outputTokens": 1}}}' | tr -d '\n'
+      "modelUsage": {"m": {"inputTokens": 2, "outputTokens": 1, "costUSD": 0.25}}}' | tr -d '\n'
     echo ;;
   resume:*)
     echo '{"findings": [], "issues": []}' > findings.json
-    echo '{"type": "result", "result": "second", "modelUsage": {"m": {"outputTokens": 2}}}' ;;
+    # A resumed run reports the totals of the whole session.
+    echo '{"type": "result", "result": "second", "session_id": "'"$SESSION"'",
+      "modelUsage": {"m": {"inputTokens": 5, "outputTokens": 3, "costUSD": 0.75}}}' | tr -d '\n'
+    echo ;;
   resume-silent:*) ;;
   resume-lost:2) echo "No conversation found with session ID: $SESSION" >&2; exit 1 ;;
   resume-lost:*) echo '{"findings": [], "issues": []}' > findings.json ;;
@@ -676,8 +679,29 @@ fn a_retry_continues_the_agent_session_with_the_problems_alone() {
     );
     assert!(flags(&first).contains("--permission-mode dontAsk"));
     let ledger = fs::read_to_string(sandbox.path().join("data/state/usage.jsonl")).unwrap();
-    assert_eq!(ledger.lines().count(), 2, "both runs count: {ledger}");
-    assert!(ledger.contains(r#""output":1"#) && ledger.contains(r#""output":2"#));
+    let runs: Vec<serde_json::Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let used: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            let m = &run["models"]["m"];
+            (
+                m["input"].clone(),
+                m["output"].clone(),
+                m["cost_usd"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        used,
+        [
+            (2.into(), 1.into(), 0.25.into()),
+            (3.into(), 2.into(), 0.5.into())
+        ],
+        "each run counts once, the resumed one as what it added to the session: {ledger}"
+    );
 }
 
 #[test]

@@ -670,6 +670,7 @@ pub fn run_fix(
         data_dir,
         job: Job::Fix,
         target: &finding.target,
+        counted: None,
     };
     let ran = run_agent(&plan.setup, &dir, cancel, &ledger);
     progress(FixProgress::Recording);
@@ -1176,6 +1177,7 @@ pub fn run_fix_all(
         data_dir,
         job: Job::FixAll,
         target: &plan.target,
+        counted: None,
     };
     let ran = run_agent(&plan.setup, &dir, cancel, &ledger);
     progress(FixProgress::Recording);
