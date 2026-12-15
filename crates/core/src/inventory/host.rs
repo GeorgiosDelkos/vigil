@@ -43,11 +43,19 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -63,6 +71,7 @@ use crate::inventory::host::account::Account;
 use crate::inventory::host::background::Place;
 use crate::inventory::host::browsers::BrowserExtension;
 use crate::inventory::host::startup::StartupFile;
+use crate::parallel;
 use crate::paths;
 
 mod account;
@@ -180,7 +189,9 @@ const SHASUM: &str = "/usr/bin/shasum";
 /// item ([`InventorySource::LaunchItem`]) on its own.
 ///
 /// Runs `codesign` up to six times per file an item runs, and `shasum` for an unsigned one,
-/// each with the inventory's time limit. Once `cancel` is set it reads no more items, and
+/// each with the inventory's time limit. A file several items run is checked once
+/// ([`Checker`]), and up to [`READERS`] items are read at a time, the bundle keeping their
+/// order. Once `cancel` is set it reads no more items, and
 /// records the read as cancelled. The `stat` of each file has no time limit: a program on a
 /// network share that does not answer blocks the sweep, as a version manager's folder there
 /// does.
@@ -208,18 +219,19 @@ pub(crate) fn collect(inventory: &mut Inventory, cancel: &Cancel) -> Host {
             },
         );
     }
-    let mut items = launch_items(inventory, &folders, cancel);
+    let checker = Checker::new(cancel);
+    let mut items = launch_items(inventory, &folders, &checker);
     items.extend(background_items(
         inventory,
         &root.join(background::FOLDER),
-        cancel,
+        &checker,
     ));
     items.extend(system_extensions(
         inventory,
         &root.join(extensions::DATABASE),
-        cancel,
+        &checker,
     ));
-    items.extend(safari_extensions(inventory, &root, cancel));
+    items.extend(safari_extensions(inventory, &root, &checker));
     let account = match Account::current(cancel) {
         Ok(Some(account)) => Some(account),
         // `id` is part of macOS, so its absence is a failure, not a tool the user left out.
@@ -243,7 +255,7 @@ pub(crate) fn collect(inventory: &mut Inventory, cancel: &Cancel) -> Host {
         &root,
         account.as_ref().map(Account::uid),
         &accounted,
-        cancel,
+        &checker,
     );
     items.extend(loaded);
     if let Some(account) = &account {
@@ -345,7 +357,11 @@ fn mark_replaceable(items: &mut [Item], account: &Account) {
 /// copy macOS runs when the record names one, else the bundle in the app. The database's
 /// failures are of [`InventorySource::SystemExtensions`]; a check of one extension that could
 /// not run is of its [`InventorySource::LaunchItem`], as in [`launch_items`].
-fn system_extensions(inventory: &mut Inventory, database: &Path, cancel: &Cancel) -> Vec<Item> {
+fn system_extensions(
+    inventory: &mut Inventory,
+    database: &Path,
+    checker: &Checker<'_>,
+) -> Vec<Item> {
     let found = match extensions::read(database) {
         Ok(found) => found,
         Err(e) => {
@@ -353,19 +369,22 @@ fn system_extensions(inventory: &mut Inventory, database: &Path, cancel: &Cancel
             return Vec::new();
         }
     };
+    let read = checker.read_each(&found, |extension| {
+        let bundle = extension.staged.as_ref().unwrap_or(&extension.origin);
+        let mut failures = Vec::new();
+        let item = bundle_item(ItemKind::SystemExtension, bundle, checker, &mut failures);
+        (item, failures)
+    });
     let mut items = Vec::new();
-    for extension in found {
-        if cancel.is_cancelled() {
+    for (extension, read) in found.into_iter().zip(read) {
+        let Some((mut item, failures)) = read else {
             let what = "reading system extensions".to_owned();
             inventory.fail(
                 InventorySource::SystemExtensions,
                 InventoryError::Cancelled { what },
             );
             return items;
-        }
-        let bundle = extension.staged.as_ref().unwrap_or(&extension.origin);
-        let mut failures = Vec::new();
-        let mut item = bundle_item(ItemKind::SystemExtension, bundle, cancel, &mut failures);
+        };
         item.path = text(&extension.origin);
         item.label.clone_from(&extension.record.identifier);
         item.run_at_load = extension.runs();
@@ -458,10 +477,10 @@ fn loaded_jobs(
     root: &Path,
     uid: Option<u32>,
     accounted: &Accounted,
-    cancel: &Cancel,
+    checker: &Checker<'_>,
 ) -> Vec<Item> {
     let tool = root.join("bin/launchctl");
-    let dump = match command::run(&tool.to_string_lossy(), &["dumpstate"], cancel) {
+    let dump = match command::run(&tool.to_string_lossy(), &["dumpstate"], checker.cancel) {
         Ok(Some(dump)) => dump,
         Ok(None) => return Vec::new(),
         Err(e) => {
@@ -469,26 +488,31 @@ fn loaded_jobs(
             return Vec::new();
         }
     };
+    let jobs: Vec<launchd::Job> = launchd::parse(&dump, uid)
+        .into_iter()
+        .filter(|job| !accounted.covers(job))
+        .collect();
+    let read = checker.read_each(&jobs, |job| {
+        let mut failures = Vec::new();
+        let program = job
+            .program
+            .as_deref()
+            .filter(|p| p.starts_with('/'))
+            .map(|p| checker.check(PathBuf::from(p), &mut failures));
+        (program, failures)
+    });
     let mut items = Vec::new();
-    for job in launchd::parse(&dump, uid) {
-        if accounted.covers(&job) {
-            continue;
-        }
-        if cancel.is_cancelled() {
+    for (job, read) in jobs.into_iter().zip(read) {
+        let Some((program, failures)) = read else {
             let what = "reading the jobs launchd has loaded".to_owned();
             inventory.fail(
                 InventorySource::LoadedJobs,
                 InventoryError::Cancelled { what },
             );
             return items;
-        }
+        };
         let mut item = Item::new(ItemKind::LoadedJob, job.name());
-        let mut failures = Vec::new();
-        item.program = job
-            .program
-            .as_deref()
-            .filter(|p| p.starts_with('/'))
-            .map(|p| checked(PathBuf::from(p), cancel, &mut failures));
+        item.program = program;
         if item
             .program
             .as_ref()
@@ -540,11 +564,12 @@ const SAFARI_POINTS: [&str; 3] = [
 /// checked as a bundle. A `pluginkit` that is not there (a test's system root) lists none; one
 /// that fails is a failure of [`InventorySource::SafariExtensions`]. Whether Safari has each
 /// one turned on is in Safari's own container, which is not read.
-fn safari_extensions(inventory: &mut Inventory, root: &Path, cancel: &Cancel) -> Vec<Item> {
+fn safari_extensions(inventory: &mut Inventory, root: &Path, checker: &Checker<'_>) -> Vec<Item> {
     let tool = root.join("usr/bin/pluginkit");
     let mut items: Vec<Item> = Vec::new();
     for point in SAFARI_POINTS {
-        let listed = match command::run(&tool.to_string_lossy(), &["-mAv", "-p", point], cancel) {
+        let args = ["-mAv", "-p", point];
+        let listed = match command::run(&tool.to_string_lossy(), &args, checker.cancel) {
             Ok(Some(listed)) => listed,
             Ok(None) => return items,
             // One failure already covers every `.appex`; the other points would add time,
@@ -559,7 +584,7 @@ fn safari_extensions(inventory: &mut Inventory, root: &Path, cancel: &Cancel) ->
                 continue;
             }
             let mut failures = Vec::new();
-            let mut item = bundle_item(ItemKind::SafariExtension, path, cancel, &mut failures);
+            let mut item = bundle_item(ItemKind::SafariExtension, path, checker, &mut failures);
             item.label = Some(label.to_owned());
             // Safari runs it while Safari runs, not at login.
             item.run_at_load = false;
@@ -975,24 +1000,55 @@ struct Job {
 fn launch_items(
     inventory: &mut Inventory,
     folders: &[(ItemKind, PathBuf)],
-    cancel: &Cancel,
+    checker: &Checker<'_>,
 ) -> Vec<Item> {
-    let mut items = Vec::new();
+    let mut listed = Vec::new();
     for (kind, folder) in folders {
-        let paths = match list(folder) {
-            Ok(paths) => paths,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                let path = folder.clone();
+        match list(folder) {
+            Ok(paths) => listed.extend(paths.into_iter().map(|path| Listed::Entry {
+                kind: *kind,
+                folder,
+                path,
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => listed.push(Listed::Unlisted { folder, source }),
+        }
+    }
+    let read = checker.read_each(&listed, |listed| {
+        let Listed::Entry { kind, path, .. } = listed else {
+            return None;
+        };
+        let mut failures = Vec::new();
+        let item = match kind {
+            // The kernel loads only bundles named `.kext`, so nothing else in the folder runs.
+            ItemKind::KernelExtension if path.extension() != Some("kext".as_ref()) => {
+                return None;
+            }
+            ItemKind::KernelExtension => bundle_item(*kind, path, checker, &mut failures),
+            ItemKind::LaunchDaemon
+            | ItemKind::LaunchAgent
+            | ItemKind::UserLaunchAgent
+            | ItemKind::AppLaunchAgent
+            | ItemKind::AppLaunchDaemon
+            | ItemKind::LoginItem
+            | ItemKind::OpenAtLogin
+            | ItemKind::SystemExtension
+            | ItemKind::SafariExtension
+            | ItemKind::LoadedJob => read_item(*kind, path, checker, &mut failures),
+        };
+        Some((item, failures))
+    });
+    let mut items = Vec::new();
+    for (listed, read) in listed.into_iter().zip(read) {
+        match (listed, read) {
+            (Listed::Unlisted { folder, source }, _) => {
+                let path = folder.to_owned();
                 inventory.fail(
                     InventorySource::LaunchFolder { path: text(folder) },
                     InventoryError::Io { path, source },
                 );
-                continue;
             }
-        };
-        for path in paths {
-            if cancel.is_cancelled() {
+            (Listed::Entry { folder, .. }, None) => {
                 let what = "reading launch items".to_owned();
                 // The sweep keeps no report of a cancelled inventory, so which source does not
                 // matter.
@@ -1002,32 +1058,30 @@ fn launch_items(
                 );
                 return items;
             }
-            let mut failures = Vec::new();
-            let item = match kind {
-                // The kernel loads only bundles named `.kext`, so nothing else in the folder runs.
-                ItemKind::KernelExtension if path.extension() != Some("kext".as_ref()) => {
-                    continue;
+            (Listed::Entry { .. }, Some(None)) => {}
+            (Listed::Entry { .. }, Some(Some((item, failures)))) => {
+                for e in failures {
+                    let path = item.path.clone();
+                    inventory.fail(InventorySource::LaunchItem { path }, e);
                 }
-                ItemKind::KernelExtension => bundle_item(*kind, &path, cancel, &mut failures),
-                ItemKind::LaunchDaemon
-                | ItemKind::LaunchAgent
-                | ItemKind::UserLaunchAgent
-                | ItemKind::AppLaunchAgent
-                | ItemKind::AppLaunchDaemon
-                | ItemKind::LoginItem
-                | ItemKind::OpenAtLogin
-                | ItemKind::SystemExtension
-                | ItemKind::SafariExtension
-                | ItemKind::LoadedJob => read_item(*kind, &path, cancel, &mut failures),
-            };
-            for e in failures {
-                let path = item.path.clone();
-                inventory.fail(InventorySource::LaunchItem { path }, e);
+                items.push(item);
             }
-            items.push(item);
         }
     }
     items
+}
+
+/// What [`launch_items`] finds in its folders, in order.
+#[derive(Debug)]
+enum Listed<'a> {
+    /// An entry of a launch folder, which may be an item.
+    Entry {
+        kind: ItemKind,
+        folder: &'a Path,
+        path: PathBuf,
+    },
+    /// A launch folder that could not be listed.
+    Unlisted { folder: &'a Path, source: io::Error },
 }
 
 /// Reads what Background Task Management records in `folder` that no launch folder shows, an
@@ -1037,7 +1091,7 @@ fn launch_items(
 /// another runs for neither.
 /// Its failures are of [`InventorySource::BackgroundItems`]; a check of one item that could not
 /// run is of that item's [`InventorySource::LaunchItem`], as in [`launch_items`].
-fn background_items(inventory: &mut Inventory, folder: &Path, cancel: &Cancel) -> Vec<Item> {
+fn background_items(inventory: &mut Inventory, folder: &Path, checker: &Checker<'_>) -> Vec<Item> {
     let mut failures = Vec::new();
     let entries = background::read(folder, &mut failures);
     for e in failures {
@@ -1045,7 +1099,7 @@ fn background_items(inventory: &mut Inventory, folder: &Path, cancel: &Cancel) -
     }
     // By the item's path as the bundle and an issue name it, unplaced records included.
     let mut at: HashMap<String, usize> = HashMap::new();
-    let mut items: Vec<Item> = Vec::new();
+    let mut unique: Vec<(String, background::Entry)> = Vec::new();
     for entry in entries {
         let shown = match &entry.place {
             Place::Found(path) => text(path),
@@ -1053,34 +1107,39 @@ fn background_items(inventory: &mut Inventory, folder: &Path, cancel: &Cancel) -
         };
         match at.entry(shown.clone()) {
             Entry::Occupied(index) => {
-                let seen = items[*index.get()]
-                    .login_items
-                    .as_mut()
-                    .expect("every item from the records has its switches");
+                let seen = &mut unique[*index.get()].1.switches;
                 if entry.switches.runs() {
                     *seen = entry.switches;
                 }
-                continue;
             }
             Entry::Vacant(slot) => {
-                slot.insert(items.len());
+                slot.insert(unique.len());
+                unique.push((shown, entry));
             }
         }
-        if cancel.is_cancelled() {
+    }
+    let read = checker.read_each(&unique, |(_, entry)| {
+        let mut failures = Vec::new();
+        let item = match (&entry.place, entry.kind) {
+            (Place::Unplaced { shown, why }, kind) => {
+                Item::unread(kind, shown.clone(), why.clone(), None)
+            }
+            (Place::Found(path), kind @ (ItemKind::LoginItem | ItemKind::OpenAtLogin)) => {
+                bundle_item(kind, path, checker, &mut failures)
+            }
+            (Place::Found(path), kind) => read_item(kind, path, checker, &mut failures),
+        };
+        (item, failures)
+    });
+    let mut items = Vec::new();
+    for ((shown, entry), read) in unique.into_iter().zip(read) {
+        let Some((mut item, failures)) = read else {
             let what = "reading login items".to_owned();
             inventory.fail(
                 InventorySource::BackgroundItems,
                 InventoryError::Cancelled { what },
             );
             return items;
-        }
-        let mut failures = Vec::new();
-        let mut item = match (entry.place, entry.kind) {
-            (Place::Unplaced { shown, why }, kind) => Item::unread(kind, shown, why, None),
-            (Place::Found(path), kind @ (ItemKind::LoginItem | ItemKind::OpenAtLogin)) => {
-                bundle_item(kind, &path, cancel, &mut failures)
-            }
-            (Place::Found(path), kind) => read_item(kind, &path, cancel, &mut failures),
         };
         if item.label.is_none() {
             item.label = entry.name;
@@ -1103,7 +1162,7 @@ fn background_items(inventory: &mut Inventory, folder: &Path, cancel: &Cancel) -
 fn bundle_item(
     kind: ItemKind,
     bundle: &Path,
-    cancel: &Cancel,
+    checker: &Checker<'_>,
     failures: &mut Vec<InventoryError>,
 ) -> Item {
     let shown = text(bundle);
@@ -1113,7 +1172,7 @@ fn bundle_item(
         Item::unread(kind, shown.clone(), error, stamp)
     };
     let (program, codeless_info) = match bundle_executable(bundle) {
-        Ok(Bundled::Program(program)) => (Some(checked(program, cancel, failures)), None),
+        Ok(Bundled::Program(program)) => (Some(checker.check(program, failures)), None),
         Ok(Bundled::Codeless(info)) if kind == ItemKind::KernelExtension => (None, Some(info)),
         Ok(Bundled::Codeless(_)) => {
             return unread("its Info.plist names no CFBundleExecutable".to_owned());
@@ -1206,7 +1265,7 @@ fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
 fn read_item(
     kind: ItemKind,
     path: &Path,
-    cancel: &Cancel,
+    checker: &Checker<'_>,
     failures: &mut Vec<InventoryError>,
 ) -> Item {
     let shown_path = text(path);
@@ -1227,7 +1286,7 @@ fn read_item(
         .and_then(|name| Some((app_of(path)?, name)));
     let program = match in_bundle {
         Some((app, name)) => Some(match inside(app, Path::new(name)) {
-            Some(program) => checked(program, cancel, failures),
+            Some(program) => checker.check(program, failures),
             None => Program {
                 path: PathBuf::from(name),
                 signature: Signature::Unreadable {
@@ -1242,12 +1301,12 @@ fn read_item(
             .program
             .as_deref()
             .or(arguments.first().map(String::as_str))
-            .map(|name| checked(resolve(name, working_directory), cancel, failures)),
+            .map(|name| checker.check(resolve(name, working_directory), failures)),
     };
     let scripts = match &program {
         Some(program) => scripts(&program.path, &arguments)
             .into_iter()
-            .map(|path| checked(path, cancel, failures))
+            .map(|path| checker.check(path, failures))
             .collect(),
         None => Vec::new(),
     };
@@ -1365,26 +1424,88 @@ fn is_interpreter(path: &Path) -> bool {
         })
 }
 
-/// `path` with its signature. A check that cannot run leaves the file `unreadable` and goes to
-/// `failures`.
-fn checked(path: PathBuf, cancel: &Cancel, failures: &mut Vec<InventoryError>) -> Program {
-    let signature = signature(&path, cancel).unwrap_or_else(|e| {
-        let detail = format!("the check could not run: {e}");
-        failures.push(e);
-        Signature::Unreadable {
-            detail,
-            stamp: None,
+/// How many items are read at a time. Reading one is mostly waiting on `codesign`, up to six
+/// runs one after another, so a few at once cut the wait without crowding the Mac.
+const READERS: usize = 6;
+
+/// Checks the signatures of the files the items run during one collection: each file once,
+/// however many items run it, so that a sweep does not run `codesign` again for a helper
+/// several jobs start.
+#[derive(Debug)]
+struct Checker<'a> {
+    cancel: &'a Cancel,
+    /// The signature of each file checked so far, by its path's exact bytes as the item gives
+    /// it. Not a `PathBuf`, whose equality ignores a trailing `/` and `.` parts: `helper/` is no
+    /// file where `helper` is one, and must not take its signature. A check in progress holds
+    /// its path's lock, so another item that runs the same file waits for it instead of
+    /// checking again.
+    checked: Mutex<HashMap<OsString, Arc<Mutex<Option<Signature>>>>>,
+    /// How many checks ran, for the tests to see that a file was checked once.
+    #[cfg(test)]
+    runs: AtomicUsize,
+}
+
+impl<'a> Checker<'a> {
+    fn new(cancel: &'a Cancel) -> Self {
+        Self {
+            cancel,
+            checked: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            runs: AtomicUsize::new(0),
         }
-    });
-    Program {
-        path,
-        signature,
-        replaceable: false,
+    }
+
+    /// `path` with its signature. A check that cannot run leaves the file `unreadable` and
+    /// goes to `failures`; it is not kept, so the next item that runs the file checks it again
+    /// and records its own failure.
+    fn check(&self, path: PathBuf, failures: &mut Vec<InventoryError>) -> Program {
+        let slot = Arc::clone(
+            self.checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(path.as_os_str().to_owned())
+                .or_default(),
+        );
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let signature = if let Some(signature) = &*slot {
+            signature.clone()
+        } else {
+            #[cfg(test)]
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            match signature(&path, self.cancel) {
+                Ok(signature) => slot.insert(signature).clone(),
+                Err(e) => {
+                    let detail = format!("the check could not run: {e}");
+                    failures.push(e);
+                    Signature::Unreadable {
+                        detail,
+                        stamp: None,
+                    }
+                }
+            }
+        };
+        Program {
+            path,
+            signature,
+            replaceable: false,
+        }
+    }
+
+    /// `read` of each of `inputs`, in their order, reading up to [`READERS`] at a time. Once
+    /// the collection is cancelled, an input not yet started is `None`.
+    fn read_each<T: Sync, R: Send>(
+        &self,
+        inputs: &[T],
+        read: impl Fn(&T) -> R + Sync,
+    ) -> Vec<Option<R>> {
+        parallel::map(inputs, READERS, |input| {
+            (!self.cancel.is_cancelled()).then(|| read(input))
+        })
     }
 }
 
 /// A file's code signature, as `codesign` verifies it.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Signature {
     /// No file at the path: the job fails to start, or starts whatever is put there later.
@@ -1926,7 +2047,7 @@ TeamIdentifier=not set
     /// Reads one item, whose checks must all run.
     fn read(kind: ItemKind, path: &Path) -> Item {
         let mut failures = Vec::new();
-        let item = read_item(kind, path, &Cancel::new(), &mut failures);
+        let item = read_item(kind, path, &Checker::new(&Cancel::new()), &mut failures);
         assert!(failures.is_empty(), "{failures:?}");
         item
     }
@@ -2222,7 +2343,7 @@ TeamIdentifier=not set
             (ItemKind::LaunchAgent, locked.clone()),
             (ItemKind::UserLaunchAgent, open.clone()),
         ];
-        let items = launch_items(&mut inventory, &folders, &Cancel::new());
+        let items = launch_items(&mut inventory, &folders, &Checker::new(&Cancel::new()));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
@@ -2237,13 +2358,92 @@ TeamIdentifier=not set
         cancel.cancel();
         let mut inventory = Inventory::default();
         let folders = [(ItemKind::UserLaunchAgent, open.clone())];
-        assert!(launch_items(&mut inventory, &folders, &cancel).is_empty());
+        assert!(launch_items(&mut inventory, &folders, &Checker::new(&cancel)).is_empty());
         let path = open.to_string_lossy().into_owned();
         assert!(
             inventory
                 .failed
                 .contains(&InventorySource::LaunchFolder { path })
         );
+    }
+
+    #[test]
+    fn a_file_several_items_run_is_checked_once_and_items_keep_their_order() {
+        // Missing programs, so that no `codesign` runs: more items than readers, every other
+        // one running the same file.
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("agents");
+        fs::create_dir(&folder).unwrap();
+        let shared = tmp.path().join("shared");
+        let mut expected = Vec::new();
+        for i in 0..READERS * 2 {
+            let program = if i % 2 == 0 {
+                shared.clone()
+            } else {
+                tmp.path().join(format!("own{i}"))
+            };
+            let body = format!("<key>Program</key><string>{}</string>", program.display());
+            let path = plist(&folder, &format!("job{i:02}.plist"), &body);
+            expected.push((text(&path), program));
+        }
+
+        let mut inventory = Inventory::default();
+        let cancel = Cancel::new();
+        let checker = Checker::new(&cancel);
+        let folders = [(ItemKind::UserLaunchAgent, folder)];
+        let items = launch_items(&mut inventory, &folders, &checker);
+
+        let read: Vec<(String, PathBuf)> = items
+            .iter()
+            .map(|item| {
+                let program = item.program.as_ref().unwrap();
+                assert_eq!(program.signature, Signature::Missing);
+                (item.path.clone(), program.path.clone())
+            })
+            .collect();
+        assert_eq!(read, expected);
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        assert_eq!(checker.runs.load(Ordering::Relaxed), 1 + READERS);
+    }
+
+    #[test]
+    fn paths_that_compare_equal_but_name_other_files_are_checked_apart() {
+        // `Path` equality ignores a trailing `/` and `.` parts, but the file system does not:
+        // `helper/` is not the file `helper`. Missing paths, so that no `codesign` runs.
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("helper");
+        let spellings = [
+            helper.clone(),
+            PathBuf::from(format!("{}/", helper.display())),
+            tmp.path().join(".").join("helper"),
+        ];
+        let cancel = Cancel::new();
+        let checker = Checker::new(&cancel);
+        let mut failures = Vec::new();
+        for path in spellings.iter().chain(&spellings) {
+            let checked = checker.check(path.clone(), &mut failures);
+            assert_eq!(checked.path.as_os_str(), path.as_os_str());
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(checker.runs.load(Ordering::Relaxed), spellings.len());
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_is_not_kept() {
+        // A cancelled check stops before `codesign` starts, so nothing runs.
+        let tmp = tempfile::tempdir().unwrap();
+        let program = tmp.path().join("tool");
+        fs::write(&program, "").unwrap();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let checker = Checker::new(&cancel);
+        let mut failures = Vec::new();
+        for _ in 0..2 {
+            let checked = checker.check(program.clone(), &mut failures);
+            assert!(matches!(checked.signature, Signature::Unreadable { .. }));
+        }
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(checker.runs.load(Ordering::Relaxed), 2);
     }
 
     /// An app bundle at `path` whose `Info.plist` names `executable`, with that file.
@@ -2272,7 +2472,7 @@ TeamIdentifier=not set
 
         let mut inventory = Inventory::default();
         let folders = [(ItemKind::KernelExtension, tmp.path().to_owned())];
-        let items = launch_items(&mut inventory, &folders, &Cancel::new());
+        let items = launch_items(&mut inventory, &folders, &Checker::new(&Cancel::new()));
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
 
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
@@ -2294,7 +2494,7 @@ TeamIdentifier=not set
         fs::write(&info, swapped).unwrap();
         let file = fs::File::options().write(true).open(&info).unwrap();
         file.set_modified(time).unwrap();
-        let items = launch_items(&mut inventory, &folders, &Cancel::new());
+        let items = launch_items(&mut inventory, &folders, &Checker::new(&Cancel::new()));
         assert_ne!(items[1].identity(), before);
     }
 
@@ -2317,7 +2517,7 @@ TeamIdentifier=not set
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut inventory = Inventory::default();
-        let items = safari_extensions(&mut inventory, tmp.path(), &Cancel::new());
+        let items = safari_extensions(&mut inventory, tmp.path(), &Checker::new(&Cancel::new()));
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
         assert_eq!(items.len(), 1, "one item per bundle");
         assert_eq!(items[0].path, appex.to_str().unwrap());
@@ -2330,7 +2530,9 @@ TeamIdentifier=not set
         // A pluginkit that fails marks Safari's extensions unchecked.
         fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
         let mut inventory = Inventory::default();
-        assert!(safari_extensions(&mut inventory, tmp.path(), &Cancel::new()).is_empty());
+        assert!(
+            safari_extensions(&mut inventory, tmp.path(), &Checker::new(&Cancel::new())).is_empty()
+        );
         assert!(
             inventory
                 .failed
@@ -2339,7 +2541,11 @@ TeamIdentifier=not set
         assert_eq!(inventory.problems.len(), 1, "stops at the first failure");
         // One that is not there lists none, and fails nothing.
         let mut inventory = Inventory::default();
-        let none = safari_extensions(&mut inventory, &tmp.path().join("x"), &Cancel::new());
+        let none = safari_extensions(
+            &mut inventory,
+            &tmp.path().join("x"),
+            &Checker::new(&Cancel::new()),
+        );
         assert!(none.is_empty() && inventory.problems.is_empty());
     }
 
@@ -2387,7 +2593,7 @@ TeamIdentifier=not set
             tmp.path(),
             Some(501),
             &accounted(&[]),
-            &Cancel::new(),
+            &Checker::new(&Cancel::new()),
         );
         let names: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(
@@ -2421,7 +2627,7 @@ TeamIdentifier=not set
             tmp.path(),
             Some(501),
             &accounted(&["com.spotify.client"]),
-            &Cancel::new(),
+            &Checker::new(&Cancel::new()),
         );
         assert_eq!(installed.len(), 1, "only Rex's job is left");
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
@@ -2438,7 +2644,7 @@ TeamIdentifier=not set
             tmp.path(),
             Some(501),
             &accounted(&[]),
-            &Cancel::new(),
+            &Checker::new(&Cancel::new()),
         );
         assert_eq!(
             serde_json::to_string(&again).unwrap(),
@@ -2454,7 +2660,7 @@ TeamIdentifier=not set
                 Path::new("/no/such/root"),
                 Some(501),
                 &accounted(&[]),
-                &Cancel::new()
+                &Checker::new(&Cancel::new())
             )
             .is_empty()
         );
@@ -2465,7 +2671,7 @@ TeamIdentifier=not set
                 tmp.path(),
                 Some(501),
                 &accounted(&[]),
-                &Cancel::new()
+                &Checker::new(&Cancel::new())
             )
             .is_empty()
         );
@@ -2560,7 +2766,7 @@ TeamIdentifier=not set
         fs::write(&db, database(&records)).unwrap();
 
         let mut inventory = Inventory::default();
-        let items = system_extensions(&mut inventory, &db, &Cancel::new());
+        let items = system_extensions(&mut inventory, &db, &Checker::new(&Cancel::new()));
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
         assert_eq!(items.len(), 2);
 
@@ -2588,7 +2794,7 @@ TeamIdentifier=not set
         assert_eq!(program.signature, Signature::Missing);
 
         // Its state keys its issue: one the user has not allowed yet is another once allowed.
-        let mut allowed = system_extensions(&mut inventory, &db, &Cancel::new());
+        let mut allowed = system_extensions(&mut inventory, &db, &Checker::new(&Cancel::new()));
         let waiting = allowed[1].identity();
         allowed[1].system_extension.as_mut().unwrap().state = Some("activated_enabled".into());
         assert_ne!(allowed[1].identity(), waiting);
@@ -2604,16 +2810,16 @@ TeamIdentifier=not set
         let url = format!("file://{}/", restaged.display());
         let update = [record(origin.to_str().unwrap(), &url, "activated_enabled")];
         fs::write(&db, database(&update)).unwrap();
-        let updated = system_extensions(&mut inventory, &db, &Cancel::new());
+        let updated = system_extensions(&mut inventory, &db, &Checker::new(&Cancel::new()));
         assert_eq!(updated[0].identity(), items[0].identity());
         fs::write(restaged.join("Contents/MacOS/x"), "#!/bin/sh\nexit 1\n").unwrap();
-        let changed = system_extensions(&mut inventory, &db, &Cancel::new());
+        let changed = system_extensions(&mut inventory, &db, &Checker::new(&Cancel::new()));
         assert_ne!(changed[0].identity(), items[0].identity());
 
         // A database that does not parse marks the extensions unchecked.
         fs::write(&db, "not a plist").unwrap();
         let mut inventory = Inventory::default();
-        assert!(system_extensions(&mut inventory, &db, &Cancel::new()).is_empty());
+        assert!(system_extensions(&mut inventory, &db, &Checker::new(&Cancel::new())).is_empty());
         assert!(
             inventory
                 .failed
@@ -2625,7 +2831,7 @@ TeamIdentifier=not set
         let cancel = Cancel::new();
         cancel.cancel();
         let mut inventory = Inventory::default();
-        assert!(system_extensions(&mut inventory, &db, &cancel).is_empty());
+        assert!(system_extensions(&mut inventory, &db, &Checker::new(&cancel)).is_empty());
         assert!(
             inventory
                 .failed
@@ -2702,7 +2908,7 @@ TeamIdentifier=not set
         background::tests::write(&folder.join("BackgroundItems-v18-b.btm"), &archive);
 
         let mut inventory = Inventory::default();
-        let items = background_items(&mut inventory, &folder, &Cancel::new());
+        let items = background_items(&mut inventory, &folder, &Checker::new(&Cancel::new()));
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
         let [login, agent, gone, unread] = &items[..] else {
             panic!("four items: {items:#?}");
@@ -2750,7 +2956,7 @@ TeamIdentifier=not set
         let item = bundle_item(
             ItemKind::OpenAtLogin,
             &script,
-            &Cancel::new(),
+            &Checker::new(&Cancel::new()),
             &mut failures,
         );
         assert!(failures.is_empty(), "{failures:?}");
@@ -2814,7 +3020,7 @@ TeamIdentifier=not set
         write("BackgroundItems-v18-b.btm", &second);
 
         let mut inventory = Inventory::default();
-        let items = background_items(&mut inventory, &folder, &Cancel::new());
+        let items = background_items(&mut inventory, &folder, &Checker::new(&Cancel::new()));
         let shown: Vec<(&str, bool, bool)> = items
             .iter()
             .map(|item| {
@@ -2844,7 +3050,12 @@ TeamIdentifier=not set
         };
         let error = |bundle: &Path| {
             let mut failures = Vec::new();
-            let item = bundle_item(ItemKind::LoginItem, bundle, &Cancel::new(), &mut failures);
+            let item = bundle_item(
+                ItemKind::LoginItem,
+                bundle,
+                &Checker::new(&Cancel::new()),
+                &mut failures,
+            );
             assert!(failures.is_empty(), "{failures:?}");
             item.error.unwrap_or_default()
         };
