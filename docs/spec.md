@@ -675,8 +675,9 @@ source listed):
   its own folder in `~/Library/Application Support`, and the startup helper of Spotify, which
   was no longer installed. Each is a `loaded_job` item named `launchd:<domain>/<label>` (no
   file names it, and a name that is not an absolute path is never another source's), with a
-  `launchd` record: domain, `loaded_from`, state, parent bundle and why it is listed. Its key
-  leaves the state out, so a dismissal holds whether the job runs or not.
+  `launchd` record: domain, `loaded_from` (launchd's note without smd's process id: `(submitted
+  by smd)`), parent bundle and why it is listed. Whether it is running is left out (see
+  "Unchanged bundles"), so neither its bundle nor its key changes when it starts or stops.
 - A `launchctl` that fails marks `loaded_jobs` unchecked, which carries the issues of
   `launchd:` items only; Background Task Management's failure no longer carries them, though
   their names are not absolute paths.
@@ -979,6 +980,30 @@ in the old bundle, no `judged-by.json` from before this change) runs the agent a
 file the old bundle has and the new one lacks counts as a difference too. Accepted: with no
 model in the config (`model` null), a change of the CLI's own default model, or of the CLI's
 version, is not seen, and the old verdict is reused until the bundle changes or its week ends.
+
+Values that change on almost every sweep and say nothing about security are left out of the
+bundle, or reduced to what does not change, so an unchanged target compares equal (decided
+2026-12-15). Each is read by no check, prompt, schema, report or app view:
+
+- Servers: `docker ps`'s `RunningFor` and `docker images`' `CreatedSince` (`2 weeks ago`)
+  are left out, and `Status` keeps what it says without its time: `Up (unhealthy)` for `Up 3
+  hours (unhealthy)`, `Restarting (137)` for `Restarting (137) 5 seconds ago`, `Exited (1)`,
+  `Up (Paused)`. The comma-joined `Networks` and `Labels`, which docker lists from a map in no
+  fixed order, are sorted. `State`, `CreatedAt`, image, digest, ports and the rest stay, each
+  line re-written as compact JSON with its keys sorted. In `ss -tulpn` or `netstat -tulpn`,
+  the `Recv-Q` and `Send-Q` columns and the process ids and descriptors (`pid=`, `fd=`,
+  netstat's `<pid>/`) are left out; protocol, state, addresses, ports and process names stay.
+  Columns are joined by one space and the socket lines sorted, after the header lines.
+- GitHub: the repository's `pushed_at`, which every push changes, Vigil's own fix branches
+  among them; each alert's `updated_at` and a code scanning alert's
+  `most_recent_instance.commit_sha`, the newest commit analysed. State, severity, rule,
+  location and the created, fixed and dismissed times stay.
+- Mac: a loaded job's `state` (`running` or not: loaded either way, launchd starts it when
+  asked) and smd's process id in its `loaded_from` note. The keyboard taps list is not
+  touched: which programs tap the keyboard is the finding itself.
+- Records: an NVD record's `lastModified`, which NVD bumps on edits that leave the other
+  fields alike. The feed cache keeps it, and the report's `modified`, which dismissals hold
+  to, comes from the cache, not from the bundle. OSV records are copied as served.
 
 ### Fix flow
 

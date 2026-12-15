@@ -32,8 +32,6 @@ pub(super) struct Job {
     pub(super) path: Option<String>,
     pub(super) program: Option<String>,
     pub(super) arguments: Vec<String>,
-    /// `running` or `not running`.
-    pub(super) state: Option<String>,
     /// The bundle identifier of the app that registered it, for a helper.
     pub(super) parent_bundle: Option<String>,
     /// Which part of macOS manages it: `com.apple.xpc.ServiceManagement` for a helper an app
@@ -54,6 +52,16 @@ impl Job {
         let note = self.path.as_deref()?.strip_prefix("(submitted by ")?;
         let name = note.trim_end_matches(')');
         Some(name.split(['.', '[']).next().unwrap_or(name))
+    }
+
+    /// Its `path` as the bundle shows it: launchd's note without the submitter's process id,
+    /// `(submitted by smd)` for `(submitted by smd.444)`, since the id changes with each start of
+    /// `smd` and the job is the same. A path stays as it is.
+    pub(super) fn loaded_from(&self) -> Option<String> {
+        match self.submitted_by() {
+            Some(name) => Some(format!("(submitted by {name})")),
+            None => self.path.clone(),
+        }
     }
 }
 
@@ -100,7 +108,6 @@ pub(super) fn parse(dump: &str, uid: Option<u32>) -> Vec<Job> {
             match key {
                 "path" => job.path = value,
                 "program" => job.program = value,
-                "state" => job.state = value,
                 "parent bundle identifier" => job.parent_bundle = value,
                 "managed_by" => job.managed_by = value,
                 _ => {}
@@ -226,8 +233,8 @@ system/com.docker.vmnetd = {
         );
         assert_eq!(rex.arguments.len(), 2);
         assert_eq!(rex.arguments[1], "serve");
-        assert_eq!(rex.state.as_deref(), Some("running"));
         assert_eq!(rex.submitted_by(), None);
+        assert_eq!(rex.loaded_from(), rex.path);
 
         let spotify = &jobs[1];
         assert_eq!(spotify.program, None);
@@ -237,6 +244,7 @@ system/com.docker.vmnetd = {
             Some("com.apple.xpc.ServiceManagement")
         );
         assert_eq!(spotify.submitted_by(), Some("smd"));
+        assert_eq!(spotify.loaded_from().as_deref(), Some("(submitted by smd)"));
 
         let system: Vec<String> = parse(DUMP, None).iter().map(Job::name).collect();
         assert_eq!(
@@ -267,6 +275,12 @@ system/com.docker.vmnetd = {
             submitted("(submitted by smd[94095])").submitted_by(),
             Some("smd")
         );
+        assert_eq!(
+            submitted("(submitted by smd[94095])").loaded_from(),
+            submitted("(submitted by smd.17)").loaded_from(),
+            "no process id"
+        );
+        assert_eq!(Job::default().loaded_from(), None);
         assert_eq!(
             submitted("(submitted by runningboardd.521)").submitted_by(),
             Some("runningboardd")

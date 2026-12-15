@@ -151,8 +151,9 @@ case "$CLAUDE_FAKE_MODE:$n" in
 esac
 "#;
 
-/// A fake `gh`: `o/r` is a public repository with one npm dependency and one workflow;
-/// `o/missing` does not exist. Answers by the API path, its last argument. The head of `main`
+/// A fake `gh`: `o/r` is a public repository with one npm dependency, one workflow and one
+/// code scanning alert, whose push and update times change with every call (the fake's
+/// process id); `o/missing` does not exist. Answers by the API path, its last argument. The head of `main`
 /// is the one the fake agent wrote to `$CLAUDE_FAKE_COUNTER.main`, if any, and pull request 7
 /// is open from the branch it read from its prompt into `main`.
 const FAKE_GH: &str = r#"#!/bin/sh
@@ -160,7 +161,8 @@ PATH=/usr/bin:/bin
 for last; do :; done
 refuse() { echo "{\"message\":\"$2\",\"status\":\"$1\"}"; exit 1; }
 case "$last" in
-  repos/o/r) echo '{"default_branch":"main","private":false,"owner":{"type":"User"}}' ;;
+  repos/o/r) printf '{"default_branch":"main","private":false,"owner":{"type":"User"},
+    "pushed_at":"2026-12-15T%s"}\n' $$ ;;
   repos/o/r/git/ref/heads/main)
     sha=0000000000000000000000000000000000000001
     if [ -f "$CLAUDE_FAKE_COUNTER.main" ]; then sha=$(cat "$CLAUDE_FAKE_COUNTER.main"); fi
@@ -171,6 +173,8 @@ case "$last" in
     echo '"base":{"ref":"main","repo":{"full_name":"o/r"}}}' ;;
   repos/o/r/dependency-graph/sbom) echo '{"sbom":{"packages":[{"versionInfo":"4.17.20",
     "externalRefs":[{"referenceType":"purl","referenceLocator":"pkg:npm/lodash@4.17.20"}]}]}}' ;;
+  repos/o/r/code-scanning/alerts*) printf '[{"number":1,"state":"open","updated_at":"%s",
+    "rule":{"id":"js/xss"},"most_recent_instance":{"commit_sha":"%s"}}]\n' $$ $$ ;;
   repos/o/r/*alerts*) echo '[[]]' ;;
   repos/o/r/contents/.github/workflows) echo '[{"type":"file","name":"ci.yml"}]' ;;
   repos/o/r/contents/.github/workflows/ci.yml) echo 'on: pull_request_target' ;;
@@ -180,8 +184,9 @@ case "$last" in
 esac
 "#;
 
-/// A fake `ssh`: `web` answers as a Debian 12 server with one OS package and one listening
-/// socket; `down` cannot be reached. The marker is on stdin's first line, `marker=<hex>`.
+/// A fake `ssh`: `web` answers as a Debian 12 server with one OS package, one listening
+/// socket and one container, whose queue, process id and uptime change with every call (the
+/// fake's process id); `down` cannot be reached. The marker is on stdin's first line, `marker=<hex>`.
 const FAKE_SSH: &str = r#"#!/bin/sh
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 dest=$2
@@ -193,10 +198,14 @@ case "$dest" in
     printf '%s begin kernel\nLinux 6.1.0-28-amd64 x86_64\n%s end 0\n' "$m" "$m"
     printf '%s begin dpkg\nPackage: openssl\nStatus: install ok installed\n' "$m"
     printf 'Version: 3.0.15-1\n\n%s end 0\n' "$m"
-    for part in apk rpm docker-containers docker-images; do
+    for part in apk rpm docker-images; do
       printf '%s begin %s\n\n%s end 127\n' "$m" "$part" "$m"
     done
-    printf '%s begin listening\ntcp LISTEN 0.0.0.0:6379\n%s end 0\n' "$m" "$m"
+    printf '%s begin listening\nNetid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n' "$m"
+    printf 'tcp LISTEN %s 511 0.0.0.0:6379 0.0.0.0:* users:(("redis-server",pid=%s,fd=6))\n' $$ $$
+    printf '\n%s end 0\n' "$m"
+    printf '%s begin docker-containers\n{"Image":"redis:7","State":"running",' "$m"
+    printf '"Status":"Up %s seconds","RunningFor":"%s seconds"}\n\n%s end 0\n' $$ $$ "$m"
     ;;
   *) echo "ssh: Could not resolve hostname $dest" >&2; exit 255 ;;
 esac
@@ -888,7 +897,16 @@ fn servers_are_swept_after_the_repositories() {
 
     let dir = sandbox.target_dir("server-web");
     let listening = fs::read_to_string(dir.join("bundle/server/listening.txt")).unwrap();
-    assert_eq!(listening, "tcp LISTEN 0.0.0.0:6379");
+    assert_eq!(
+        listening,
+        "Netid State Local Address:Port Peer Address:Port\n\
+         tcp LISTEN 0.0.0.0:6379 0.0.0.0:* users:((\"redis-server\"))\n"
+    );
+    let containers = fs::read_to_string(dir.join("bundle/server/docker-containers.jsonl")).unwrap();
+    assert_eq!(
+        containers,
+        "{\"Image\":\"redis:7\",\"State\":\"running\",\"Status\":\"Up\"}\n"
+    );
     let system = fs::read_to_string(dir.join("bundle/server/system.json")).unwrap();
     assert!(system.contains("\"Debian:12\""), "{system}");
     let inventory = fs::read_to_string(dir.join("bundle/inventory.jsonl")).unwrap();
@@ -2183,6 +2201,31 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     let fourth = sandbox.newest_report("github-o--r");
     assert!(fourth.get("reused").is_none(), "{fourth}");
     assert_eq!(fourth["changes"]["resolved"], serde_json::json!([key]));
+}
+
+/// The fake server's queue, process ids and container uptime, and the fake repository's push
+/// and alert times, differ on every sweep: none of them is in the bundle, so the verdict holds.
+#[test]
+fn a_server_whose_sockets_and_containers_only_aged_reuses_the_last_verdict() {
+    let sandbox =
+        Sandbox::new("agent = \"claude\"\n\n[[servers]]\nname = \"web\"\nssh = \"web\"\n");
+    let sweep = |mode: &str| sandbox.cli(mode, &["sweep", "--target", "server:web"]);
+    assert!(sweep("server-issues").status.success());
+    let first = sandbox.newest_report_path("server-web");
+    let first_sweep = first
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap();
+    let key = sandbox.issue_key("server-web");
+
+    let out = sweep("crash");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let second = sandbox.newest_report("server-web");
+    assert_eq!(second["reused"], first_sweep.to_str().unwrap(), "{second}");
+    assert_eq!(second["issues"][0]["key"], key.as_str(), "{second}");
 }
 
 fn sweep_folders(sandbox: &Sandbox) -> Vec<(String, Vec<String>)> {
