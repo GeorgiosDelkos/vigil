@@ -49,6 +49,7 @@ issue() {
 }
 # The first "path" in the JSON lines file $1 that ends with $2.
 path() { grep -o '"path":"[^"]*'"$2"'"' "$1" | head -n 1 | cut -d'"' -f4; }
+SESSION=0f8fad5b-d9cb-469f-a165-70867728950e
 case "$CLAUDE_FAKE_MODE:$n" in
   ok:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   issue:*)
@@ -64,6 +65,18 @@ case "$CLAUDE_FAKE_MODE:$n" in
   keyboard:*) issue keyboard "$(path mac/keyboard.jsonl /tapper)" high ;;
   browser:*) issue item "$(path mac/persistence.jsonl /Extensions/abc)" medium ;;
   retry:1) echo '{"findings": [], "issues": [], "bogus": 1}' > findings.json ;;
+  resume:1|resume-lost:1|resume-silent:1)
+    echo '{"findings": [], "issues": [], "bogus": 1}' > findings.json
+    # Claude Code's JSON result: a retry continues its session.
+    echo '{"type": "result", "result": "first", "session_id": "'"$SESSION"'",
+      "modelUsage": {"m": {"outputTokens": 1}}}' | tr -d '\n'
+    echo ;;
+  resume:*)
+    echo '{"findings": [], "issues": []}' > findings.json
+    echo '{"type": "result", "result": "second", "modelUsage": {"m": {"outputTokens": 2}}}' ;;
+  resume-silent:*) ;;
+  resume-lost:2) echo "No conversation found with session ID: $SESSION" >&2; exit 1 ;;
+  resume-lost:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   retry:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   bad:*) echo 'not json' > findings.json ;;
   twice:1) echo 'first answer' > findings.json ;;
@@ -612,10 +625,93 @@ fn rejected_findings_are_retried_once_with_the_problems() {
     let log = fs::read_to_string(dir.join("agent-2.log")).unwrap();
     assert!(log.contains("was rejected"), "{log}");
     assert!(log.contains("unknown field"), "{log}");
+    assert!(
+        log.contains(
+            "-p Read PROMPT.md in the current directory and follow its instructions \
+                      exactly. Your findings.json was rejected"
+        ),
+        "without a session the retry starts afresh: {log}"
+    );
+    assert!(!log.contains("--resume"), "{log}");
     let rejected = fs::read_to_string(dir.join("bundle/findings.rejected.json")).unwrap();
     assert!(
         rejected.contains("bogus"),
         "the first answer is kept: {rejected}"
+    );
+}
+
+/// The flags of the fake agent's run logged in `log`, from the first after the prompt.
+fn flags(log: &str) -> &str {
+    let from = log
+        .find("--permission-mode")
+        .expect("the run's arguments are logged");
+    log[from..].lines().next().expect("the flags end the line")
+}
+
+#[test]
+fn a_retry_continues_the_agent_session_with_the_problems_alone() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n");
+    let out = sandbox.sweep("resume");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim(), "2");
+    let dir = sandbox.sweep_dir();
+    let first = fs::read_to_string(dir.join("agent-1.log")).unwrap();
+    let second = fs::read_to_string(dir.join("agent-2.log")).unwrap();
+    assert!(
+        second.contains(
+            "args: -p Your findings.json was rejected and moved to \
+                         findings.rejected.json; fix these problems"
+        ),
+        "{second}"
+    );
+    assert!(second.contains("unknown field"), "{second}");
+    assert!(!second.contains("PROMPT.md"), "{second}");
+    assert_eq!(
+        flags(&second),
+        format!(
+            "{} --resume 0f8fad5b-d9cb-469f-a165-70867728950e",
+            flags(&first)
+        ),
+        "the same restricted flags, and the session"
+    );
+    assert!(flags(&first).contains("--permission-mode dontAsk"));
+    let ledger = fs::read_to_string(sandbox.path().join("data/state/usage.jsonl")).unwrap();
+    assert_eq!(ledger.lines().count(), 2, "both runs count: {ledger}");
+    assert!(ledger.contains(r#""output":1"#) && ledger.contains(r#""output":2"#));
+}
+
+#[test]
+fn a_retry_whose_session_is_gone_starts_afresh() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n");
+    let out = sandbox.sweep("resume-lost");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(sandbox.runs().trim(), "3");
+    let dir = sandbox.sweep_dir();
+    let resumed = fs::read_to_string(dir.join("agent-2.log")).unwrap();
+    assert!(resumed.contains("--resume"), "{resumed}");
+    assert!(resumed.contains("No conversation found"), "{resumed}");
+    let fresh = fs::read_to_string(dir.join("agent-3.log")).unwrap();
+    assert!(
+        fresh.contains(
+            "-p Read PROMPT.md in the current directory and follow its instructions \
+                        exactly. Your findings.json was rejected"
+        ),
+        "{fresh}"
+    );
+    assert!(!fresh.contains("--resume"), "{fresh}");
+}
+
+#[test]
+fn a_resumed_run_that_exits_well_without_an_answer_is_not_run_again() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n");
+    let out = sandbox.sweep("resume-silent");
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("rejected twice"), "{stderr}");
+    assert_eq!(
+        sandbox.runs().trim(),
+        "2",
+        "its session was there: no fresh run"
     );
 }
 

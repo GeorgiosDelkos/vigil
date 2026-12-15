@@ -857,7 +857,6 @@ pub enum ReviewError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::PROMPT_LINE;
 
     fn target(keys: &[(u64, FixKind)]) -> TargetItems {
         TargetItems {
@@ -1116,7 +1115,10 @@ mod tests {
     #[test]
     fn the_retry_prompt_lists_the_problems() {
         let prompt = DECISIONS_FILE.retry_prompt(None, &["no decision for 1".to_owned()]);
-        assert!(prompt.starts_with(PROMPT_LINE));
+        assert!(
+            prompt.starts_with("Your decisions.json was rejected"),
+            "a resumed run gets it alone, a fresh one after the prompt line: {prompt}"
+        );
         assert!(prompt.contains("- no decision for 1"));
         let long = DECISIONS_FILE.retry_prompt(None, &["x".repeat(1000)]);
         assert!(long.ends_with(&format!("- {}", "x".repeat(DECISIONS_FILE.problem_chars))));

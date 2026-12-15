@@ -1,6 +1,7 @@
 //! Asking a restricted agent for the one file it writes in its bundle: a sweep's
 //! `findings.json`, a review's `decisions.json`. The agent runs, Vigil checks the file, and a
-//! file it rejects is set aside and asked for once more, with the problems listed.
+//! file it rejects is set aside and asked for once more, with the problems listed, in the same
+//! session where the agent can continue one.
 
 use std::fs;
 use std::io;
@@ -60,6 +61,12 @@ impl AnswerFile {
     /// the file it wrote with `validate`, once more with the problems if it is rejected.
     /// `progress` is told each attempt, from 1, before it starts.
     ///
+    /// The second attempt continues the first run's session when the agent reported one
+    /// (Claude Code), so it is given only [`Self::retry_prompt`] and keeps what it read;
+    /// otherwise, or when that resumed run exits non-zero without writing the file (its session
+    /// may not have been kept), it starts afresh with [`PROMPT_LINE`] before the retry prompt.
+    /// Each run logs to `agent-<n>.log`, `n` counting runs from 1.
+    ///
     /// A file that passes counts even when the agent then exits non-zero: the answer is in the
     /// file. An agent that cannot start, or exits non-zero without a file, is not retried, since
     /// the same command would fail the same way; one that wrote a file that cannot be read (a
@@ -79,15 +86,37 @@ impl AnswerFile {
         let path = bundle.join(file);
         let rejected = bundle.join(self.rejected);
         let mut prompt = PROMPT_LINE.to_owned();
+        // The first run's session and the retry prompt alone, to continue it with.
+        let mut resume: Option<(String, String)> = None;
+        let mut runs = 0;
         let mut last = Vec::new();
         for attempt in 1..=2 {
             progress(attempt);
-            let log = run.dir.join(format!("agent-{attempt}.log"));
-            let command = command(&bundle, &prompt).map_err(Unanswered::Agent)?;
-            let status = agent
-                .run(&command, &log, run.cancel, run.ledger)
-                .map_err(Unanswered::Agent)?;
-            let (problems, unread) = match findings::read(&path) {
+            let mut resuming = resume.take();
+            let (exited, log, answer) = loop {
+                runs += 1;
+                let log = run.dir.join(format!("agent-{runs}.log"));
+                let (text, session) = match &resuming {
+                    Some((session, retry)) => (retry.as_str(), Some(session)),
+                    None => (prompt.as_str(), None),
+                };
+                let mut built = command(&bundle, text).map_err(Unanswered::Agent)?;
+                if let Some(session) = session {
+                    agent.resume(&mut built, session);
+                }
+                let exited = agent
+                    .run(&built, &log, run.cancel, run.ledger)
+                    .map_err(Unanswered::Agent)?;
+                let answer = findings::read(&path);
+                let unwritten = !exited.status.success()
+                    && matches!(&answer, Err(e) if e.kind() == io::ErrorKind::NotFound);
+                if resuming.take().is_some() && unwritten {
+                    continue;
+                }
+                break (exited, log, answer);
+            };
+            let status = exited.status;
+            let (problems, unread) = match answer {
                 Ok(text) => match validate(&text) {
                     Ok(valid) => return Ok(valid),
                     Err(problems) => (problems, None),
@@ -113,7 +142,9 @@ impl AnswerFile {
                     source,
                 });
             }
-            prompt = self.retry_prompt(unread.as_ref(), &problems);
+            let retry = self.retry_prompt(unread.as_ref(), &problems);
+            prompt = format!("{PROMPT_LINE} {retry}");
+            resume = exited.session.map(|session| (session, retry));
         }
         Err(Unanswered::Rejected(last))
     }
@@ -131,9 +162,10 @@ impl AnswerFile {
         }
     }
 
-    /// The prompt of the second attempt: what happened to the first one's file (see
+    /// What the second attempt is told: what happened to the first one's file (see
     /// [`Self::previous`]), and its first [`Self::problems`] problems, each cut to
-    /// [`Self::problem_chars`].
+    /// [`Self::problem_chars`]. It is the whole prompt of a resumed run, which still has the
+    /// instructions; a fresh run gets [`PROMPT_LINE`] before it.
     pub(crate) fn retry_prompt(&self, unread: Option<&io::Error>, problems: &[String]) -> String {
         let listed: Vec<String> = problems
             .iter()
@@ -145,7 +177,7 @@ impl AnswerFile {
             n => format!("\n- and {n} more like these"),
         };
         format!(
-            "{PROMPT_LINE} Your {file} {previous}; fix these problems and write {file} again:\n- \
+            "Your {file} {previous}; fix these problems and write {file} again:\n- \
              {}{more}",
             listed.join("\n- "),
             file = self.file,

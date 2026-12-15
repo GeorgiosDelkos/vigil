@@ -81,7 +81,8 @@ Core modules (one concept each):
   fixes/<utc-timestamp>-all/{PROMPT.md, fixes.json, result.schema.json, agent.log, results.jsonl}
     (only while the fix runs: deleted once its run is in state/fixes.jsonl)
   sweeps/<utc-timestamp>[-n]/<target>/{bundle/, agent-1.log, agent-2.log, report.json, report.md}
-    (<target> is `mac`, `github-<owner>--<name>` or `server-<name>`)
+    (<target> is `mac`, `github-<owner>--<name>` or `server-<name>`; one log per agent run,
+    `agent-3.log` only when a resumed retry fell back to a fresh run, see "Sweep flow")
   reviews/<utc-timestamp>[-n]/{bundle/{PROMPT.md, items.json, decisions.schema.json,
     decisions.json}, agent-1.log, agent-2.log, plan.json, applied.json}
     (only the newest review with a plan is kept; see "Review")
@@ -925,8 +926,19 @@ Issues on a server name a file (`server/listening.txt`); there are no settings.
    candidate's verdict and reason, `findings.schema.json`, rendered prompt.
 5. Agent run: headless CLI in `bundle/` as cwd; agent writes `findings.json`. Skipped when
    the bundle is unchanged (see "Unchanged bundles").
-6. Validate with serde (strict). On failure, one retry with the error appended; then mark the
-   target failed.
+6. Validate with serde (strict). On failure, one retry with the problems; then mark the
+   target failed. The retry continues the first run's session where the agent reports one
+   (decided 2026-12-15): Claude Code's JSON result carries `session_id`, so the retry is the
+   same restricted command with `--resume <session_id>` added and only the problems as its
+   prompt ("Your findings.json was rejected and moved to findings.rejected.json; fix these
+   problems and write findings.json again: ..."), and the model does not read the ~29 KB
+   prompt and the bundle again. Every other flag is the same as the first run's, so the
+   sandbox, the denied credential paths and the absent MCP servers and network are too. A
+   session id is used only if it is 1 to 64 ASCII letters, digits and hyphens starting with a
+   letter or digit, and it is not stored. A resumed run that exits non-zero without writing the
+   file (its session was not kept) is followed by a fresh run, as is every retry of the other
+   agents, which report no session in text mode: the one-line prompt, then the problems. Both
+   runs are counted in the usage ledger.
 7. Key each finding and issue, apply dismissals, compare with the target's last sweep (see
    "Lifecycle"), write the report; the tray app updates and notifies on new critical/high.
 
@@ -1141,7 +1153,7 @@ with the docs in #103. Decided with the owner:
   reported done or opened a pull request still waiting are left out.
 - Vigil validates `decisions.json` strictly (every item exactly once, no other key, `fix` only
   for `run`, plain one-line reasons and summary) and retries once with the problems, as a
-  sweep does; then writes `plan.json` with each target's sweep time, so a plan a later sweep
+  sweep does (continuing the agent's session where it can); then writes `plan.json` with each target's sweep time, so a plan a later sweep
   overtook can be refused, and removes the older review folders.
 - Approving covers the dismissals too: a person still approves, each dismissal shows its
   reason, and any item can be unticked first. No fully automatic fixing: server fixes run
@@ -1409,7 +1421,8 @@ log, which reads as before, and appends one line to `state/usage.jsonl`: `at`, `
 (`sweep`, `review`, `fix`, `fix_all`), `target` (`all` for a review), `agent`, `turns`,
 `duration_ms`, `error`, and per model `input`, `output`, `cache_read`, `cache_write` and
 `cost_usd` (Claude Code's own list-price figure). Nothing else of the result is kept (it also
-carries a credential expiry and a session id). An error result without `result`
+carries a credential expiry, and a session id, which a retry uses in memory to continue the
+run; see "Sweep flow"). An error result without `result`
 (`error_max_turns`, `error_during_execution`) leaves its subtype and `errors` in the log
 instead, so a failed run still says why. Only the result's line changes, in place: the log is
 rewritten only as a regular file (no link, no FIFO, which a full-access fix agent could leave),
@@ -1483,8 +1496,9 @@ run of spaces (which would push a second command out of sight in the confirmatio
 runs: `eval $'a\x3b b'`), except the documented `. <dir>/nvm.sh && nvm ...`. A command naming
 a script (`bash ./x.sh`, or the nvm form's sourced file) still runs what that script holds;
 the rule keeps the line's shape visible, not what the programs it names do. It retries once
-with the first 50 errors appended to the prompt (the prompt is one argument, under macOS's
-1 MiB `ARG_MAX`), the rejected file kept as `findings.rejected.json`; a second
+with the first 50 errors in the prompt (one argument, under macOS's 1 MiB `ARG_MAX`), in the
+same session for Claude Code (see "Sweep flow"), the rejected file kept as
+`findings.rejected.json`; a second
 failure marks the target failed. A valid file counts even if the agent then exits non-zero; an
 agent that exits non-zero without one is not retried. One sweep runs at a time: it holds a
 `flock` on `sweeps/.lock`, which the system releases when the process ends.

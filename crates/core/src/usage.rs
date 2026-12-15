@@ -132,6 +132,9 @@ struct ClaudeResult {
     duration_ms: u64,
     #[serde(default, rename = "modelUsage")]
     model_usage: BTreeMap<String, ClaudeModelUsage>,
+    /// The session, which a retry continues (`--resume`); not recorded.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,31 +153,29 @@ struct ClaudeModelUsage {
 }
 
 /// After a Claude Code run: finds its JSON result in `log`, puts the final message back in its
-/// place so the log reads as in text mode, and records the usage in `ledger`. Best effort: a
-/// log without a result (the run was stopped, or a stand-in agent wrote text) stays as it is,
-/// and a ledger that cannot be written loses that run's line, not the run.
-pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
-    let Ok(bytes) = paths::read_capped(log, LOG_LIMIT + 1) else {
-        return;
-    };
+/// place so the log reads as in text mode, and records the usage in `ledger`. Returns the run's
+/// session id, when the result has one that [`session_id`] accepts. Best effort: a log without a
+/// result (the run was stopped, or a stand-in agent wrote text) stays as it is and gives no
+/// session, and a ledger that cannot be written loses that run's line, not the run.
+pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<String> {
+    let bytes = paths::read_capped(log, LOG_LIMIT + 1).ok()?;
     if bytes.len() as u64 > LOG_LIMIT {
-        return;
+        return None;
     }
     let mut start = 0;
-    let Some((line, result)) = bytes.split(|b| *b == b'\n').find_map(|line| {
+    let (line, result) = bytes.split(|b| *b == b'\n').find_map(|line| {
         let at = start;
         start += line.len() + 1;
         let result: ClaudeResult = serde_json::from_slice(line).ok()?;
         (result.kind == "result").then_some((at..at + line.len(), result))
-    }) else {
-        return;
-    };
+    })?;
     // Only the result's line changes; whatever else the log holds stays byte for byte.
     let mut readable = bytes[..line.start].to_vec();
     readable.extend_from_slice(message(&result).as_bytes());
     readable.extend_from_slice(&bytes[line.end..]);
     drop(paths::overwrite_regular(log, &readable));
 
+    let session = result.session_id.as_deref().and_then(session_id);
     let models = result
         .model_usage
         .into_iter()
@@ -200,6 +201,17 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
         models,
     };
     drop(append(ledger.data_dir, &entry));
+    session
+}
+
+/// `id` as a session id to pass to `--resume`: Claude Code's are UUIDs. Anything else is refused
+/// rather than passed on as an argument: 1 to 64 ASCII letters, digits and hyphens, starting
+/// with a letter or digit, so it cannot read as a flag.
+fn session_id(id: &str) -> Option<String> {
+    let plain = id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    plain.then(|| id.to_owned())
 }
 
 /// What a text-mode run would have printed: the final message, or for an error result without
@@ -313,6 +325,7 @@ mod tests {
             "type": "result", "subtype": "success", "is_error": false, "num_turns": 7,
             "duration_ms": 1200, "result": message, "total_cost_usd": 0.5,
             "credential_expires_at": "2026-12-26T20:37:42.539Z",
+            "session_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
             "modelUsage": {"claude-opus-5-5": {
                 "inputTokens": 10, "outputTokens": 200, "cacheReadInputTokens": 3000,
                 "cacheCreationInputTokens": 400, "costUSD": 0.5, "contextWindow": 1_000_000
@@ -333,15 +346,19 @@ mod tests {
         )
         .unwrap();
 
-        take_claude_result(&log, &ledger(&data_dir));
+        let session = take_claude_result(&log, &ledger(&data_dir));
 
+        assert_eq!(
+            session.as_deref(),
+            Some("0f8fad5b-d9cb-469f-a165-70867728950e")
+        );
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
             format!("{stderr}\nWrote findings.json.\nDone.\n")
         );
         let ledger = fs::read_to_string(data_dir.state_dir().join(LEDGER)).unwrap();
         assert!(
-            !ledger.contains("credential"),
+            !ledger.contains("credential") && !ledger.contains("0f8fad5b"),
             "only the usage is kept: {ledger}"
         );
         let entry: Entry = serde_json::from_str(ledger.trim()).unwrap();
@@ -361,6 +378,24 @@ mod tests {
                 cost_usd: 0.5,
             }
         );
+    }
+
+    #[test]
+    fn only_a_plain_session_id_is_passed_on() {
+        for id in ["0f8fad5b-d9cb-469f-a165-70867728950e", "a", &"a".repeat(64)] {
+            assert_eq!(session_id(id).as_deref(), Some(id), "{id}");
+        }
+        for id in [
+            "",
+            "-x",
+            "--fork-session",
+            "a b",
+            "a/b",
+            "é",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(session_id(id), None, "{id}");
+        }
     }
 
     #[test]

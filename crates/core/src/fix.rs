@@ -817,8 +817,8 @@ fn run_agent(setup: &Setup, dir: &Path, cancel: &Cancel, ledger: &Ledger<'_>) ->
         .agent
         .run(&command, &dir.join(AGENT_LOG), cancel, ledger)
     {
-        Ok(status) => Ran {
-            exit_code: status.code(),
+        Ok(exited) => Ran {
+            exit_code: exited.status.code(),
             stopped: None,
         },
         Err(e @ (AgentError::Cancelled { .. } | AgentError::Watch { .. })) => Ran {
