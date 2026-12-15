@@ -55,7 +55,7 @@ pub(crate) fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
             busy,
             view: popover_view(targets),
             agent: config.as_ref().and_then(|c| c.agent).map(AgentKind::name),
-            schedule: config.map(|c| c.schedule.to_string()).unwrap_or_default(),
+            schedule: config.map_or_default(|c| c.schedule.to_string()),
             problem,
             disk: disk
                 .join()
