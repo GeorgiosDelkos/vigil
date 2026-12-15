@@ -186,6 +186,29 @@ fn failing_tool_is_reported_and_the_rest_still_count() {
     assert!(stdout.contains("apple:macos"), "{stdout}");
 }
 
+#[test]
+fn the_node_on_path_counts_when_no_other_place_has_its_version() {
+    let sandbox = Sandbox::new();
+    sandbox.tool("node", "echo v21.0.0");
+    fs::create_dir_all(sandbox.path().join(".nvm/versions/node/v22.1.0")).unwrap();
+    let out = sandbox.inventory("");
+
+    let stdout = text(&out.stdout);
+    let found: Vec<String> = stdout
+        .lines()
+        .map(|line| {
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            format!("{} {}", c["found_in"]["kind"], c["version"])
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [r#""node" "21.0.0""#, r#""version_manager" "22.1.0""#],
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 /// A tool's stderr is quoted in the warning, so escape sequences in it must not reach the
 /// terminal: here an OSC 52 clipboard write and a right-to-left override.
 #[test]

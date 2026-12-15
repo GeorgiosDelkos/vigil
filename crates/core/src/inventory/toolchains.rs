@@ -32,22 +32,40 @@ pub(super) fn macos(inventory: &mut Inventory, cancel: &Cancel) {
     }
 }
 
-pub(super) fn collect(inventory: &mut Inventory, cancel: &Cancel) {
-    rustup(inventory, cancel);
+/// The toolchain sources, in the order their components are listed. Each reads on its own, so
+/// `Inventory::collect_mac` runs them side by side.
+pub(super) const SOURCES: [fn(&mut Inventory, &Cancel); 7] = [
+    rustup,
+    cargo_install,
+    node,
+    npm_global,
+    python,
+    uv_tool,
+    pipx,
+];
+
+fn cargo_install(inventory: &mut Inventory, cancel: &Cancel) {
     let source = InventorySource::CargoInstall;
     if let Some(output) = inventory.run(source.clone(), "cargo", &["install", "--list"], cancel) {
         inventory.absorb(source, parse_cargo_install(&output));
     }
+}
+
+fn node(inventory: &mut Inventory, cancel: &Cancel) {
     let source = InventorySource::Node;
     if let Some(output) = inventory.run(source.clone(), "node", &["--version"], cancel) {
         inventory.absorb(source, parse_node_version(&output));
     }
-    npm_global(inventory, cancel);
-    python(inventory, cancel);
+}
+
+fn uv_tool(inventory: &mut Inventory, cancel: &Cancel) {
     let source = InventorySource::UvTool;
     if let Some(output) = inventory.run(source.clone(), "uv", &["tool", "list"], cancel) {
         inventory.absorb(source, parse_uv_tools(&output));
     }
+}
+
+fn pipx(inventory: &mut Inventory, cancel: &Cancel) {
     let source = InventorySource::Pipx;
     if let Some(output) = inventory.run(source.clone(), "pipx", &["list", "--json"], cancel) {
         inventory.absorb(source, parse_pipx(&output));
