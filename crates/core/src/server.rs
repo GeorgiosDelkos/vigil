@@ -591,14 +591,12 @@ fn stable_status(status: &str) -> String {
         return status.to_owned();
     }
     let mut out = status.split(' ').next().unwrap_or(status).to_owned();
-    let mut rest = status;
-    while let Some(open) = rest.find('(') {
-        let Some(close) = rest[open..].find(')') else {
-            break;
-        };
-        out.push(' ');
-        out.push_str(&rest[open..=open + close]);
-        rest = &rest[open + close + 1..];
+    for group in status.split('(').skip(1) {
+        if let Some((inner, _)) = group.split_once(')') {
+            out.push_str(" (");
+            out.push_str(inner);
+            out.push(')');
+        }
     }
     out
 }
@@ -1729,6 +1727,7 @@ Version: 1
             ("Created", "Created"),
             ("Removal In Progress", "Removal In Progress"),
             ("Up 1 hour (unclosed", "Up"),
+            ("Up 1 hour (a) (b) ago", "Up (a) (b)"),
         ] {
             assert_eq!(stable_status(status), stable, "{status}");
             let line = |status: &str| format!("{{\"Status\":\"{status}\",\"Size\":3}}\n");
