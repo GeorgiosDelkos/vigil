@@ -46,22 +46,13 @@ impl Cache {
         kind: &str,
         key: &str,
     ) -> Result<Option<T>, FeedError> {
-        self.read_with(kind, key, |file| serde_json::from_reader(file))
-    }
-
-    /// [`Cache::read`], parsing the file with `parse`, which can stop before its end. Its
-    /// error reads as absent, unless it is the file's own read error.
-    pub(crate) fn read_with<T>(
-        &self,
-        kind: &str,
-        key: &str,
-        parse: impl FnOnce(BufReader<File>) -> serde_json::Result<T>,
-    ) -> Result<Option<T>, FeedError> {
         let path = self.path(kind, key)?;
-        let parsed = File::open(&path).and_then(|file| match parse(BufReader::new(file)) {
-            Ok(value) => Ok(Some(value)),
-            Err(e) if e.is_io() => Err(io::Error::from(e)),
-            Err(_) => Ok(None),
+        let parsed = File::open(&path).and_then(|file| {
+            match serde_json::from_reader(BufReader::new(file)) {
+                Ok(value) => Ok(Some(value)),
+                Err(e) if e.is_io() => Err(io::Error::from(e)),
+                Err(_) => Ok(None),
+            }
         });
         match parsed {
             Ok(value) => Ok(value),

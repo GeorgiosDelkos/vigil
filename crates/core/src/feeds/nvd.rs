@@ -16,11 +16,9 @@
 //! product, or that NVD rejected, stays cached until the next full fetch. That errs towards
 //! showing the agent too much, which it can dismiss, rather than too little.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io;
 use std::io::Write as _;
 use std::ops::ControlFlow;
 use std::process::Command;
@@ -33,13 +31,7 @@ use std::time::Instant;
 use jiff::SignedDuration;
 use jiff::Timestamp;
 use serde::Deserialize;
-use serde::Deserializer as _;
 use serde::Serialize;
-use serde::de;
-use serde::de::DeserializeSeed;
-use serde::de::IgnoredAny;
-use serde::de::MapAccess;
-use serde::de::Visitor;
 use serde_json::value::RawValue;
 
 use crate::config::History;
@@ -549,113 +541,24 @@ pub(super) fn prepare(feeds: &Feeds, products: &[&Product], cancelled: &dyn Fn()
 }
 
 /// When `product`'s cache was fetched, if [`fetch`] would bring it up to date with a delta now:
-/// it is not fresh, not too old for a delta, and the product is not skipped. Reads only the
-/// start of the cache ([`Head`]).
+/// it is not fresh, not too old for a delta, and the product is not skipped. Reads only what
+/// that needs of the cache.
 fn due_since(feeds: &Feeds, product: &Product, now: Timestamp) -> Option<Timestamp> {
+    #[derive(Deserialize)]
+    struct Due {
+        fetched_at: Timestamp,
+        #[expect(
+            clippy::zero_sized_map_values,
+            reason = "the records are skipped: only whether there are any matters here"
+        )]
+        cves: BTreeMap<String, serde::de::IgnoredAny>,
+    }
     let name = product.cache_name();
     let key = cache_key(&name).ok()?;
-    let head = feeds.cache.read_with("nvd", key, Head::read).ok()??;
-    let at = head.fetched_at;
-    let skipped = skip_cve_request(feeds, key, head.has_cves, now).unwrap_or(true);
+    let due: Due = feeds.cache.read("nvd", key).ok()??;
+    let at = due.fetched_at;
+    let skipped = skip_cve_request(feeds, key, !due.cves.is_empty(), now).unwrap_or(true);
     (!is_fresh(at, now) && delta_window(at, now).is_some() && !skipped).then_some(at)
-}
-
-/// What [`due_since`] needs of a product's cache: when it was fetched, and whether it holds any
-/// CVE. [`ProductCache`] is written with `fetched_at` first, so reading stops at the first CVE's
-/// id: the CVEs, tens of MB for some products, are left to [`fetch`], which parses them once a
-/// sweep. A cache written in another order is read whole.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Head {
-    fetched_at: Timestamp,
-    has_cves: bool,
-}
-
-impl Head {
-    fn read<R: io::Read>(reader: R) -> serde_json::Result<Self> {
-        let stopped = Cell::new(None);
-        let mut de = serde_json::Deserializer::from_reader(reader);
-        // serde cannot leave a map unfinished without an error: the visitor fails on purpose
-        // once it has the head, and leaves it in `stopped`.
-        let parsed = (&mut de).deserialize_map(HeadVisitor { stopped: &stopped });
-        match stopped.take() {
-            Some(head) => Ok(head),
-            None => parsed.and_then(|head| de.end().map(|()| head)),
-        }
-    }
-}
-
-struct HeadVisitor<'a> {
-    stopped: &'a Cell<Option<Head>>,
-}
-
-impl<'de> Visitor<'de> for HeadVisitor<'_> {
-    type Value = Head;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an NVD product cache")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Head, A::Error> {
-        let mut fetched_at = None;
-        let mut has_cves = None;
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "fetched_at" => fetched_at = Some(map.next_value()?),
-                "cves" => {
-                    has_cves = Some(map.next_value_seed(AnyCve {
-                        fetched_at,
-                        stopped: self.stopped,
-                    })?);
-                }
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(Head {
-            fetched_at: fetched_at.ok_or_else(|| de::Error::missing_field("fetched_at"))?,
-            has_cves: has_cves.ok_or_else(|| de::Error::missing_field("cves"))?,
-        })
-    }
-}
-
-/// Whether the `cves` map holds a CVE. With `fetched_at` already read, the head is complete
-/// at the first CVE's id: it goes in `stopped`, and reading stops there.
-struct AnyCve<'a> {
-    fetched_at: Option<Timestamp>,
-    stopped: &'a Cell<Option<Head>>,
-}
-
-impl<'de> DeserializeSeed<'de> for AnyCve<'_> {
-    type Value = bool;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for AnyCve<'_> {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map of CVEs")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        if map.next_key::<IgnoredAny>()?.is_none() {
-            return Ok(false);
-        }
-        if let Some(fetched_at) = self.fetched_at {
-            self.stopped.set(Some(Head {
-                fetched_at,
-                has_cves: true,
-            }));
-            return Err(de::Error::custom("stopped at the first CVE"));
-        }
-        map.next_value::<IgnoredAny>()?;
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(true)
-    }
 }
 
 /// Adds to `cves` the CVEs of the [`Shared`] delta that name `product` and returns where its
@@ -889,8 +792,6 @@ fn advisories(cves: BTreeMap<String, Box<RawValue>>, history: History) -> Vec<Ad
         .collect()
 }
 
-/// A product's cached CVEs. `fetched_at` comes first, so it is written first and [`Head`] can
-/// stop before the CVEs.
 #[derive(Debug, Serialize, Deserialize)]
 struct ProductCache {
     fetched_at: Timestamp,
@@ -1253,67 +1154,6 @@ mod tests {
         cached(&cache, "abseil", &[], -days(2), false);
         feeds.nvd(&product("abseil"), History::All).unwrap();
         assert_eq!(server.requests().len(), 4);
-    }
-
-    /// The head is read without the CVEs: what follows the first CVE's id is never parsed,
-    /// so it can be anything.
-    #[test]
-    fn the_head_stops_at_the_first_cve() {
-        let at: Timestamp = "2026-11-08T00:00:00Z".parse().unwrap();
-        let head = |text: &str| Head::read(text.as_bytes()).ok();
-        let full = Head {
-            fetched_at: at,
-            has_cves: true,
-        };
-        let empty = Head {
-            fetched_at: at,
-            has_cves: false,
-        };
-        let written = ProductCache {
-            fetched_at: at,
-            cves: BTreeMap::from([(
-                "CVE-1".to_owned(),
-                RawValue::from_string("{}".to_owned()).unwrap(),
-            )]),
-        };
-        let written = serde_json::to_string(&written).unwrap();
-        assert_eq!(head(&written), Some(full));
-        let cut = written.find("CVE-1").unwrap() + "CVE-1\"".len();
-        assert_eq!(head(&format!("{} not JSON", &written[..cut])), Some(full));
-
-        let at = r#""2026-11-08T00:00:00Z""#;
-        assert_eq!(
-            head(&format!(r#"{{"fetched_at":{at},"cves":{{}}}}"#)),
-            Some(empty)
-        );
-        assert_eq!(
-            head(&format!(
-                r#"{{"x":[1],"fetched_at":{at},"cves":{{}},"y":2}}"#
-            )),
-            Some(empty),
-            "other fields are skipped"
-        );
-        // With the CVEs first, the whole file is read, and must parse.
-        let cves_first = format!(r#"{{"cves":{{"CVE-1":{{}},"CVE-2":[]}},"fetched_at":{at}}}"#);
-        assert_eq!(head(&cves_first), Some(full));
-        assert_eq!(head(&format!("{cves_first} x")), None);
-        assert_eq!(
-            head(&format!(
-                r#"{{"cves":{{"CVE-1":{{}},"CVE-2"}},"fetched_at":{at}}}"#
-            )),
-            None
-        );
-        assert_eq!(
-            head(&format!(r#"{{"fetched_at":{at},"cves":{{}}}} x"#)),
-            None
-        );
-
-        assert_eq!(head(&format!(r#"{{"fetched_at":{at}}}"#)), None);
-        assert_eq!(head(r#"{"cves":{}}"#), None);
-        assert_eq!(head(r#"{"fetched_at":"yesterday","cves":{}}"#), None);
-        assert_eq!(head(&format!(r#"{{"fetched_at":{at},"cves":[]}}"#)), None);
-        assert_eq!(head("[]"), None);
-        assert_eq!(head(""), None);
     }
 
     #[test]
