@@ -537,7 +537,7 @@ fn start_sweep(
     let config = runner.config();
     let pending = match &only {
         Some(targets) => targets.clone(),
-        None => config.as_ref().map(target_names).unwrap_or_default(),
+        None => config.as_ref().map_or_default(target_names),
     };
     spawn_job(
         app,

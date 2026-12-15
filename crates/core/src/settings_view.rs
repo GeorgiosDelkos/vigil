@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::agent::AgentKind;
+use crate::config::AgentJob;
 use crate::config::Config;
 use crate::config::History;
 use crate::config::Schedule;
@@ -149,6 +150,26 @@ pub struct ModelView {
     pub listed: bool,
     /// What the field for a typed model says while empty.
     pub hint: &'static str,
+    /// Each job's own model and effort level, in the order of [`AgentJob::ALL`].
+    pub jobs: Vec<JobChoice>,
+    /// The effort levels the agent's CLI names, to suggest; `None` when it takes no effort
+    /// level, so the effort fields are not shown.
+    pub efforts: Option<&'static str>,
+}
+
+/// What one job runs with, as [`crate::Setting::Job`] takes it; blank for unset.
+#[derive(Debug, Serialize)]
+pub struct JobChoice {
+    /// The job.
+    pub job: AgentJob,
+    /// Its model field's label: "Model for sweeps".
+    pub label: &'static str,
+    /// Its effort field's label: "Effort for sweeps".
+    pub effort_label: &'static str,
+    /// Its own model, or blank for the agent's.
+    pub model: String,
+    /// Its effort level, or blank for the CLI's own default.
+    pub effort: String,
 }
 
 /// A provider and its models.
@@ -438,6 +459,37 @@ fn model_view(config: &Config, detected: &Detected, agent: AgentKind) -> ModelVi
             "Another model"
         } else {
             "Model name, as --model takes it"
+        },
+        jobs: AgentJob::ALL
+            .into_iter()
+            .map(|job| {
+                let own = config.jobs.get(&(job, agent));
+                JobChoice {
+                    job,
+                    label: match job {
+                        AgentJob::Sweep => "Model for sweeps",
+                        AgentJob::Review => "Model for reviews",
+                        AgentJob::Fix => "Model for fixes",
+                    },
+                    effort_label: match job {
+                        AgentJob::Sweep => "Effort for sweeps",
+                        AgentJob::Review => "Effort for reviews",
+                        AgentJob::Fix => "Effort for fixes",
+                    },
+                    model: own
+                        .and_then(|o| o.model.as_ref())
+                        .map_or_else(String::new, |m| m.as_str().to_owned()),
+                    effort: own
+                        .and_then(|o| o.effort.as_ref())
+                        .map_or_else(String::new, |e| e.as_str().to_owned()),
+                }
+            })
+            .collect(),
+        efforts: match agent {
+            AgentKind::Claude => Some("low, medium, high, xhigh or max"),
+            AgentKind::Grok => Some("none, minimal, low, medium, high, xhigh or max"),
+            AgentKind::Opencode => Some("the provider's variant: minimal, high, max"),
+            AgentKind::Codex | AgentKind::Gemini => None,
         },
     }
 }
@@ -752,6 +804,79 @@ mod tests {
         let gemma = &model.providers[1].models[0];
         assert_eq!(gemma.sub.as_deref(), Some("ollama/gemma4:e4b"));
         assert_eq!(model.providers[1].label, "ollama");
+    }
+
+    #[test]
+    fn each_job_shows_its_own_model_and_effort_blank_when_unset() {
+        let text = r#"
+            agent = "claude"
+            [jobs.sweep.claude]
+            model = "sonnet"
+            effort = "low"
+            [jobs.fix.claude]
+            effort = "max"
+            [jobs.review.grok]
+            model = "grok-4.5"
+        "#;
+        let view = settings_view(&config(text), &detected(), Path::new(HOME));
+        let model = view.model.as_ref().unwrap();
+        let jobs: Vec<_> = model
+            .jobs
+            .iter()
+            .map(|j| {
+                (
+                    j.job,
+                    j.label,
+                    j.effort_label,
+                    j.model.as_str(),
+                    j.effort.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            jobs,
+            [
+                (
+                    AgentJob::Sweep,
+                    "Model for sweeps",
+                    "Effort for sweeps",
+                    "sonnet",
+                    "low"
+                ),
+                (
+                    AgentJob::Review,
+                    "Model for reviews",
+                    "Effort for reviews",
+                    "",
+                    ""
+                ),
+                (
+                    AgentJob::Fix,
+                    "Model for fixes",
+                    "Effort for fixes",
+                    "",
+                    "max"
+                ),
+            ]
+        );
+        assert_eq!(model.efforts, Some("low, medium, high, xhigh or max"));
+
+        for agent in [
+            AgentKind::Claude,
+            AgentKind::Grok,
+            AgentKind::Codex,
+            AgentKind::Gemini,
+            AgentKind::Opencode,
+        ] {
+            let text = format!("agent = \"{}\"", agent.binary());
+            let view = settings_view(&config(&text), &detected(), Path::new(HOME));
+            let efforts = view.model.unwrap().efforts;
+            assert_eq!(
+                efforts.is_some(),
+                agent.effort_flag().is_some(),
+                "{agent}: effort fields only for a CLI that takes one"
+            );
+        }
     }
 
     #[test]

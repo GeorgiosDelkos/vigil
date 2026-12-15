@@ -42,6 +42,7 @@ use serde::Serialize;
 use crate::cancel;
 use crate::cancel::Cancel;
 use crate::cancel::Ended;
+use crate::config::Effort;
 use crate::config::ModelName;
 use crate::inventory::InventoryError;
 use crate::login_shell;
@@ -50,6 +51,7 @@ use crate::login_shell::PATH_MARK;
 use crate::paths;
 use crate::usage;
 use crate::usage::Ledger;
+use crate::usage::Session;
 
 /// The one line every agent is given; the real instructions are in the bundle's `PROMPT.md`.
 pub(crate) const PROMPT_LINE: &str =
@@ -300,6 +302,22 @@ impl AgentKind {
         }
     }
 
+    /// The flag that sets the reasoning effort, or `None` for a CLI without one, whose effort
+    /// setting is ignored. Checked on 2026-12-15: `claude --help` (2.1.347, `--effort`: low,
+    /// medium, high, xhigh, max), `grok --help` and its headless-mode guide (1.0.106,
+    /// `--reasoning-effort`: none, minimal, low, medium, high, xhigh, max), `opencode run
+    /// --help` (1.19.6, `--variant`, the provider's levels). Gemini CLI has none in its flags;
+    /// codex sets it only through `-c model_reasoning_effort=...`, not checked here as codex
+    /// is not installed, so it is left out.
+    pub fn effort_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("--effort"),
+            Self::Grok => Some("--reasoning-effort"),
+            Self::Opencode => Some("--variant"),
+            Self::Codex | Self::Gemini => None,
+        }
+    }
+
     /// Who serves the agent's models, or `None` for opencode, whose model names start with
     /// their provider.
     pub(crate) fn provider(self) -> Option<&'static str> {
@@ -486,8 +504,9 @@ impl AgentKind {
     }
 
     /// Starts the arguments of a headless run: the subcommand codex and opencode need, then
-    /// the chosen model. Every CLI takes `--model` (checked on 2026-11-07 in each `--help`, and
-    /// for codex in its CLI reference); it comes before the prompt, which codex and opencode
+    /// the chosen model and effort level. Every CLI takes `--model` (checked on 2026-11-07 in
+    /// each `--help`, and for codex in its CLI reference); an effort level goes only to a CLI
+    /// with an [`Self::effort_flag`]. Both come before the prompt, which codex and opencode
     /// take as their last argument.
     fn start_args(self, command: &mut Command, located: &Located) {
         match self {
@@ -498,15 +517,28 @@ impl AgentKind {
         if let Some(model) = &located.model {
             command.arg("--model").arg(model.as_str());
         }
+        if let (Some(effort), Some(flag)) = (&located.effort, self.effort_flag()) {
+            command.arg(flag).arg(effort.as_str());
+        }
+    }
+
+    /// Adds to `command`, from [`Self::restricted_command`], the flag that continues the
+    /// earlier run's `session` instead of starting a new one; every other flag, the sandbox and
+    /// permission ones included, stays as built. Only Claude Code reports a session
+    /// ([`Exited::session`]), so only its runs are continued. `--resume <session-id>` checked in
+    /// `claude --help` (2.1.347) on 2026-12-15.
+    pub(crate) fn resume(self, command: &mut Command, session: &str) {
+        debug_assert_eq!(self, Self::Claude, "only Claude Code reports a session");
+        command.arg("--resume").arg(session);
     }
 
     /// Runs `command`, from [`Self::sweep_command`] or [`Self::fix_command`], with its stdout
     /// and stderr in `log`, and waits for it. It runs under the `cancel` module's watchdog, so
     /// it stops when this process ends, and `cancel` stops it and everything it started.
     /// Returns its exit status: what a failure means depends on whether it wrote its result
-    /// file, which is the caller's to check. A Claude Code run's usage goes to `ledger`, and its
-    /// log is left as text (`usage::take_claude_result`). There is no time limit: an agent can take many
-    /// minutes, and the user chose to let it run.
+    /// file, which is the caller's to check. A Claude Code run's usage goes to `ledger`, its
+    /// log is left as text, and its session is returned (`usage::take_claude_result`). There
+    /// is no time limit: an agent can take many minutes, and the user chose to let it run.
     ///
     /// # Errors
     ///
@@ -518,7 +550,7 @@ impl AgentKind {
         log: &Path,
         cancel: &Cancel,
         ledger: &Ledger<'_>,
-    ) -> Result<ExitStatus, AgentError> {
+    ) -> Result<Exited, AgentError> {
         // The watchdog shell always starts, so a binary that has gone is caught here; the
         // binary is the login shell's absolute path.
         if !Path::new(command.get_program()).is_file() {
@@ -550,10 +582,12 @@ impl AgentKind {
                         source: io::Error::other(reason),
                     });
                 }
-                if self == Self::Claude {
-                    usage::take_claude_result(log, ledger);
-                }
-                Ok(status)
+                let session = if self == Self::Claude {
+                    usage::take_claude_result(log, ledger)
+                } else {
+                    None
+                };
+                Ok(Exited { status, session })
             }
             Ok(Ended::Cancelled) => Err(AgentError::Cancelled { agent: self }),
             Err(source) => Err(AgentError::Watch {
@@ -562,6 +596,15 @@ impl AgentKind {
             }),
         }
     }
+}
+
+/// How an agent run ended.
+#[derive(Debug)]
+pub(crate) struct Exited {
+    pub(crate) status: ExitStatus,
+    /// The session it ran in, which [`AgentKind::resume`] can continue: Claude Code's, when
+    /// its result named one.
+    pub(crate) session: Option<Session>,
 }
 
 impl fmt::Display for AgentKind {
@@ -693,12 +736,24 @@ pub(crate) struct Located {
     path: OsString,
     /// The model it runs with, or `None` for its own default.
     model: Option<ModelName>,
+    /// The effort level it runs with, or `None` for its own default.
+    effort: Option<Effort>,
 }
 
 impl Located {
     /// The model it runs with, or `None` for its own default.
     pub(crate) fn model(&self) -> Option<&ModelName> {
         self.model.as_ref()
+    }
+
+    /// The effort level it runs with, or `None` for its own default.
+    pub(crate) fn effort(&self) -> Option<&Effort> {
+        self.effort.as_ref()
+    }
+
+    /// The same agent running at `effort`.
+    pub(crate) fn with_effort(self, effort: Option<Effort>) -> Self {
+        Self { effort, ..self }
     }
 
     /// An agent at `binary` with its default model, for tests of code that only passes it on.
@@ -708,6 +763,7 @@ impl Located {
             binary: binary.to_owned(),
             path: OsString::from("/usr/bin:/bin"),
             model: None,
+            effort: None,
         }
     }
 
@@ -738,6 +794,7 @@ fn parse_located(stdout: &str, model: Option<&ModelName>) -> Option<Located> {
         binary,
         path: OsString::from(absolute_entries(lines[path_at + 1])),
         model: model.cloned(),
+        effort: None,
     })
 }
 
@@ -834,6 +891,7 @@ mod tests {
             data_dir,
             job: Job::Sweep,
             target: "mac",
+            counted: None,
         }
     }
 
@@ -903,6 +961,44 @@ mod tests {
         let sweep = AgentKind::Claude.sweep_command(&default, bundle.path(), "P");
         let args = words(&sweep.unwrap());
         assert!(!args.iter().any(|a| a == "--model"), "{args:?}");
+    }
+
+    #[test]
+    fn an_effort_level_goes_only_to_a_cli_that_takes_one() {
+        let at = Located::at(Path::new("/bin/x")).with_effort(Some("high".parse().unwrap()));
+        let bundle = tempfile::tempdir().unwrap();
+        for kind in ALL {
+            let sweep = words(&kind.sweep_command(&at, bundle.path(), "P").unwrap());
+            let review = words(
+                &kind
+                    .restricted_command(&at, bundle.path(), "P", "decisions.json")
+                    .unwrap(),
+            );
+            let fix = words(&kind.fix_command(&at, Path::new("/f"), "P"));
+            let flag = match kind {
+                AgentKind::Claude => Some("--effort"),
+                AgentKind::Grok => Some("--reasoning-effort"),
+                AgentKind::Opencode => Some("--variant"),
+                AgentKind::Codex | AgentKind::Gemini => None,
+            };
+            assert_eq!(kind.effort_flag(), flag);
+            let skip = usize::from(matches!(kind, AgentKind::Codex | AgentKind::Opencode));
+            for args in [&sweep, &review, &fix] {
+                let start: Vec<&str> = args.iter().skip(skip).take(2).map(String::as_str).collect();
+                match flag {
+                    Some(flag) => assert_eq!(start, [flag, "high"], "{kind}: {args:?}"),
+                    None => assert!(!args.iter().any(|a| a == "high"), "{kind}: {args:?}"),
+                }
+            }
+        }
+        let both = Located::at(Path::new("/bin/x"))
+            .with_model("opus".parse().unwrap())
+            .with_effort(Some("low".parse().unwrap()));
+        let args = words(&AgentKind::Claude.fix_command(&both, Path::new("/f"), "P"));
+        assert_eq!(args[..4], ["--model", "opus", "--effort", "low"]);
+        let none = Located::at(Path::new("/bin/x")).with_effort(None);
+        let args = words(&AgentKind::Claude.fix_command(&none, Path::new("/f"), "P"));
+        assert!(!args.iter().any(|a| a == "--effort"), "{args:?}");
     }
 
     /// The config name, the binary and the display name are the same word, so a user who
@@ -1430,10 +1526,11 @@ mod tests {
         );
 
         let fail = script(tmp.path(), "fail", "exit 3");
-        let status = AgentKind::Gemini
+        let exited = AgentKind::Gemini
             .run(&sweep(&fail), &log, &Cancel::new(), &ledger)
             .unwrap();
-        assert_eq!(status.code(), Some(3));
+        assert_eq!(exited.status.code(), Some(3));
+        assert!(exited.session.is_none());
 
         let missing = tmp.path().join("missing");
         let err = AgentKind::Gemini
@@ -1445,21 +1542,23 @@ mod tests {
     #[test]
     fn a_claude_run_records_its_usage_and_keeps_its_log_readable() {
         let tmp = tempfile::tempdir().unwrap();
-        let result = r#"{"type":"result","result":"Fixed it.","num_turns":2,"modelUsage":{"m":{"outputTokens":5}}}"#;
+        let result = r#"{"type":"result","result":"Fixed it.","num_turns":2,"session_id":"s-1","modelUsage":{"m":{"outputTokens":5}}}"#;
         let agent = script(tmp.path(), "agent", &format!("echo '{result}'"));
         let data_dir = DataDir::new(tmp.path().join("data"));
         let log = tmp.path().join("agent.log");
         for kind in [AgentKind::Gemini, AgentKind::Claude] {
-            kind.run(
-                &kind.fix_command(&Located::at(&agent), tmp.path(), "P"),
-                &log,
-                &Cancel::new(),
-                &test_ledger(&data_dir),
-            )
-            .unwrap();
+            let exited = kind
+                .run(
+                    &kind.fix_command(&Located::at(&agent), tmp.path(), "P"),
+                    &log,
+                    &Cancel::new(),
+                    &test_ledger(&data_dir),
+                )
+                .unwrap();
             let text = fs::read_to_string(&log).unwrap();
             let ledger = data_dir.state_dir().join("usage.jsonl");
             if kind == AgentKind::Claude {
+                assert_eq!(exited.session.map(|s| s.id).as_deref(), Some("s-1"));
                 assert_eq!(text, "Fixed it.\n");
                 assert!(
                     fs::read_to_string(ledger)
@@ -1467,6 +1566,7 @@ mod tests {
                         .contains(r#""output":5"#)
                 );
             } else {
+                assert!(exited.session.is_none());
                 assert_eq!(text.trim(), result, "only Claude Code's output is read");
                 assert!(!ledger.exists());
             }
@@ -1484,7 +1584,7 @@ mod tests {
         // So a regression to a blocking open cannot hang this test; the link tests of the
         // regular-file open catch it instead.
         paths::release_fifo(&tmp.path().join("agent.log"));
-        let status = AgentKind::Claude
+        let exited = AgentKind::Claude
             .run(
                 &AgentKind::Claude.fix_command(&Located::at(&swap), tmp.path(), "P"),
                 &tmp.path().join("agent.log"),
@@ -1492,7 +1592,11 @@ mod tests {
                 &test_ledger(&DataDir::new(tmp.path())),
             )
             .unwrap();
-        assert_eq!(status.code(), Some(0), "it ran, and the run returned");
+        assert_eq!(
+            exited.status.code(),
+            Some(0),
+            "it ran, and the run returned"
+        );
     }
 
     #[test]

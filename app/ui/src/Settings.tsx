@@ -9,6 +9,7 @@ import {
   createEffect,
   createResource,
   createSignal,
+  untrack,
 } from "solid-js";
 
 import { Icon } from "./icons.tsx";
@@ -365,7 +366,14 @@ function Agent(props: Props) {
           )}
         </Show>
       </Field>
-      <Show when={props.view.model}>{(model) => <Model model={model()} save={props.save} />}</Show>
+      <Show when={props.view.model}>
+        {(model) => (
+          <>
+            <Model model={model()} save={props.save} />
+            <Jobs model={model()} save={props.save} />
+          </>
+        )}
+      </Show>
       <p class="fld-foot">
         Agents are found through your login shell, the same way a sweep starts them.
       </p>
@@ -539,6 +547,94 @@ function Model(props: { model: ModelView; save: Props["save"] }) {
         </Show>
       </Field>
     </>
+  );
+}
+
+type JobView = ModelView["jobs"][number];
+
+/** Each job's own model and effort level, folded away: most people run one model for all. */
+function Jobs(props: { model: ModelView; save: Props["save"] }) {
+  const set = () => props.model.jobs.filter((j) => j.model !== "" || j.effort !== "").length;
+  // Open at first when a job has its own settings; after that only the user opens or closes
+  // it, so clearing the last one does not fold it away under the pointer.
+  const opened = untrack(set) > 0;
+  return (
+    <details class="fld-more" open={opened}>
+      <summary>Per-job models{set() > 0 ? ` (${set()} set)` : ""}</summary>
+      <p class="fld-hint" id="jobs-hint">
+        Blank runs the model above
+        {props.model.efforts === null
+          ? ". This agent takes no effort level."
+          : ` at the agent's own effort. Effort: ${props.model.efforts}.`}
+      </p>
+      <For each={props.model.jobs}>
+        {(job) => (
+          <JobFields
+            agent={props.model.agent}
+            job={job}
+            efforts={props.model.efforts}
+            save={props.save}
+          />
+        )}
+      </For>
+    </details>
+  );
+}
+
+/** One job's fields, saved together. A new view from Rust replaces the job, and with it what
+ * was typed; a refused save keeps it. */
+function JobFields(props: {
+  agent: string;
+  job: JobView;
+  efforts: string | null;
+  save: Props["save"];
+}) {
+  const [model, setModel] = createSignal(props.job.model);
+  const [effort, setEffort] = createSignal(props.job.effort);
+  const changed = () => model().trim() !== props.job.model || effort().trim() !== props.job.effort;
+  const id = `job-${props.job.job}`;
+  return (
+    <form
+      class="job"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void props.save({
+          kind: "job",
+          job: props.job.job,
+          agent: props.agent,
+          model: model(),
+          effort: props.efforts === null ? props.job.effort : effort(),
+        });
+      }}
+    >
+      <label for={`${id}-model`}>{props.job.label}</label>
+      <div class="fld-custom">
+        <input
+          id={`${id}-model`}
+          class="field grow mono"
+          placeholder="Same as default"
+          aria-describedby="jobs-hint"
+          autocomplete="off"
+          value={model()}
+          onInput={(e) => setModel(e.currentTarget.value)}
+        />
+        <Show when={props.efforts !== null}>
+          <input
+            id={`${id}-effort`}
+            class="field effort mono"
+            placeholder="Effort"
+            aria-label={props.job.effort_label}
+            aria-describedby="jobs-hint"
+            autocomplete="off"
+            value={effort()}
+            onInput={(e) => setEffort(e.currentTarget.value)}
+          />
+        </Show>
+        <button type="submit" class="btn" disabled={!changed()}>
+          Save
+        </button>
+      </div>
+    </form>
   );
 }
 

@@ -8,6 +8,7 @@
 //!
 //! State lives in plain files under a [`DataDir`], configured by [`Config`].
 
+mod age;
 mod agent;
 mod apply;
 mod ask;
@@ -27,6 +28,7 @@ mod login_shell;
 mod marked;
 mod matching;
 mod package;
+mod parallel;
 mod paths;
 mod popover;
 mod prompts;
@@ -54,11 +56,15 @@ pub use crate::apply::run_apply;
 pub use crate::bundle::BundleError;
 pub use crate::cancel::Cancel;
 pub use crate::cancel::clean_up_interrupted;
+pub use crate::config::AgentJob;
 pub use crate::config::Config;
 pub use crate::config::ConfigProblem;
+pub use crate::config::Effort;
 pub use crate::config::History;
+pub use crate::config::JobSetting;
 pub use crate::config::LoadConfigError;
 pub use crate::config::ModelName;
+pub use crate::config::ParseEffortError;
 pub use crate::config::ParseModelNameError;
 pub use crate::config::ParseRepoSlugError;
 pub use crate::config::RemoteDir;
@@ -78,6 +84,7 @@ pub use crate::feeds::Crowded;
 pub use crate::feeds::FeedError;
 pub use crate::feeds::Feeds;
 pub use crate::feeds::Kev;
+pub use crate::feeds::KevCatalog;
 pub use crate::feeds::KeychainError;
 pub use crate::feeds::NvdAccess;
 pub use crate::feeds::NvdCves;

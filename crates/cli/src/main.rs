@@ -9,6 +9,8 @@ use anyhow::Context as _;
 use clap::ArgGroup;
 use clap::Parser;
 use clap::Subcommand;
+use vigil_core::AgentJob;
+use vigil_core::AgentKind;
 use vigil_core::ApplyError;
 use vigil_core::ApplyPlan;
 use vigil_core::ApplyProgress;
@@ -981,11 +983,29 @@ fn advisories(
         ));
     };
 
-    let kev = feeds.kev();
-    if let Err(e) = &kev {
-        fail("CISA KEV catalog, known_exploited is null", e);
-    }
-    let kev = kev.as_ref().ok();
+    let kev = match feeds.kev() {
+        Ok(catalog) => {
+            if let Some(e) = &catalog.stale {
+                warn(&format!(
+                    "CISA KEV catalog: cached copy, as fetching failed or the catalog sent was \
+                     refused: {}",
+                    error_chain(e)
+                ));
+            }
+            if let Some(e) = &catalog.cache_error {
+                warn(&format!(
+                    "CISA KEV catalog cache, so it is downloaded again next time: {}",
+                    error_chain(e)
+                ));
+            }
+            Some(catalog.kev)
+        }
+        Err(e) => {
+            fail("CISA KEV catalog, known_exploited is null", &e);
+            None
+        }
+    };
+    let kev = kev.as_ref();
 
     if !packages.is_empty() {
         // Packages given here are language packages, which OSV is asked about by name.
@@ -1105,7 +1125,11 @@ fn summary(config: &Config) -> String {
         History::Since(since) => format!("since {}", since.date()),
     };
 
-    let mut out = format!("agent: {agent}\nschedule: {schedule}\nhistory: {history}\n");
+    let mut out = format!("agent: {agent}\n");
+    if let Some(agent) = config.agent {
+        out.push_str(&models(config, agent));
+    }
+    out.push_str(&format!("schedule: {schedule}\nhistory: {history}\n"));
     for dir in &config.project_dirs {
         out.push_str(&format!("mac project dir: {}\n", dir.display()));
     }
@@ -1137,6 +1161,32 @@ fn summary(config: &Config) -> String {
         out.push_str(&format!("server: {} ({conn})\n", server.name));
         for dir in &server.dirs {
             out.push_str(&format!("server {} dir: {}\n", server.name, dir.as_str()));
+        }
+    }
+    out
+}
+
+/// The models and effort levels `agent` runs with that the config sets, one line each:
+/// nothing when it runs its own default everywhere.
+fn models(config: &Config, agent: AgentKind) -> String {
+    let mut out = String::new();
+    if let Some(model) = config.models.get(&agent) {
+        out.push_str(&format!("model: {model}\n"));
+    }
+    for job in AgentJob::ALL {
+        let Some(own) = config.jobs.get(&(job, agent)) else {
+            continue;
+        };
+        if let Some(model) = &own.model {
+            out.push_str(&format!("{job} model: {model}\n"));
+        }
+        if let Some(effort) = &own.effort {
+            let ignored = if agent.effort_flag().is_none() {
+                format!(" (ignored: {agent} takes no effort level)")
+            } else {
+                String::new()
+            };
+            out.push_str(&format!("{job} effort: {effort}{ignored}\n"));
         }
     }
     out

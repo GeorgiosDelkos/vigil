@@ -29,6 +29,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::age::MAX_REUSE_AGE;
+use crate::age::within;
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
 use crate::agent::Located;
@@ -36,6 +38,7 @@ use crate::ask;
 use crate::ask::AnswerFile;
 use crate::ask::Unanswered;
 use crate::cancel::Cancel;
+use crate::config::AgentJob;
 use crate::config::Config;
 use crate::config::ModelName;
 use crate::findings;
@@ -268,7 +271,7 @@ pub fn review(
     if open.iter().all(|t| t.items.is_empty()) {
         return Ok(None);
     }
-    let (agent, located) = sweep::locate_configured(config)?;
+    let (agent, located) = sweep::locate_configured(config, AgentJob::Review)?;
     let reviews = data_dir.reviews_dir();
     fs::create_dir_all(&reviews).map_err(|source| ReviewError::Write {
         path: reviews.clone(),
@@ -287,8 +290,9 @@ pub fn review(
     let judge_now = Judge {
         agent: agent.name().to_owned(),
         model: located.model().map(|m| m.as_str().to_owned()),
+        effort: located.effort().map(|e| e.as_str().to_owned()),
     };
-    let reused = reusable(data_dir, &prompt, &judge_now, &open);
+    let reused = reusable(data_dir, &prompt, &judge_now, &open, reviewed);
     let input = serde_json::to_string_pretty(&input(&open, &reused)).expect("the items serialize");
     write(bundle.join("items.json"), &input)?;
 
@@ -334,9 +338,9 @@ pub fn review(
     answer.decisions.extend(
         reused
             .iter()
-            .map(|(key, (decision, reason))| (*key, *decision, reason.clone())),
+            .map(|(key, (decision, reason, _))| (*key, *decision, reason.clone())),
     );
-    let decided = record(&judge_now, &open, &answer);
+    let decided = record(&judge_now, &open, &answer, &reused, reviewed);
     let path = dir.join(DECIDED);
     let json = serde_json::to_string(&decided).expect("the decisions serialize");
     paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
@@ -356,14 +360,18 @@ pub fn review(
 /// decision, which the next review reuses for the items that have not changed.
 const DECIDED: &str = "decided.json";
 
-/// Decisions the last review made that hold for items unchanged since, by item key.
-type Reused = BTreeMap<FindingKey, (Decision, String)>;
+/// Decisions the last review made that hold for items unchanged since, by item key, each with
+/// when the agent made it.
+type Reused = BTreeMap<FindingKey, (Decision, String, Timestamp)>;
 
 /// The agent and model of a review.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Judge {
     agent: String,
     model: Option<String>,
+    /// Left out when the CLI's default ran, as in records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
 }
 
 /// What [`DECIDED`] holds.
@@ -380,17 +388,30 @@ struct DecidedItem {
     input: serde_json::Value,
     decision: Decision,
     reason: String,
+    /// When the review whose agent made the decision started, carried by every review that
+    /// reuses it. `None` in a file written before it was recorded: such a decision counts as
+    /// made when that file's review started.
+    #[serde(default)]
+    decided_at: Option<Timestamp>,
 }
 
 /// The last review's decisions that still hold: those of the newest review with a plan, when
 /// it ran the same prompt with the same agent and model, for each open item whose input is the
-/// same as when its decision was made. An item with a fix reported is asked about again: its
-/// entry does not show that fix. Anything that cannot be read reuses nothing.
-fn reusable(data_dir: &DataDir, prompt: &str, judge: &Judge, open: &[TargetItems]) -> Reused {
+/// same as when its decision was made, and whose decision the agent made within
+/// [`MAX_REUSE_AGE`] of `now`, this review's start. An item with a fix reported is asked
+/// about again: its entry does not show that fix. Anything that cannot be read reuses nothing.
+fn reusable(
+    data_dir: &DataDir,
+    prompt: &str,
+    judge: &Judge,
+    open: &[TargetItems],
+    now: Timestamp,
+) -> Reused {
     let Ok(Some(last)) = crate::apply::latest_plan(data_dir) else {
         return Reused::new();
     };
     let dir = last.dir();
+    let last_reviewed = last.plan().reviewed;
     let same_prompt = paths::read_capped(&dir.join("bundle").join("PROMPT.md"), 1 << 20)
         .is_ok_and(|bytes| bytes == prompt.as_bytes());
     let decided = paths::read_capped(&dir.join(DECIDED), 64 << 20)
@@ -414,13 +435,22 @@ fn reusable(data_dir: &DataDir, prompt: &str, judge: &Judge, open: &[TargetItems
                 .items
                 .iter()
                 .find(|d| d.key == key && d.input == input)?;
-            Some((key, (earlier.decision, earlier.reason.clone())))
+            let decided_at = earlier.decided_at.unwrap_or(last_reviewed);
+            within(decided_at, now, MAX_REUSE_AGE)
+                .then(|| (key, (earlier.decision, earlier.reason.clone(), decided_at)))
         })
         .collect()
 }
 
-/// [`DECIDED`] for this review: every open item with its decision, the agent's or reused.
-fn record(judge: &Judge, open: &[TargetItems], answer: &Decided) -> DecidedFile {
+/// [`DECIDED`] for this review, which started at `reviewed`: every open item with its decision,
+/// the agent's, made now, or reused, made when `reused` says.
+fn record(
+    judge: &Judge,
+    open: &[TargetItems],
+    answer: &Decided,
+    reused: &Reused,
+    reviewed: Timestamp,
+) -> DecidedFile {
     let items = open
         .iter()
         .flat_map(|t| t.items.iter().map(move |item| (t, item)))
@@ -431,11 +461,13 @@ fn record(judge: &Judge, open: &[TargetItems], answer: &Decided) -> DecidedFile 
                 .iter()
                 .find(|(k, _, _)| *k == key)
                 .map(|(_, d, r)| (*d, r.clone()))?;
+            let decided_at = reused.get(&key).map_or(reviewed, |(_, _, at)| *at);
             Some(DecidedItem {
                 key,
                 input: judged_input(t, item),
                 decision,
                 reason,
+                decided_at: Some(decided_at),
             })
         })
         .collect();
@@ -443,6 +475,7 @@ fn record(judge: &Judge, open: &[TargetItems], answer: &Decided) -> DecidedFile 
         judge: Judge {
             agent: judge.agent.clone(),
             model: judge.model.clone(),
+            effort: judge.effort.clone(),
         },
         items,
     }
@@ -638,6 +671,7 @@ fn judge(
         data_dir,
         job: Job::Review,
         target: "all",
+        counted: None,
     };
     let asked = ask::Run {
         agent,
@@ -857,7 +891,6 @@ pub enum ReviewError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::PROMPT_LINE;
 
     fn target(keys: &[(u64, FixKind)]) -> TargetItems {
         TargetItems {
@@ -939,7 +972,7 @@ mod tests {
     #[test]
     fn items_decided_by_the_last_review_are_not_asked_about() {
         let open = [target(&[(1, FixKind::Run), (2, FixKind::Run)])];
-        let reused = Reused::from([(fk(2), (Decision::Dismiss, "r".to_owned()))]);
+        let reused = Reused::from([(fk(2), (Decision::Dismiss, "r".to_owned(), Timestamp::now()))]);
         let decided = validate(&answer(&[(key(1), "fix", "r")]), &open, &reused).unwrap();
         assert_eq!(decided.decisions.len(), 1);
         let problems = validate(
@@ -955,6 +988,92 @@ mod tests {
             "{problems:?}"
         );
         assert!(validate(&answer(&[]), &open, &reused).is_err());
+    }
+
+    /// Saves a review started at `reviewed` in `data_dir` that decided every item of `keys`,
+    /// those in `reused` as that says, the rest by its agent, and returns its `decided.json`.
+    fn save_review(
+        data_dir: &DataDir,
+        reviewed: Timestamp,
+        keys: &[u64],
+        reused: &Reused,
+    ) -> PathBuf {
+        let items = || {
+            let pairs: Vec<(u64, FixKind)> = keys.iter().map(|&k| (k, FixKind::Run)).collect();
+            vec![target(&pairs)]
+        };
+        let answer = || Decided {
+            summary: "s".to_owned(),
+            decisions: keys
+                .iter()
+                .map(|&k| (fk(k), Decision::Leave, "r".to_owned()))
+                .collect(),
+        };
+        let dir = data_dir
+            .reviews_dir()
+            .join(reviewed.strftime("%Y%m%dT%H%M%SZ").to_string());
+        fs::create_dir_all(dir.join("bundle")).unwrap();
+        fs::write(dir.join("bundle/PROMPT.md"), "prompt").unwrap();
+        let decided = record(&judge(), &items(), &answer(), reused, reviewed);
+        fs::write(dir.join(DECIDED), serde_json::to_string(&decided).unwrap()).unwrap();
+        let plan = plan(reviewed, AgentKind::Claude, None, answer(), items());
+        fs::write(dir.join("plan.json"), serde_json::to_string(&plan).unwrap()).unwrap();
+        dir.join(DECIDED)
+    }
+
+    fn judge() -> Judge {
+        Judge {
+            agent: "claude".to_owned(),
+            model: None,
+            effort: None,
+        }
+    }
+
+    #[test]
+    fn decisions_are_reused_for_a_week_from_when_the_agent_made_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path().to_owned());
+        let open = [target(&[(1, FixKind::Run), (2, FixKind::Run)])];
+        let days = |n: i64| SignedDuration::from_hours(24 * n);
+        let start: Timestamp = "2026-11-05T10:00:00Z".parse().unwrap();
+        let reused_at = |now: Timestamp| reusable(&data_dir, "prompt", &judge(), &open, now);
+
+        // The agent decided item 1 at the start; item 2 is new a day later.
+        save_review(&data_dir, start, &[1], &Reused::new());
+        let kept = reused_at(start + days(1));
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), [fk(1)]);
+        assert_eq!(kept[&fk(1)].2, start, "dated by the agent's decision");
+        save_review(&data_dir, start + days(1), &[1, 2], &kept);
+
+        // Six days on, both are kept, item 1 still dated by the first review.
+        let six = start + days(7) - SignedDuration::from_secs(1);
+        let kept = reused_at(six);
+        assert_eq!(kept[&fk(1)].2, start);
+        assert_eq!(kept[&fk(2)].2, start + days(1));
+        let decided = save_review(&data_dir, six, &[1, 2], &kept);
+
+        // A week after the first decision, item 1 is asked about again, though the review that
+        // last kept it is a second old; item 2 is not.
+        let kept = reused_at(start + days(7));
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), [fk(2)]);
+        assert!(reused_at(start + days(8)).is_empty());
+        assert!(
+            reused_at(start - SignedDuration::from_secs(1)).is_empty(),
+            "nothing is decided in the future"
+        );
+
+        // A file from before the time was recorded: each decision counts as made when that
+        // review started.
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&decided).unwrap()).unwrap();
+        for item in file["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("decided_at").unwrap();
+        }
+        fs::write(&decided, file.to_string()).unwrap();
+        let kept = reused_at(start + days(7));
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[&fk(1)].2, six);
+        assert!(reused_at(six + days(7)).is_empty());
     }
 
     #[test]
@@ -1116,7 +1235,10 @@ mod tests {
     #[test]
     fn the_retry_prompt_lists_the_problems() {
         let prompt = DECISIONS_FILE.retry_prompt(None, &["no decision for 1".to_owned()]);
-        assert!(prompt.starts_with(PROMPT_LINE));
+        assert!(
+            prompt.starts_with("Your decisions.json was rejected"),
+            "a resumed run gets it alone, a fresh one after the prompt line: {prompt}"
+        );
         assert!(prompt.contains("- no decision for 1"));
         let long = DECISIONS_FILE.retry_prompt(None, &["x".repeat(1000)]);
         assert!(long.ends_with(&format!("- {}", "x".repeat(DECISIONS_FILE.problem_chars))));

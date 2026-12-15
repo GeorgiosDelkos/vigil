@@ -7,7 +7,10 @@
 //! is fetched again, which is the recovery for any damage.
 
 use std::fs;
+use std::fs::File;
 use std::io;
+use std::io::BufReader;
+use std::io::BufWriter;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -36,15 +39,23 @@ impl Cache {
     /// Returns the cached value, or `None` when there is none or it does not parse.
     ///
     /// Any other read failure (permissions, a failing disk) is an error, so it is not mistaken
-    /// for an empty cache.
+    /// for an empty cache. The file is parsed as it is read, never held whole: a product's NVD
+    /// cache can be over 30 MB.
     pub(crate) fn read<T: DeserializeOwned>(
         &self,
         kind: &str,
         key: &str,
     ) -> Result<Option<T>, FeedError> {
         let path = self.path(kind, key)?;
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(serde_json::from_str(&text).ok()),
+        let parsed = File::open(&path).and_then(|file| {
+            match serde_json::from_reader(BufReader::new(file)) {
+                Ok(value) => Ok(Some(value)),
+                Err(e) if e.is_io() => Err(io::Error::from(e)),
+                Err(_) => Ok(None),
+            }
+        });
+        match parsed {
+            Ok(value) => Ok(value),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(FeedError::Cache { path, source }),
         }
@@ -58,13 +69,17 @@ impl Cache {
     ) -> Result<(), FeedError> {
         let path = self.path(kind, key)?;
         let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string(value)
-            .expect("cached values are records parsed from JSON, which always serialize");
-
+        // Streamed, so a large value is never held as text as well.
+        let write = || {
+            let mut file = BufWriter::new(File::create(&tmp)?);
+            serde_json::to_writer(&mut file, value)?;
+            file.into_inner().map_err(io::IntoInnerError::into_error)?;
+            Ok(())
+        };
         let result = path
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&tmp, text))
+            .and_then(|()| write())
             .and_then(|()| fs::rename(&tmp, &path));
         result.map_err(|source: io::Error| FeedError::Cache { path, source })
     }
@@ -118,6 +133,16 @@ mod tests {
 
         let result = cache.read::<u32>("osv", "A-1");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(result, Err(FeedError::Cache { .. })), "{result:?}");
+    }
+
+    #[test]
+    fn a_read_failure_while_parsing_is_an_error_not_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().to_owned());
+        // A folder opens, but reading it fails.
+        fs::create_dir_all(tmp.path().join("osv/A-1.json")).unwrap();
+        let result = cache.read::<u32>("osv", "A-1");
         assert!(matches!(result, Err(FeedError::Cache { .. })), "{result:?}");
     }
 

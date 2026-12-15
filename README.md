@@ -315,6 +315,10 @@ agent = "claude"                 # claude, grok, codex, gemini or opencode
 [models]
 claude = "opus"                  # optional, per agent; the agent's default otherwise
 
+[jobs.sweep.claude]              # optional, per job (sweep, review, fix) and agent
+model = "sonnet"                 # instead of [models] for this job only
+effort = "low"                   # claude, grok and opencode only; codex and gemini ignore it
+
 [schedule]
 every_hours = 6                  # run by the menu-bar app; leave unset to sweep on demand
 review = true                    # after a scheduled sweep, plan what to fix (the default)
@@ -349,7 +353,7 @@ other users can write to or that belongs to another user. It also holds:
 | `sweeps/<time>/<target>/` | One folder per target (`mac`, `github-<owner>--<name>`, `server-<name>`). Only each target's newest sweep is kept, and its newest with a verdict when the newest has none; a sweep removes the target's older folders once its report is written |
 | `sweeps/<time>/<target>/report.{json,md}` | The target's report |
 | `sweeps/<time>/<target>/bundle/` | What the agent read, and the `findings.json` it wrote |
-| `sweeps/<time>/<target>/agent-<n>.log` | The agent's output, one log per attempt |
+| `sweeps/<time>/<target>/agent-<n>.log` | The agent's output, one log per agent run |
 | `sweeps/<time>/<target>/judged-by.json` | The agent and model that judged the verdict; a later sweep with the same bundle and judge reuses it instead of running the agent |
 | `fixes/<time>-<key>/` | A running fix's prompt, the agent's log and its result; deleted once the run is recorded |
 | `reviews/<time>/` | The newest review: what the agent read (`bundle/`), its log, `plan.json`, the plan Vigil validated, and `applied.json` once it is applied |
@@ -421,7 +425,9 @@ Homebrew or its own installer starts as it does in a terminal, whether its `PATH
 `.zprofile` or `.zshrc`. This runs your shell startup files, as opening a terminal does. If
 they fail or take more than 10 seconds, a login shell without `.zshrc` (`-lc`) is used
 instead. The CLI run from a terminal already has your terminal's `PATH` and uses `-lc`. The
-model each agent uses is set in Settings or in `[models]`.
+model each agent uses is set in Settings or in `[models]`; a sweep, review or fix can run
+another model, and an effort level, from Settings (Per-job models, under the model) or
+`[jobs.<job>.<agent>]`. Blank or left out, a job runs the agent's model at its own effort.
 
 ## Project layout
 

@@ -183,14 +183,23 @@ impl Feeds {
         nvd::product_known(self, product)
     }
 
-    /// Downloads the current CISA Known Exploited Vulnerabilities catalog.
+    /// Returns the CISA Known Exploited Vulnerabilities catalog.
+    ///
+    /// A catalog cached in the last hour is returned without a request. After that CISA is
+    /// asked whether the catalog changed since it was cached (`If-None-Match`,
+    /// `If-Modified-Since`), and sends it again only when it did. A catalog is refused, like an
+    /// unreachable one, when it lacks its version, lists fewer than 1000 vulnerabilities or
+    /// holds an id that is not a CVE. When CISA cannot be asked or its catalog is refused, the
+    /// cached catalog under a week old is returned with the reason in [`KevCatalog::stale`].
+    ///
+    /// A cache that cannot be read is treated as absent, and one that cannot be written does not
+    /// fail the fetch; either is reported in [`KevCatalog::cache_error`].
     ///
     /// # Errors
     ///
-    /// Fails on a network or decoding error, and with [`FeedError::Unexpected`] for a catalog
-    /// that lacks its version, lists fewer than 1000 vulnerabilities or holds an id that is not
-    /// a CVE.
-    pub fn kev(&self) -> Result<Kev, FeedError> {
+    /// Fails when CISA cannot be asked or its catalog is refused and nothing is cached, or only
+    /// a catalog a week old or more ([`FeedError::TooOld`]).
+    pub fn kev(&self) -> Result<KevCatalog, FeedError> {
         kev::fetch(self)
     }
 }
@@ -226,6 +235,19 @@ pub struct NvdCves {
     pub advisories: Vec<Advisory>,
     /// Why NVD could not be asked, when `advisories` are the CVEs cached by an earlier fetch.
     pub stale: Option<FeedError>,
+}
+
+/// The result of [`Feeds::kev`].
+#[derive(Debug)]
+pub struct KevCatalog {
+    /// The catalog.
+    pub kev: Kev,
+    /// Why CISA could not be asked, or its catalog was refused, when `kev` is the catalog cached
+    /// by an earlier fetch.
+    pub stale: Option<FeedError>,
+    /// Why the catalog cache could not be read or written. The catalog is current all the
+    /// same; the next sweep just asks CISA again.
+    pub cache_error: Option<FeedError>,
 }
 
 /// One OSV lookup: a package, and the installed version for packages whose ecosystem is
@@ -413,6 +435,19 @@ pub enum FeedError {
     NvdRefused {
         /// The status of the refusal, 403 or 429.
         status: u16,
+    },
+    /// The source could not be asked or its answer was refused, and its cached copy is too old
+    /// to stand in.
+    #[error(
+        "the cached copy from {} is more than a week old and was not used",
+        checked.strftime("%Y-%m-%d")
+    )]
+    TooOld {
+        /// When the source last served or confirmed the cached copy.
+        checked: Timestamp,
+        /// Why the source could not be used.
+        #[source]
+        source: Box<Self>,
     },
     /// A source returned an id that cannot be a cache file name.
     #[error("refusing advisory or product id {id:?}: not a safe file name")]
