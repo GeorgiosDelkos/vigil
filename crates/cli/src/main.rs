@@ -983,11 +983,29 @@ fn advisories(
         ));
     };
 
-    let kev = feeds.kev();
-    if let Err(e) = &kev {
-        fail("CISA KEV catalog, known_exploited is null", e);
-    }
-    let kev = kev.as_ref().ok();
+    let kev = match feeds.kev() {
+        Ok(catalog) => {
+            if let Some(e) = &catalog.stale {
+                warn(&format!(
+                    "CISA KEV catalog: cached copy, as fetching failed or the catalog sent was \
+                     refused: {}",
+                    error_chain(e)
+                ));
+            }
+            if let Some(e) = &catalog.cache_error {
+                warn(&format!(
+                    "CISA KEV catalog cache, so it is downloaded again next time: {}",
+                    error_chain(e)
+                ));
+            }
+            Some(catalog.kev)
+        }
+        Err(e) => {
+            fail("CISA KEV catalog, known_exploited is null", &e);
+            None
+        }
+    };
+    let kev = kev.as_ref();
 
     if !packages.is_empty() {
         // Packages given here are language packages, which OSV is asked about by name.

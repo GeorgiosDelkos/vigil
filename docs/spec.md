@@ -1608,10 +1608,20 @@ not an OSV ecosystem, so formulae go through NVD.
   rules, and "Version pre-match"); whatever it cannot tell is kept, a CVE that names the
   product only as not vulnerable (the platform another product runs on) is dropped, KEV or
   not (since 2026-11-10; before, a CVE in KEV was always kept).
-- KEV: the full CISA JSON catalog each sweep (about 2 MB); marks advisories whose CVE is
-  actively exploited. The catalog must name its `catalogVersion`, list at least 1000
-  vulnerabilities (it passed 1000 in 2023) and give each a CVE id, or it is refused like an
-  unreachable one: an empty catalog would mark nothing exploited (decided 2026-11-12).
+- KEV: the CISA JSON catalog (a megabyte or two); marks advisories whose CVE is actively
+  exploited. The catalog must name its `catalogVersion`, list at least 1000 vulnerabilities (it
+  passed 1000 in 2023) and give each a CVE id, or it is refused like an unreachable one: an
+  empty catalog would mark nothing exploited (decided 2026-11-12). Its CVE ids are cached in
+  `feeds/kev/catalog.json` with the response's `ETag` and `Last-Modified` (decided
+  2026-12-15; until then it was downloaded whole on every sweep): for an hour after CISA last
+  served or confirmed it, no request is sent; after that the request carries `If-None-Match`
+  and `If-Modified-Since`, and a 304 keeps the cache. When CISA cannot be asked or its catalog
+  is refused, the cache of any age stands in and the report notes it; with nothing cached the
+  catalog is `unchecked`. The cache only saves requests: one that cannot be read counts as
+  absent, and one that cannot be written is a note, never a lost catalog.
+- OSV records and GitHub workflow files are downloaded six at a time (scoped threads, no async
+  runtime); results are taken in id or listing order, so reports do not depend on which
+  download finished first.
 - A failed request uses what is cached (decided 2026-11-12): an OSV record or a product's NVD
   CVEs that cannot be fetched again come from the cache, and the report notes it; only with
   nothing cached does the source count as failed for the target (see "Lifecycle"). A product's
