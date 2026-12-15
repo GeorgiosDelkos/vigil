@@ -180,7 +180,10 @@ impl Since {
     /// Returns `None` when midnight UTC of `date` is outside the range of a [`Timestamp`],
     /// which is narrower than that of a [`Date`] (around the years -9999 and 9999).
     pub(crate) fn new(date: Date) -> Option<Self> {
-        let start = date.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?.timestamp();
+        let start = date
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .ok()?
+            .timestamp();
         Some(Self { date, start })
     }
 
