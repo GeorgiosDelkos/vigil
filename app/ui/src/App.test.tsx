@@ -66,6 +66,9 @@ function names(): string[] {
   );
 }
 
+/** Answers the popover's commands: the overview with `shown`, each command in `extra` with
+ * what it returns, and any other command with an error. Every test starts with no extra
+ * command answered. */
 function answer(extra: Record<string, (args?: unknown) => unknown> = {}) {
   invoke.mockImplementation((command: string, args?: unknown) => {
     if (command === "overview") {
@@ -238,6 +241,7 @@ beforeEach(() => {
   login.on = false;
   login.fail = false;
   shown = overview();
+  answer();
 });
 afterEach(cleanup);
 
@@ -317,7 +321,6 @@ describe("the popover", () => {
 
   it("lists the findings in the order Rust ranked them, with its headline", async () => {
     shown = two();
-    answer();
     await openList();
     expect(await screen.findByText("2 findings need you")).toBeTruthy();
     expect(screen.getByText("1 exploited in the wild")).toBeTruthy();
@@ -328,7 +331,6 @@ describe("the popover", () => {
   });
 
   it("asks Rust again when it says something changed", async () => {
-    answer();
     await openList();
     expect(await screen.findByText("Sweep")).toBeTruthy();
     shown = two();
@@ -337,7 +339,6 @@ describe("the popover", () => {
   });
 
   it("asks once more, not once per change, for changes that come while it asks", async () => {
-    answer();
     await openList();
     expect(await screen.findByText("Sweep")).toBeTruthy();
     // Rust holds the next answer until the events are in, each in its own task, as Tauri
@@ -382,7 +383,6 @@ describe("the popover", () => {
         step_started: new Date(Date.now() - 3 * 60_000).toISOString(),
       },
     });
-    answer();
     await openList();
     expect(await screen.findByText("Sweeping me/app")).toBeTruthy();
     expect(screen.getByText(/target 2 of 3/)).toBeTruthy();
@@ -421,7 +421,6 @@ describe("the popover", () => {
         step_started: new Date().toISOString(),
       },
     });
-    answer();
     await openList();
     const bar = await screen.findByRole("progressbar", { name: "Sweep progress" });
     expect(bar.querySelector<HTMLElement>(".sweep-bar-fill")?.style.width).toBe("27%");
@@ -457,7 +456,6 @@ describe("the popover", () => {
       last_swept: at,
       first_sweep_hint: null,
     });
-    answer();
     await openList();
     await screen.findByText("curl");
     expect(within(row("curl")).getByText("Still found after a fix")).toBeTruthy();
@@ -482,7 +480,6 @@ describe("the popover", () => {
       pull_request: "https://github.com/o/r/pull/9",
     };
     shown = { ...two(), fixed: [confirmed] };
-    answer();
     await openList();
     const tab = await screen.findByRole("tab", { name: /Fixed/ });
     expect(within(tab).getByText("1")).toBeTruthy();
@@ -500,7 +497,6 @@ describe("the popover", () => {
       all_clear: true,
       fixed: [confirmed],
     });
-    answer();
     await openList();
     expect(await screen.findByText("All clear")).toBeTruthy();
     expect(screen.getByText("Fixed in the last 30 days")).toBeTruthy();
@@ -523,7 +519,6 @@ describe("the popover", () => {
         },
       ],
     };
-    answer();
     await openList();
     fireEvent.click(await screen.findByRole("tab", { name: /All open/ }));
     expect(names()).toEqual(["openssl", "lodash", "zlib"]);
@@ -571,7 +566,6 @@ describe("the popover", () => {
         warning,
       })),
     });
-    answer();
     render(() => <App />);
     await screen.findByTitle("Show details");
     // The owner's decision, 2026-11-13: no box; the row says it, the target's screen names it.
@@ -606,7 +600,6 @@ describe("the popover", () => {
       items: two().items,
       targets: shown.targets.map((t) => ({ ...t, open: 2 })),
     };
-    answer();
     await openList();
     fireEvent.click(await screen.findByRole("tab", { name: /Targets/ }));
     expect(listTarget("This Mac").textContent).toContain("not fully checked");
@@ -713,7 +706,6 @@ describe("the popover", () => {
       all_clear: true,
       targets: empty.targets.map((t) => ({ ...t, swept: "2026-11-06T11:00:00Z" })),
     });
-    answer();
     await openList();
     expect(await screen.findByText("All clear")).toBeTruthy();
     expect(screen.getByText(/2 dismissed/)).toBeTruthy();
@@ -795,7 +787,6 @@ describe("a finding", () => {
       busy: true,
       status: fixing(),
     };
-    answer();
     render(() => <App />);
     const steps = await screen.findByRole("list", { name: "Fix progress" });
     const rows = within(steps).getAllByRole("listitem");
@@ -823,7 +814,6 @@ describe("a finding", () => {
       busy: true,
       status: fixing(),
     };
-    answer();
     render(() => <App />);
     expect(await screen.findByText("Fixing")).toBeTruthy();
   });
@@ -886,7 +876,6 @@ const grouped = (item = ffmpeg()) =>
 describe("a component", () => {
   it("is one row with its worst severity, how many advisories and one fix", async () => {
     shown = grouped();
-    answer();
     await openList();
     await screen.findByText("ffmpeg");
     expect(names()).toEqual(["ffmpeg"]);
@@ -909,7 +898,6 @@ describe("a component", () => {
       advisory("c", { name: "curl", version: "8.11.0" }),
     ]);
     shown = { ...grouped({ ...curl, name: "curl" }) };
-    answer();
     await openList();
     expect(await screen.findByText("curl")).toBeTruthy();
     expect(screen.queryByText("libcurl")).toBeNull();
@@ -919,7 +907,6 @@ describe("a component", () => {
 
   it("is what the main view counts", async () => {
     shown = grouped();
-    answer();
     render(() => <App />);
     const count = await screen.findByTitle("Show details");
     expect(count.textContent).toBe("1need you1 exploitedShow details");
@@ -927,7 +914,6 @@ describe("a component", () => {
 
   it("lists each advisory with its own severity, explanation and evidence", async () => {
     shown = grouped();
-    answer();
     await openList();
     fireEvent.click(await screen.findByText("ffmpeg"));
     const list = await screen.findByRole("list", { name: "Advisories" });
@@ -983,7 +969,6 @@ describe("a component", () => {
     }
     const at = "2026-11-06T10:00:00Z";
     shown = grouped({ ...item, others: [{ ...f1, fix_state: { state: "not_held", at } }, f3] });
-    answer();
     await openList();
     fireEvent.click(await screen.findByText("ffmpeg"));
     const list = await screen.findByRole("list", { name: "Advisories" });
@@ -1036,7 +1021,6 @@ describe("the summary", () => {
       ...two(),
       status: { state: "failed", error: "Last sweep: no agent chosen" },
     };
-    answer();
     invoke.mockImplementation((command: string) =>
       command === "overview" ? Promise.resolve(shown) : Promise.reject("a sweep is running"),
     );
@@ -1049,7 +1033,6 @@ describe("the summary", () => {
 
   it("draws one bar part per severity found, and labels every severity", async () => {
     shown = two();
-    answer();
     await openList();
     await screen.findByText("2 findings need you");
     const bar = document.querySelector(".bar") as HTMLElement;
@@ -1066,7 +1049,6 @@ describe("the summary", () => {
 
   it("has no bar without findings", async () => {
     shown = overview({ headline: "All clear" });
-    answer();
     await openList();
     await screen.findByText("Sweep");
     expect(document.querySelector(".bar")).toBeNull();
@@ -1080,7 +1062,6 @@ describe("the tabs", () => {
       counts: { critical: 0, high: 0, medium: 0, low: 1 },
       headline: "1 open, none urgent",
     });
-    answer();
     await openList();
     const needs = await screen.findByRole("tab", { name: /Needs you/ });
     expect(needs.textContent).toBe("Needs you 0");
@@ -1151,7 +1132,6 @@ describe("the tabs", () => {
         },
       ],
     };
-    answer();
     await openList();
     fireEvent.click(await screen.findByRole("tab", { name: /Targets/ }));
     // Several severities are named worst first, in the main view's words.
@@ -1213,7 +1193,6 @@ describe("the rows", () => {
       needs_you: 2,
       headline: "2 findings need you",
     });
-    answer();
     await openList();
     const a = (await screen.findByText("pkg-a")).closest("button") as HTMLElement;
     expect(within(a).getByText("1.0.0")).toBeTruthy();
@@ -1235,7 +1214,6 @@ describe("the rows", () => {
 describe("the detail", () => {
   it("shows everything about the finding, and goes back with Back or Escape", async () => {
     shown = two();
-    answer();
     await openList();
     fireEvent.click(await screen.findByText("openssl"));
     expect(screen.getByText("Reachable from the app.")).toBeTruthy();
@@ -1266,7 +1244,6 @@ describe("the detail", () => {
       ],
       needs_you: 1,
     });
-    answer();
     await openList();
     fireEvent.click(await screen.findByText("pkg-x"));
     expect(document.querySelector(".detail .ver, .detail .id, .cmd, .why")).toBeNull();
@@ -1313,7 +1290,6 @@ describe("the detail", () => {
 
   it("shows why a fix preview was refused", async () => {
     shown = two();
-    answer();
     invoke.mockImplementation((command: string, args?: { key: string }) =>
       command === "overview"
         ? Promise.resolve(shown)
@@ -1327,7 +1303,6 @@ describe("the detail", () => {
 
   it("disables fixing while the app is busy", async () => {
     shown = two();
-    answer();
     await openList();
     fireEvent.click(await screen.findByText("openssl"));
     const fix = screen.getByText("Fix…") as HTMLButtonElement;
@@ -1342,7 +1317,6 @@ describe("the detail", () => {
 describe("a finished fix", () => {
   it("stays after the run, each item in its final state, its line at the bottom", async () => {
     shown = { ...two(), status: fixing() };
-    answer();
     render(() => <App />);
     expect(await screen.findByRole("list", { name: "Fix progress" })).toBeTruthy();
 
@@ -1388,7 +1362,6 @@ describe("a finished fix", () => {
 
   it("opens one row's summary with its Details", async () => {
     shown = { ...two(), status: fixRun() };
-    answer();
     render(() => <App />);
     const details = await screen.findByRole("button", { name: "Details: sqlite 3.45.1" });
     expect(details.getAttribute("aria-expanded")).toBe("false");
@@ -1418,7 +1391,6 @@ describe("a finished fix", () => {
       summary: "1 of 1 fixed",
     };
     shown = { ...two(), status: one };
-    answer();
     render(() => <App />);
     fireEvent.click(await screen.findByRole("button", { name: /^Details/ }));
     expect(screen.getByText("Pull request: https://github.com/me/app/pull/7")).toBeTruthy();
@@ -1519,7 +1491,6 @@ describe("a finished fix", () => {
   it("shows a fix that ended without results as Rust's failure, whenever it opens", async () => {
     // Rust keeps it in the status, so a popover opened later still shows it.
     shown = { ...two(), status: { state: "failed", error: "Last fix: a sweep or fix is running" } };
-    answer();
     render(() => <App />);
     const banner = await screen.findByText("Last fix: a sweep or fix is running");
     expect(banner.className).toBe("banner bad");
@@ -1545,7 +1516,6 @@ describe("a problem", () => {
 
   it("does not hide the targets Rust could still read", async () => {
     shown = { ...two(), problem: "a report cannot be read" };
-    answer();
     await openList();
     expect(await screen.findByText("2 findings need you")).toBeTruthy();
   });
@@ -1553,7 +1523,6 @@ describe("a problem", () => {
 
 describe("the footer", () => {
   it("names the agent and schedule, or says there is no agent", async () => {
-    answer();
     await openList();
     expect(await screen.findByText("Claude Code · manual")).toBeTruthy();
     cleanup();
@@ -1583,7 +1552,6 @@ describe("the footer", () => {
 describe("launch at login", () => {
   it("shows the real setting, and turns it on and off", async () => {
     login.on = true;
-    answer();
     await openList();
     fireEvent.click(await screen.findByLabelText("Settings"));
     const box = screen.getByLabelText("Launch at login") as HTMLInputElement;
@@ -1600,7 +1568,6 @@ describe("launch at login", () => {
 
   it("shows why it could not be turned on, and stays off", async () => {
     login.fail = true;
-    answer();
     await openList();
     fireEvent.click(await screen.findByLabelText("Settings"));
     const box = screen.getByLabelText("Launch at login") as HTMLInputElement;
@@ -1634,7 +1601,6 @@ describe("state across commands", () => {
       first_sweep_hint: null,
       all_clear: true,
     });
-    answer();
     await openList();
     const text = (await screen.findByText(/target swept/)).textContent ?? "";
     expect(text).not.toContain("dismissed");
@@ -1645,7 +1611,6 @@ describe("state across commands", () => {
 describe("the main view", () => {
   it("shows what needs you and the targets, and no finding", async () => {
     shown = two();
-    answer();
     render(() => <App />);
     const count = await screen.findByTitle("Show details");
     expect(within(count).getByText("2")).toBeTruthy();
@@ -1686,7 +1651,6 @@ describe("the main view", () => {
         to_confirm: "1 fix to confirm",
       })),
     });
-    answer();
     render(() => <App />);
     const count = await screen.findByTitle("Show details");
     expect(count.textContent).toBe("1to confirmShow details");
@@ -1727,7 +1691,6 @@ describe("the main view", () => {
       last_swept: "2026-11-06T11:00:00Z",
       first_sweep_hint: null,
     });
-    answer();
     render(() => <App />);
     const count = await screen.findByTitle("Show details");
     expect(count.textContent).toBe("1openShow details");
@@ -1735,7 +1698,6 @@ describe("the main view", () => {
 
   it("says when nothing was swept yet", async () => {
     shown = overview({ headline: "Not swept yet" });
-    answer();
     render(() => <App />);
     expect(await screen.findByText("Not swept yet")).toBeTruthy();
     expect(
@@ -1753,7 +1715,6 @@ describe("the main view", () => {
         free_percent: 11.4,
       },
     });
-    answer();
     render(() => <App />);
     const bar = await screen.findByRole("img", { name: "Macintosh HD: 28 GB free of 245 GB" });
     const disk = bar.closest(".orbit-disk");
@@ -1774,7 +1735,6 @@ describe("the main view", () => {
       label: "Full: 0 GB free of 0 GB",
     };
     shown = overview({ disk: { ...full, used_percent: 100, free_percent: 0 } });
-    answer();
     render(() => <App />);
     const bar = await screen.findByRole("img", { name: "Full: 0 GB free of 0 GB" });
     expect(bar.querySelector(".used")).toBeTruthy();
@@ -1783,7 +1743,6 @@ describe("the main view", () => {
 
   it("has no disk row when Rust could not read the disk", async () => {
     shown = overview({ disk: null });
-    answer();
     render(() => <App />);
     expect(await screen.findByRole("button", { name: "Sweep now" })).toBeTruthy();
     expect(document.querySelector(".orbit-disk")).toBeNull();
@@ -1834,7 +1793,6 @@ describe("the main view", () => {
         },
       ],
     });
-    answer();
     render(() => <App />);
     const count = await screen.findByTitle("Show details");
     expect(count.textContent).toBe("Clearnothing openShow details");
@@ -1851,7 +1809,6 @@ describe("the main view", () => {
 
   it("opens the list from the count, and goes back with Back or Escape", async () => {
     shown = two();
-    answer();
     render(() => <App />);
     fireEvent.click(await screen.findByTitle("Show details"));
     expect(screen.getByText("2 findings need you")).toBeTruthy();
@@ -1896,7 +1853,6 @@ describe("the main view", () => {
         { ...line, label: "This Mac", swept: null, checked: null },
       ],
     };
-    answer();
     render(() => <App />);
     await screen.findByTitle("Show details");
     expect(targetRow(/^web/)).toEqual({
@@ -1940,14 +1896,12 @@ describe("the main view", () => {
 
   it("shows why the last sweep failed", async () => {
     shown = { ...two(), status: { state: "failed", error: "Last sweep: grok exited with 1" } };
-    answer();
     render(() => <App />);
     expect(await screen.findByText("Last sweep: grok exited with 1")).toBeTruthy();
   });
 
   it("shows a running sweep's steps behind the main view, and goes back", async () => {
     shown = sweeping(false);
-    answer();
     render(() => <App />);
     fireEvent.click(await screen.findByTitle("Show details"));
     expect(await screen.findByText("Sweeping This Mac")).toBeTruthy();
@@ -1957,7 +1911,6 @@ describe("the main view", () => {
 
   it("opens a target's findings, then one's detail with Fix, and goes back step by step", async () => {
     shown = sameLabel();
-    answer();
     render(() => <App />);
     fireEvent.click(await screen.findByRole("button", { name: /^web, 2 open/ }));
 
@@ -2078,7 +2031,6 @@ describe("the main view", () => {
 
   it("opens a target's findings from the list's Targets tab, and goes back to the tab", async () => {
     shown = sameLabel();
-    answer();
     await openList();
     fireEvent.click(await screen.findByRole("tab", { name: /Targets/ }));
     fireEvent.click(listTarget("This Mac"));
@@ -2092,7 +2044,6 @@ describe("the main view", () => {
 
   it("says a target not swept yet has nothing to show", async () => {
     shown = overview();
-    answer();
     render(() => <App />);
     fireEvent.click(await screen.findByRole("button", { name: /^This Mac/ }));
     expect(screen.getByText("not swept yet", { selector: ".sub" })).toBeTruthy();
@@ -2116,7 +2067,6 @@ describe("the main view", () => {
   it("paints a still picture, again only when the state, size or display changes", async () => {
     const frames = vi.spyOn(window, "requestAnimationFrame");
     shown = sweeping(false);
-    answer();
     render(() => <App />);
     await screen.findByTitle("Show details");
     // Nothing is painted before layout gives the canvas a size.
@@ -2199,7 +2149,6 @@ describe("an update", () => {
 
   it("offers no restart while none is ready", async () => {
     shown = overview({ agent: null });
-    answer();
     render(() => <App />);
     expect(await screen.findByText("Choose an agent to start")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Restart to update" })).toBeNull();
@@ -2347,7 +2296,6 @@ describe("the review's plan", () => {
 
   it("has no review card with nothing open, or with a plan waiting", async () => {
     shown = { ...two(), plan: plan() };
-    answer();
     render(() => <App />);
     expect(await screen.findByText("Plan ready: fix 1, dismiss 1")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Review what is open/ })).toBeNull();
