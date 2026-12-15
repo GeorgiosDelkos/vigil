@@ -36,6 +36,7 @@ use crate::ask;
 use crate::ask::AnswerFile;
 use crate::ask::Unanswered;
 use crate::cancel::Cancel;
+use crate::config::AgentJob;
 use crate::config::Config;
 use crate::config::ModelName;
 use crate::findings;
@@ -268,7 +269,7 @@ pub fn review(
     if open.iter().all(|t| t.items.is_empty()) {
         return Ok(None);
     }
-    let (agent, located) = sweep::locate_configured(config)?;
+    let (agent, located) = sweep::locate_configured(config, AgentJob::Review)?;
     let reviews = data_dir.reviews_dir();
     fs::create_dir_all(&reviews).map_err(|source| ReviewError::Write {
         path: reviews.clone(),
@@ -287,6 +288,7 @@ pub fn review(
     let judge_now = Judge {
         agent: agent.name().to_owned(),
         model: located.model().map(|m| m.as_str().to_owned()),
+        effort: located.effort().map(|e| e.as_str().to_owned()),
     };
     let reused = reusable(data_dir, &prompt, &judge_now, &open);
     let input = serde_json::to_string_pretty(&input(&open, &reused)).expect("the items serialize");
@@ -364,6 +366,9 @@ type Reused = BTreeMap<FindingKey, (Decision, String)>;
 struct Judge {
     agent: String,
     model: Option<String>,
+    /// Left out when the CLI's default ran, as in records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
 }
 
 /// What [`DECIDED`] holds.
@@ -443,6 +448,7 @@ fn record(judge: &Judge, open: &[TargetItems], answer: &Decided) -> DecidedFile 
         judge: Judge {
             agent: judge.agent.clone(),
             model: judge.model.clone(),
+            effort: judge.effort.clone(),
         },
         items,
     }

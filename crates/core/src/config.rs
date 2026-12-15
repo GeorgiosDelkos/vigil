@@ -18,6 +18,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Deserialize;
+use serde::Serialize;
 
 use crate::agent::AgentKind;
 
@@ -45,6 +46,9 @@ pub struct Config {
     /// The model each agent runs with, where the user chose one; otherwise the agent's own
     /// default.
     pub models: BTreeMap<AgentKind, ModelName>,
+    /// Per job and agent, a model that replaces the one in `models` and an effort level, from
+    /// `[jobs.<job>.<agent>]`. Only what the user set is here.
+    pub jobs: BTreeMap<(AgentJob, AgentKind), JobSetting>,
 }
 
 impl Config {
@@ -60,7 +64,27 @@ impl Config {
             repos: Vec::new(),
             servers: Vec::new(),
             models: BTreeMap::new(),
+            jobs: BTreeMap::new(),
         }
+    }
+
+    /// The model `agent` runs `job` with: the job's own, else the agent's from `[models]`,
+    /// else `None` for the agent's own default.
+    pub fn model_for(&self, agent: AgentKind, job: AgentJob) -> Option<&ModelName> {
+        self.jobs
+            .get(&(job, agent))
+            .and_then(|j| j.model.as_ref())
+            .or_else(|| self.models.get(&agent))
+    }
+
+    /// The effort level `agent` runs `job` with, or `None` for its own default. Only a job
+    /// sets one, and only an agent with an [`AgentKind::effort_flag`] uses it: for codex and
+    /// Gemini CLI it is ignored.
+    pub fn effort_for(&self, agent: AgentKind, job: AgentJob) -> Option<&Effort> {
+        self.jobs
+            .get(&(job, agent))
+            .and_then(|j| j.effort.as_ref())
+            .filter(|_| agent.effort_flag().is_some())
     }
 
     /// Reads and validates the config at `path`, expanding `~/` against `home`.
@@ -277,6 +301,88 @@ impl fmt::Display for ModelName {
         f.write_str(&self.0)
     }
 }
+
+/// A job that runs an agent. Each can run another model than `[models]` gives, and an effort
+/// level, under `[jobs.<job>.<agent>]`. A fix and a Fix all are both `fix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentJob {
+    /// A sweep of a target.
+    Sweep,
+    /// A review of what is open.
+    Review,
+    /// A fix, one item or all of a target.
+    Fix,
+}
+
+impl AgentJob {
+    /// Every job, in the order the settings list them.
+    pub const ALL: [Self; 3] = [Self::Sweep, Self::Review, Self::Fix];
+
+    /// The name `config.toml` gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sweep => "sweep",
+            Self::Review => "review",
+            Self::Fix => "fix",
+        }
+    }
+}
+
+impl fmt::Display for AgentJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What a job sets for one agent; unset fields fall back as [`Config::model_for`] says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobSetting {
+    /// The model, instead of the agent's from `[models]`.
+    pub model: Option<ModelName>,
+    /// The effort level.
+    pub effort: Option<Effort>,
+}
+
+/// A reasoning-effort level as its agent's CLI takes it: `low`, `high`, `max`. Which levels
+/// a model takes is up to the CLI, so any short word is accepted; like a [`ModelName`] it is
+/// its own argument and never starts with `-`. 1-32 ASCII letters, digits, `-` and `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effort(String);
+
+impl Effort {
+    /// The level as the CLI takes it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Effort {
+    type Err = ParseEffortError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let valid = (1..=32).contains(&s.len())
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if valid {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(ParseEffortError)
+        }
+    }
+}
+
+impl fmt::Display for Effort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a string is not an effort level.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an effort level is 1-32 letters, digits, '-' or '_', and does not start with '-'")]
+pub struct ParseEffortError;
 
 /// Why a string is not a model name.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -495,6 +601,30 @@ pub enum ConfigProblem {
         /// Why it is refused.
         reason: ParseModelNameError,
     },
+    /// A job's model is not a name an agent's CLI takes.
+    #[error("jobs.{job}.{agent}.model = {value:?}: {reason}")]
+    JobModel {
+        /// The job.
+        job: AgentJob,
+        /// The agent it is for.
+        agent: AgentKind,
+        /// The value found.
+        value: String,
+        /// Why it is refused.
+        reason: ParseModelNameError,
+    },
+    /// A job's effort level is not a word an agent's CLI takes.
+    #[error("jobs.{job}.{agent}.effort = {value:?}: {reason}")]
+    JobEffort {
+        /// The job.
+        job: AgentJob,
+        /// The agent it is for.
+        agent: AgentKind,
+        /// The value found.
+        value: String,
+        /// Why it is refused.
+        reason: ParseEffortError,
+    },
     /// A repository is listed twice.
     #[error("github.repos[{index}] = \"{repo}\" is listed twice; remove one")]
     DuplicateRepo {
@@ -586,6 +716,15 @@ struct RawConfig {
     servers: Vec<RawServer>,
     #[serde(default)]
     models: BTreeMap<AgentKind, String>,
+    #[serde(default)]
+    jobs: BTreeMap<AgentJob, BTreeMap<AgentKind, RawJob>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJob {
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -642,6 +781,7 @@ impl RawConfig {
         let repos = resolve_repos(self.github.repos, &mut problems);
         let servers = resolve_servers(self.servers, home, &mut problems);
         let models = resolve_models(self.models, &mut problems);
+        let jobs = resolve_jobs(self.jobs, &mut problems);
 
         if !problems.is_empty() {
             return Err(problems);
@@ -655,8 +795,49 @@ impl RawConfig {
             repos,
             servers,
             models,
+            jobs,
         })
     }
+}
+
+fn resolve_jobs(
+    raw: BTreeMap<AgentJob, BTreeMap<AgentKind, RawJob>>,
+    problems: &mut Vec<ConfigProblem>,
+) -> BTreeMap<(AgentJob, AgentKind), JobSetting> {
+    let mut jobs = BTreeMap::new();
+    for (job, agents) in raw {
+        for (agent, raw) in agents {
+            let model = raw.model.and_then(|value| match value.parse() {
+                Ok(model) => Some(model),
+                Err(reason) => {
+                    problems.push(ConfigProblem::JobModel {
+                        job,
+                        agent,
+                        value,
+                        reason,
+                    });
+                    None
+                }
+            });
+            let effort = raw.effort.and_then(|value| match value.parse() {
+                Ok(effort) => Some(effort),
+                Err(reason) => {
+                    problems.push(ConfigProblem::JobEffort {
+                        job,
+                        agent,
+                        value,
+                        reason,
+                    });
+                    None
+                }
+            });
+            let setting = JobSetting { model, effort };
+            if setting != JobSetting::default() {
+                drop(jobs.insert((job, agent), setting));
+            }
+        }
+    }
+    jobs
 }
 
 fn resolve_models(
@@ -932,6 +1113,110 @@ mod tests {
             toml::from_str::<RawConfig>("models.cursor = \"x\"").is_err(),
             "only known agents"
         );
+    }
+
+    #[test]
+    fn a_job_runs_its_own_model_and_effort_else_the_agent_s() {
+        let config = resolve(
+            r#"
+            [models]
+            claude = "opus"
+            codex = "gpt-6"
+
+            [jobs.sweep.claude]
+            model = "sonnet"
+            effort = "low"
+
+            [jobs.fix.claude]
+            effort = "max"
+
+            [jobs.review.codex]
+            effort = "high"
+
+            [jobs.review.grok]
+            "#,
+        )
+        .unwrap();
+        let model = |agent, job| config.model_for(agent, job).map(ModelName::as_str);
+        let effort = |agent, job| config.effort_for(agent, job).map(Effort::as_str);
+        let claude = AgentKind::Claude;
+        assert_eq!(model(claude, AgentJob::Sweep), Some("sonnet"));
+        assert_eq!(model(claude, AgentJob::Review), Some("opus"));
+        assert_eq!(
+            model(claude, AgentJob::Fix),
+            Some("opus"),
+            "only the effort is set"
+        );
+        assert_eq!(model(AgentKind::Grok, AgentJob::Sweep), None);
+        assert_eq!(effort(claude, AgentJob::Sweep), Some("low"));
+        assert_eq!(effort(claude, AgentJob::Review), None);
+        assert_eq!(effort(claude, AgentJob::Fix), Some("max"));
+        assert_eq!(
+            model(AgentKind::Codex, AgentJob::Review),
+            Some("gpt-6"),
+            "an effort alone keeps the agent's model"
+        );
+        assert_eq!(
+            effort(AgentKind::Codex, AgentJob::Review),
+            None,
+            "codex takes no effort flag, so it is ignored"
+        );
+        assert_eq!(config.jobs.len(), 3, "an empty table sets nothing");
+    }
+
+    /// A config written before jobs existed runs every job as it did then.
+    #[test]
+    fn without_jobs_every_job_runs_the_agent_s_model() {
+        let config = resolve("[models]\nclaude = \"opus\"").unwrap();
+        assert!(config.jobs.is_empty());
+        for job in AgentJob::ALL {
+            assert_eq!(
+                config
+                    .model_for(AgentKind::Claude, job)
+                    .map(ModelName::as_str),
+                Some("opus")
+            );
+            assert_eq!(config.effort_for(AgentKind::Claude, job), None);
+            assert_eq!(config.model_for(AgentKind::Grok, job), None);
+        }
+    }
+
+    #[test]
+    fn job_values_cannot_be_flags() {
+        let problems = resolve(
+            r#"
+            [jobs.sweep.claude]
+            model = "--dangerously-skip-permissions"
+            effort = "-p"
+            [jobs.fix.grok]
+            effort = "a b"
+            "#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                format!(
+                    "jobs.sweep.claude.model = \"--dangerously-skip-permissions\": \
+                     {ParseModelNameError}"
+                ),
+                format!("jobs.sweep.claude.effort = \"-p\": {ParseEffortError}"),
+                format!("jobs.fix.grok.effort = \"a b\": {ParseEffortError}"),
+            ]
+        );
+        for bad in ["", "-", "x;y", "a/b", &"e".repeat(33)] {
+            assert_eq!(bad.parse::<Effort>(), Err(ParseEffortError), "{bad:?}");
+        }
+        for good in ["low", "xhigh", "e".repeat(32).as_str(), "deep_2", "x-high"] {
+            assert_eq!(good.parse::<Effort>().unwrap().to_string(), good);
+        }
+        for bad in [
+            "jobs.deploy.claude.model = \"x\"",
+            "jobs.sweep.cursor.model = \"x\"",
+            "jobs.sweep.claude.temperature = \"x\"",
+        ] {
+            assert!(toml::from_str::<RawConfig>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
