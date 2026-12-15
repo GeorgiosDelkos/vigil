@@ -29,7 +29,9 @@ use crate::agent::AgentError;
 use crate::agent::AgentKind;
 use crate::agent::GEMINI_POLICY;
 use crate::agent::Located;
-use crate::agent::PROMPT_LINE;
+use crate::ask;
+use crate::ask::AnswerFile;
+use crate::ask::Unanswered;
 use crate::bundle;
 use crate::bundle::BundleError;
 use crate::cancel;
@@ -961,11 +963,7 @@ impl Shared<'_> {
     }
 
     /// Runs the agent and validates its findings, once more with the problems if they are
-    /// rejected. Returns why there is no verdict otherwise.
-    ///
-    /// A `findings.json` that passes counts even when the agent then exits non-zero: the verdict is
-    /// in the file. An agent that cannot start, or exits non-zero without a file, is not retried,
-    /// since the same command would fail the same way.
+    /// rejected ([`AnswerFile::ask`]). Returns why there is no verdict otherwise.
     fn judge(
         &self,
         dir: &Path,
@@ -974,63 +972,41 @@ impl Shared<'_> {
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<Verdict, String> {
         let agent = self.agent;
-        let bundle = dir.join("bundle");
-        let findings_path = bundle.join("findings.json");
-        let rejected_path = bundle.join("findings.rejected.json");
-        let mut prompt = PROMPT_LINE.to_owned();
-        let mut last = Vec::new();
-        for attempt in 1..=2 {
-            progress(Progress::Agent {
-                agent,
-                attempt,
-                advisories: known.advisories.len(),
-            });
-            let log = dir.join(format!("agent-{attempt}.log"));
-            let command = agent
-                .sweep_command(self.located, &bundle, &prompt)
-                .map_err(|e| error_chain(&e))?;
-            let status = agent
-                .run(
-                    &command,
-                    &log,
-                    self.sources.cancel,
-                    &Ledger {
-                        data_dir: self.data_dir,
-                        job: Job::Sweep,
-                        target,
-                    },
-                )
-                .map_err(|e| error_chain(&e))?;
-            let (problems, previous) = match findings::read(&findings_path) {
-                Ok(text) => match findings::validate(&text, known) {
-                    Ok(valid) => return Ok(valid),
-                    Err(problems) => (problems, "was rejected and moved to findings.rejected.json"),
+        let ledger = Ledger {
+            data_dir: self.data_dir,
+            job: Job::Sweep,
+            target,
+        };
+        let run = ask::Run {
+            agent,
+            dir,
+            cancel: self.sources.cancel,
+            ledger: &ledger,
+        };
+        FINDINGS
+            .ask(
+                &run,
+                |bundle, prompt| agent.sweep_command(self.located, bundle, prompt),
+                |text| findings::validate(text, known),
+                |attempt| {
+                    progress(Progress::Agent {
+                        agent,
+                        attempt,
+                        advisories: known.advisories.len(),
+                    });
                 },
-                Err(_) if !status.success() => {
-                    return Err(format!(
-                        "{agent} exited with {status} without writing findings.json; see {} (is it \
-                         logged in?)",
-                        log.display()
-                    ));
+            )
+            .map_err(|e| match e {
+                Unanswered::Agent(e) => error_chain(&e),
+                Unanswered::Unwritten(why) => why,
+                Unanswered::SetAside { source, .. } => {
+                    format!("cannot set aside the rejected findings.json: {source}")
                 }
-                Err(e) => (
-                    vec![format!("findings.json could not be read: {e}")],
-                    unread(&e),
+                Unanswered::Rejected(problems) => format!(
+                    "{agent}'s findings were rejected twice: {}",
+                    problems.join("; ")
                 ),
-            };
-            // Kept for the agent to correct, and so that it cannot pass for the next answer.
-            if let Err(e) = fs::rename(&findings_path, &rejected_path)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(format!("cannot set aside the rejected findings.json: {e}"));
-            }
-            prompt = retry_prompt(previous, &problems);
-            last = problems;
-        }
-        Err(format!(
-            "{agent}'s findings were rejected twice: {}",
-            last.join("; ")
-        ))
+            })
     }
 
     /// Keys the verdict's findings, marks the dismissed ones, and sorts them most severe first.
@@ -1203,34 +1179,15 @@ const RETRY_PROBLEMS: usize = 50;
 /// some quote what the agent wrote (a 2 MB component id). See [`RETRY_PROBLEMS`] for the bound.
 const RETRY_PROBLEM_CHARS: usize = 500;
 
-/// What happened to a `findings.json` that `findings::read` refused with `e`, for the retry
-/// prompt: missing, or set aside (a link, a FIFO, a file too large).
-fn unread(e: &io::Error) -> &'static str {
-    if e.kind() == io::ErrorKind::NotFound {
-        "is missing"
-    } else {
-        "could not be read and was moved to findings.rejected.json"
-    }
-}
-
-/// The prompt of the second attempt: the first one's file `previous` (a phrase such as "was
-/// rejected"), and its first [`RETRY_PROBLEMS`] problems, each cut to [`RETRY_PROBLEM_CHARS`].
-fn retry_prompt(previous: &str, problems: &[String]) -> String {
-    let listed: Vec<String> = problems
-        .iter()
-        .take(RETRY_PROBLEMS)
-        .map(|p| plain(p).chars().take(RETRY_PROBLEM_CHARS).collect())
-        .collect();
-    let more = match problems.len().saturating_sub(RETRY_PROBLEMS) {
-        0 => String::new(),
-        n => format!("\n- and {n} more like these"),
-    };
-    format!(
-        "{PROMPT_LINE} Your findings.json {previous}; fix these problems and write findings.json \
-         again:\n- {}{more}",
-        listed.join("\n- ")
-    )
-}
+/// The sweep agent's `findings.json`, asked for again as [`RETRY_PROBLEMS`] and
+/// [`RETRY_PROBLEM_CHARS`] allow.
+const FINDINGS: AnswerFile = AnswerFile {
+    file: "findings.json",
+    rejected: "findings.rejected.json",
+    problems: RETRY_PROBLEMS,
+    problem_chars: RETRY_PROBLEM_CHARS,
+    says_unread: true,
+};
 
 /// The key of each finding, given as its primary advisory and component: the target, the
 /// advisory, the component's lookup and where it was found. These parts come from data, not
@@ -2128,10 +2085,10 @@ mod tests {
     #[test]
     fn the_retry_prompt_says_whether_the_file_was_missing_or_refused() {
         let missing = io::Error::from(io::ErrorKind::NotFound);
-        assert_eq!(unread(&missing), "is missing");
+        assert_eq!(FINDINGS.previous(Some(&missing)), "is missing");
         let refused = io::Error::new(io::ErrorKind::InvalidData, "it is a symbolic link");
         assert_eq!(
-            unread(&refused),
+            FINDINGS.previous(Some(&refused)),
             "could not be read and was moved to findings.rejected.json"
         );
     }
@@ -2139,14 +2096,14 @@ mod tests {
     #[test]
     fn the_retry_prompt_lists_only_the_first_problems() {
         let few: Vec<String> = (0..3).map(|i| format!("problem {i}")).collect();
-        let prompt = retry_prompt("was rejected", &few);
+        let prompt = FINDINGS.retry_prompt(None, &few);
         assert!(
             prompt.ends_with("again:\n- problem 0\n- problem 1\n- problem 2"),
             "{prompt}"
         );
 
         let many: Vec<String> = (0..RETRY_PROBLEMS + 7).map(|i| format!("p{i}")).collect();
-        let prompt = retry_prompt("was rejected", &many);
+        let prompt = FINDINGS.retry_prompt(None, &many);
         assert_eq!(prompt.matches("\n- p").count(), RETRY_PROBLEMS);
         assert!(
             prompt.contains(&format!("\n- p{}\n", RETRY_PROBLEMS - 1)),
@@ -2156,7 +2113,7 @@ mod tests {
         assert!(prompt.ends_with("\n- and 7 more like these"), "{prompt}");
 
         let long = vec![format!("component {}", "c".repeat(2_000_000))];
-        let prompt = retry_prompt("was rejected", &long);
+        let prompt = FINDINGS.retry_prompt(None, &long);
         let kept = RETRY_PROBLEM_CHARS - "component ".len();
         assert!(
             prompt.ends_with(&format!("again:\n- component {}", "c".repeat(kept))),

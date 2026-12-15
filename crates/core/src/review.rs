@@ -32,7 +32,9 @@ use serde::Serialize;
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
 use crate::agent::Located;
-use crate::agent::PROMPT_LINE;
+use crate::ask;
+use crate::ask::AnswerFile;
+use crate::ask::Unanswered;
 use crate::cancel::Cancel;
 use crate::config::Config;
 use crate::config::ModelName;
@@ -68,11 +70,15 @@ const SCHEMA: &str = include_str!("review.schema.json");
 /// The most bytes of the plan's summary and of each reason: one line.
 const LINE_LIMIT: usize = 500;
 
-/// How many problems a retry prompt lists, as a sweep's does.
-const RETRY_PROBLEMS: usize = 20;
-
-/// The most characters of each problem in a retry prompt: a problem can quote the agent's text.
-const RETRY_PROBLEM_CHARS: usize = 300;
+/// The review agent's `decisions.json`. A retry prompt lists fewer problems than a sweep's,
+/// each cut shorter.
+const DECISIONS_FILE: AnswerFile = AnswerFile {
+    file: DECISIONS,
+    rejected: "decisions.rejected.json",
+    problems: 20,
+    problem_chars: 300,
+    says_unread: false,
+};
 
 /// What to do with an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -614,7 +620,7 @@ struct Run<'a> {
 }
 
 /// Runs the agent and validates its answer, once more with the problems if it is rejected, as
-/// a sweep judges its findings. A valid file counts even when the agent then exits non-zero.
+/// a sweep judges its findings ([`AnswerFile::ask`]).
 fn judge(
     run: &Run<'_>,
     open: &[TargetItems],
@@ -629,76 +635,39 @@ fn judge(
         reused,
     } = *run;
     let items = count_items(open) - reused.len();
-    let bundle = dir.join("bundle");
-    let path = bundle.join(DECISIONS);
-    let rejected = bundle.join("decisions.rejected.json");
-    let mut prompt = PROMPT_LINE.to_owned();
-    let mut last = Vec::new();
-    for attempt in 1..=2 {
-        progress(ReviewProgress::Agent {
-            agent,
-            attempt,
-            items,
-        });
-        let log = dir.join(format!("agent-{attempt}.log"));
-        let command = agent.restricted_command(located, &bundle, &prompt, DECISIONS)?;
-        let ledger = Ledger {
-            data_dir,
-            job: Job::Review,
-            target: "all",
-        };
-        let status = match agent.run(&command, &log, cancel, &ledger) {
-            Err(AgentError::Cancelled { .. }) => return Err(ReviewError::Cancelled),
-            run => run?,
-        };
-        let problems = match findings::read(&path) {
-            Ok(text) => match validate(&text, open, reused) {
-                Ok(decided) => return Ok(decided),
-                Err(problems) => problems,
-            },
-            Err(_) if !status.success() => {
-                return Err(ReviewError::NoPlan {
-                    why: format!(
-                        "{agent} exited with {status} without writing {DECISIONS}; see {} (is \
-                         it logged in?)",
-                        log.display()
-                    ),
-                });
-            }
-            Err(e) => vec![format!("{DECISIONS} could not be read: {e}")],
-        };
-        if let Err(e) = fs::rename(&path, &rejected)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(ReviewError::Write {
-                path: rejected,
-                source: e,
-            });
-        }
-        prompt = retry_prompt(&problems);
-        last = problems;
-    }
-    Err(ReviewError::NoPlan {
-        why: format!("{agent}'s plan was rejected twice: {}", last.join("; ")),
-    })
-}
-
-/// The prompt of the second attempt, with the first [`RETRY_PROBLEMS`] problems.
-fn retry_prompt(problems: &[String]) -> String {
-    let listed: Vec<String> = problems
-        .iter()
-        .take(RETRY_PROBLEMS)
-        .map(|p| plain(p).chars().take(RETRY_PROBLEM_CHARS).collect())
-        .collect();
-    let more = match problems.len().saturating_sub(RETRY_PROBLEMS) {
-        0 => String::new(),
-        n => format!("\n- and {n} more like these"),
+    let ledger = Ledger {
+        data_dir,
+        job: Job::Review,
+        target: "all",
     };
-    format!(
-        "{PROMPT_LINE} Your {DECISIONS} was rejected and moved to decisions.rejected.json; fix \
-         these problems and write {DECISIONS} again:\n- {}{more}",
-        listed.join("\n- ")
-    )
+    let asked = ask::Run {
+        agent,
+        dir,
+        cancel,
+        ledger: &ledger,
+    };
+    DECISIONS_FILE
+        .ask(
+            &asked,
+            |bundle, prompt| agent.restricted_command(located, bundle, prompt, DECISIONS),
+            |text| validate(text, open, reused),
+            |attempt| {
+                progress(ReviewProgress::Agent {
+                    agent,
+                    attempt: attempt.into(),
+                    items,
+                });
+            },
+        )
+        .map_err(|e| match e {
+            Unanswered::Agent(AgentError::Cancelled { .. }) => ReviewError::Cancelled,
+            Unanswered::Agent(e) => e.into(),
+            Unanswered::Unwritten(why) => ReviewError::NoPlan { why },
+            Unanswered::SetAside { path, source } => ReviewError::Write { path, source },
+            Unanswered::Rejected(problems) => ReviewError::NoPlan {
+                why: format!("{agent}'s plan was rejected twice: {}", problems.join("; ")),
+            },
+        })
 }
 
 /// Checks `text` as `decisions.json` for the items in `open`: every item decided exactly once,
@@ -889,6 +858,7 @@ pub enum ReviewError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::PROMPT_LINE;
 
     fn target(keys: &[(u64, FixKind)]) -> TargetItems {
         TargetItems {
@@ -1146,10 +1116,17 @@ mod tests {
 
     #[test]
     fn the_retry_prompt_lists_the_problems() {
-        let prompt = retry_prompt(&["no decision for 1".to_owned()]);
+        let prompt = DECISIONS_FILE.retry_prompt(None, &["no decision for 1".to_owned()]);
         assert!(prompt.starts_with(PROMPT_LINE));
         assert!(prompt.contains("- no decision for 1"));
-        let long = retry_prompt(&["x".repeat(1000)]);
-        assert!(long.ends_with(&format!("- {}", "x".repeat(RETRY_PROBLEM_CHARS))));
+        let long = DECISIONS_FILE.retry_prompt(None, &["x".repeat(1000)]);
+        assert!(long.ends_with(&format!("- {}", "x".repeat(DECISIONS_FILE.problem_chars))));
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert!(
+            DECISIONS_FILE
+                .retry_prompt(Some(&missing), &[])
+                .contains("Your decisions.json was rejected and moved to decisions.rejected.json;"),
+            "a review's retry calls a missing file rejected"
+        );
     }
 }
