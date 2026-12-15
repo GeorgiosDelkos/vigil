@@ -133,6 +133,7 @@ impl Prompt {
                 0x7121_5908_3753_a456, // On #109's branch only.
                 0x054e_f960_078c_1efe,
                 0xe599_86ae_6539_d651,
+                0xc8c6_2108_74ac_4d6e,
             ],
             Self::GitHub => &[
                 0x61c0_4d78_7cf2_cfd0,
@@ -147,6 +148,7 @@ impl Prompt {
                 0x5c7d_edd4_9b6a_483b,
                 0x8551_3ab3_8a52_f638,
                 0xdc58_bfde_fb59_0880,
+                0x6d06_34fb_48d7_7aa1,
             ],
             Self::Server => &[
                 0xf408_6f27_d0ec_3536,
@@ -157,6 +159,7 @@ impl Prompt {
                 0x9723_54ab_1f75_134c,
                 0x9fb6_3e5f_22b6_84ca,
                 0xd2f1_ad5a_04c5_0446,
+                0x1745_92a5_d5bf_b5ed,
             ],
             Self::Fix => &[
                 0x77ef_cded_9b10_794c,

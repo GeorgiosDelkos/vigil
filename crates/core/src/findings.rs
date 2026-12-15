@@ -6,9 +6,17 @@
 //! for the finding's component is an error, so a made-up finding cannot reach the user.
 //! Known-exploited comes from the CISA catalog whenever the catalog was read, and such a
 //! finding is at least `high`.
+//!
+//! The agent writes each fix once, in `fixes` by an id it chooses, and each finding or issue
+//! names its fix by that id: a component's findings mostly share one upgrade, and writing it
+//! out for each of them cost most of the file. A `findings.json` from before `fixes`, with each
+//! fix written in place, is still read, so a verdict an earlier sweep reuses and a prompt the
+//! user edited before keep working. The ids exist only in `findings.json`: [`validate`]
+//! resolves them, and everything after it sees each finding with its fix written out.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -17,7 +25,11 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::de::Error as _;
+use serde::de::MapAccess;
+use serde::de::Visitor;
 
 use crate::bundle::component_id;
 
@@ -27,18 +39,126 @@ pub(crate) const SCHEMA: &str = include_str!("findings.schema.json");
 /// What the agent wrote.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Findings {
-    findings: Vec<Finding>,
+struct Written {
+    /// Each fix once, by its id, in the order written. Absent in a `findings.json` from before
+    /// it, whose fixes are all written in place.
+    #[serde(default, deserialize_with = "entries")]
+    fixes: Vec<(String, Fix)>,
+    findings: Vec<Finding<FixRef>>,
     /// Optional, unlike in the schema: a prompt copied to the data directory before issues
     /// existed asks for `{"findings": []}`, and a Mac sweep has no issues.
     #[serde(default)]
-    issues: Vec<Issue>,
+    issues: Vec<Issue<FixRef>>,
 }
 
-/// One advisory that affects one installed component.
+/// How `findings.json` gives a finding's or an issue's fix.
+#[derive(Debug)]
+enum FixRef {
+    /// By its id in `fixes`.
+    Id(String),
+    /// Written in place, as before `fixes` existed.
+    Inline(Fix),
+}
+
+impl<'de> Deserialize<'de> for FixRef {
+    /// A string is an id, anything else a fix written in place. Not `#[serde(untagged)]`,
+    /// whose one error for any mistake would leave the agent's retry without the field to
+    /// correct.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(id) => Ok(Self::Id(id)),
+            other => Fix::deserialize(other)
+                .map(Self::Inline)
+                .map_err(D::Error::custom),
+        }
+    }
+}
+
+/// Reads the `fixes` object as its entries in order, keeping a repeated id for
+/// [`Fixes::check`] to report: a map would keep only one of them without a word.
+fn entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, Fix)>, D::Error> {
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Vec<(String, Fix)>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object of fixes by id")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = map.next_entry()? {
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Entries)
+}
+
+/// The checked fixes of a `findings.json` by id, and the ids a finding or an issue used.
+#[derive(Debug, Default)]
+struct Fixes {
+    by_id: BTreeMap<String, Fix>,
+    used: BTreeSet<String>,
+}
+
+impl Fixes {
+    /// Checks each written fix as one written in place would be, and reports a repeated id.
+    fn check(written: Vec<(String, Fix)>, problems: &mut Vec<String>) -> Self {
+        let mut by_id = BTreeMap::new();
+        for (id, fix) in written {
+            check_fix(&format!("fixes[{id:?}]"), &fix, problems);
+            match by_id.entry(id) {
+                Entry::Occupied(entry) => problems.push(format!(
+                    "fixes: {:?} is written twice; give each fix its own id",
+                    entry.key()
+                )),
+                Entry::Vacant(entry) => {
+                    entry.insert(fix);
+                }
+            }
+        }
+        Self {
+            by_id,
+            used: BTreeSet::new(),
+        }
+    }
+
+    /// The fix `fix` gives for the entry at `at`, checking one written in place; `None`, with a
+    /// problem, for an id not in `fixes`.
+    fn resolve(&mut self, at: &str, fix: &FixRef, problems: &mut Vec<String>) -> Option<Fix> {
+        match fix {
+            FixRef::Inline(fix) => {
+                check_fix(&format!("{at}.fix"), fix, problems);
+                Some(fix.clone())
+            }
+            FixRef::Id(id) => {
+                let Some(fix) = self.by_id.get(id) else {
+                    problems.push(format!("{at}.fix: {id:?} is not in fixes"));
+                    return None;
+                };
+                self.used.insert(id.clone());
+                Some(fix.clone())
+            }
+        }
+    }
+
+    /// Reports each fix no finding or issue named. One is refused rather than dropped: it is
+    /// most likely the fix meant for an entry that names another component's instead.
+    fn report_unused(&self, problems: &mut Vec<String>) {
+        for id in self.by_id.keys().filter(|id| !self.used.contains(*id)) {
+            problems.push(format!(
+                "fixes[{id:?}]: no finding or issue names it; name it where it belongs or \
+                 remove it"
+            ));
+        }
+    }
+}
+
+/// One advisory that affects one installed component. `F` is how its fix is given: a [`Fix`]
+/// everywhere but in [`validate`]'s reading of `findings.json`, where it may be an id.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Finding {
+pub struct Finding<F = Fix> {
     /// The advisory ids this finding is about; the first is the primary one.
     pub advisories: Vec<String>,
     /// The id of the affected component in `inventory.jsonl` (`c12`).
@@ -54,13 +174,30 @@ pub struct Finding {
     /// What the issue means for the user, in plain language.
     pub explanation: String,
     /// How to fix it. Never run during a sweep.
-    pub fix: Fix,
+    pub fix: F,
+}
+
+impl Finding<FixRef> {
+    /// This finding with `fix` in place of its reference.
+    fn with_fix(self, fix: Fix) -> Finding {
+        Finding {
+            advisories: self.advisories,
+            component: self.component,
+            severity: self.severity,
+            known_exploited: self.known_exploited,
+            confidence: self.confidence,
+            evidence: self.evidence,
+            explanation: self.explanation,
+            fix,
+        }
+    }
 }
 
 /// A risky setting or file that no advisory names: no branch protection, an unpinned action.
+/// `F` is as for [`Finding`].
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Issue {
+pub struct Issue<F = Fix> {
     /// What the issue is about.
     pub subject: Subject,
     /// How bad it is for this target.
@@ -70,7 +207,7 @@ pub struct Issue {
     /// What the issue means for the user, in plain language.
     pub explanation: String,
     /// How to fix it. Never run during a sweep.
-    pub fix: Fix,
+    pub fix: F,
 }
 
 /// What an [`Issue`] is about: a key of the bundle's `github/settings.json` or
@@ -101,7 +238,7 @@ impl fmt::Display for Subject {
 }
 
 /// A suggested fix.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fix {
     /// One line: what the fix does.
@@ -290,10 +427,11 @@ pub(crate) fn read(path: &Path) -> io::Result<String> {
 }
 
 /// Parses and checks `findings.json` against what the bundle offered, and sets
-/// known-exploited from the catalog. Every problem is reported, not only the first, except
-/// that too many findings or issues is reported alone.
+/// known-exploited from the catalog, and gives each finding and issue its fix written out.
+/// Every problem is reported, not only the first, except that too many findings, issues or
+/// fixes is reported alone.
 pub(crate) fn validate(text: &str, known: &Known) -> Result<Verdict, Vec<String>> {
-    let findings: Findings =
+    let findings: Written =
         serde_json::from_str(text).map_err(|e| vec![format!("findings.json: {e}")])?;
     if findings.findings.len() > MAX_ENTRIES || findings.issues.len() > MAX_ENTRIES {
         return Err(vec![format!(
@@ -303,15 +441,45 @@ pub(crate) fn validate(text: &str, known: &Known) -> Result<Verdict, Vec<String>
             findings.issues.len()
         )]);
     }
+    // Each fix is named by a finding or an issue, so there are at most as many.
+    let max_fixes = findings.findings.len() + findings.issues.len();
+    if findings.fixes.len() > max_fixes {
+        return Err(vec![format!(
+            "findings.json: {} fixes for {max_fixes} findings and issues; write each fix once \
+             and name it from the findings and issues it fixes",
+            findings.fixes.len()
+        )]);
+    }
 
     let mut problems = Vec::new();
-    let valid = check_findings(findings.findings, known, &mut problems);
+    let mut fixes = Fixes::check(findings.fixes, &mut problems);
+    let valid = check_findings(findings.findings, known, &mut fixes, &mut problems);
+    let issues = check_issues(findings.issues, known, &mut fixes, &mut problems);
+    fixes.report_unused(&mut problems);
+    if problems.is_empty() {
+        Ok(Verdict {
+            findings: valid,
+            issues,
+        })
+    } else {
+        Err(problems)
+    }
+}
+
+/// Checks the issues, adding every problem, and returns them with their fixes resolved.
+fn check_issues(
+    issues: Vec<Issue<FixRef>>,
+    known: &Known,
+    fixes: &mut Fixes,
+    problems: &mut Vec<String>,
+) -> Vec<Issue> {
+    let mut resolved = Vec::new();
     let mut subjects = BTreeSet::new();
-    for (i, issue) in findings.issues.iter().enumerate() {
+    for (i, issue) in issues.into_iter().enumerate() {
         let at = format!("issues[{i}]");
         // The subject keys the issue across sweeps (see `lifecycle`), so it names one issue.
         let subject = plain_subject(&issue.subject);
-        if !subjects.insert(&issue.subject) {
+        if !subjects.insert(issue.subject.clone()) {
             problems.push(format!(
                 "{at}.subject: {subject} is already an issue; merge them"
             ));
@@ -330,35 +498,32 @@ pub(crate) fn validate(text: &str, known: &Known) -> Result<Verdict, Vec<String>
                  mac/dylibs.jsonl, keyboard subjects the paths in mac/keyboard.jsonl)"
             ));
         }
-        if known.scope == IssueScope::Host && !issue.fix.commands.is_empty() {
+        check_text(&at, &issue.evidence, &issue.explanation, problems);
+        let Some(fix) = fixes.resolve(&at, &issue.fix, problems) else {
+            continue;
+        };
+        if known.scope == IssueScope::Host && !fix.commands.is_empty() {
             problems.push(format!(
                 "{at}.fix.commands: an issue on this Mac is fixed by hand; leave commands empty \
                  and say how in steps"
             ));
         }
-        check_text(
-            &at,
-            &issue.evidence,
-            &issue.explanation,
-            &issue.fix,
-            &mut problems,
-        );
         // An issue is a setting or a file, which a release does not fix.
-        if issue.fix.no_fixed_release {
+        if fix.no_fixed_release {
             problems.push(format!(
                 "{at}.fix.no_fixed_release: only a finding has a release that fixes it; leave \
                  it out of an issue"
             ));
         }
+        resolved.push(Issue {
+            subject: issue.subject,
+            severity: issue.severity,
+            evidence: issue.evidence,
+            explanation: issue.explanation,
+            fix,
+        });
     }
-    if problems.is_empty() {
-        Ok(Verdict {
-            findings: valid,
-            issues: findings.issues,
-        })
-    } else {
-        Err(problems)
-    }
+    resolved
 }
 
 /// The subject quoted, so an agent's text cannot shape the message.
@@ -371,8 +536,14 @@ fn plain_subject(subject: &Subject) -> String {
     }
 }
 
-/// Checks the advisory findings, adding every problem, and returns the valid ones.
-fn check_findings(findings: Vec<Finding>, known: &Known, problems: &mut Vec<String>) -> Vec<Valid> {
+/// Checks the advisory findings, adding every problem, and returns the valid ones with their
+/// fixes resolved.
+fn check_findings(
+    findings: Vec<Finding<FixRef>>,
+    known: &Known,
+    fixes: &mut Fixes,
+    problems: &mut Vec<String>,
+) -> Vec<Valid> {
     let mut valid = Vec::new();
     let mut seen = BTreeSet::new();
     for (i, mut finding) in findings.into_iter().enumerate() {
@@ -390,9 +561,10 @@ fn check_findings(findings: Vec<Finding>, known: &Known, problems: &mut Vec<Stri
                 }
             }
         }
-        let fix = &finding.fix;
-        check_text(&at, &finding.evidence, &finding.explanation, fix, problems);
-        let Some(component) = component.filter(|_| problems.len() == before) else {
+        check_text(&at, &finding.evidence, &finding.explanation, problems);
+        let fix = fixes.resolve(&at, &finding.fix, problems);
+        let (Some(component), Some(fix)) = (component.filter(|_| problems.len() == before), fix)
+        else {
             continue;
         };
 
@@ -409,7 +581,7 @@ fn check_findings(findings: Vec<Finding>, known: &Known, problems: &mut Vec<Stri
             .min()
             .expect("a finding without problems resolved at least one advisory");
         valid.push(Valid {
-            finding,
+            finding: finding.with_fix(fix),
             component,
             advisory,
         });
@@ -496,13 +668,11 @@ fn resolve(
 
 /// Text must say something, and holds no control or invisible formatting characters: it is
 /// shown in a terminal and in Markdown, where an escape sequence or a stray line break could
-/// forge output, and fix commands go to the user for approval, where a bidirectional override
-/// could make a command read differently from what it runs.
-fn check_text(at: &str, evidence: &str, explanation: &str, fix: &Fix, problems: &mut Vec<String>) {
+/// forge output. A fix is held to the same, and more ([`check_fix`]).
+fn check_text(at: &str, evidence: &str, explanation: &str, problems: &mut Vec<String>) {
     for (field, value) in [("evidence", evidence), ("explanation", explanation)] {
         check_prose(&format!("{at}.{field}"), value, PROSE_LIMIT, problems);
     }
-    check_fix(&format!("{at}.fix"), fix, problems);
 }
 
 /// Checks text that may span lines: not empty, without control or invisible characters other
@@ -541,7 +711,10 @@ pub(crate) fn check_length_and_addresses(
     }
 }
 
-/// Checks a fix as [`check_text`] does; also for a fix read back from a report to run it.
+/// Checks a fix as [`check_text`] does prose, and holds its commands to the form the user
+/// confirms: they go to the user for approval, where a bidirectional override could make a
+/// command read differently from what it runs. Also for a fix read back from a report to run
+/// it.
 pub(crate) fn check_fix(at: &str, fix: &Fix, problems: &mut Vec<String>) {
     check_prose(&format!("{at}.summary"), &fix.summary, LINE_LIMIT, problems);
     for (field, count) in [("steps", fix.steps.len()), ("commands", fix.commands.len())] {
@@ -1202,6 +1375,161 @@ mod tests {
     }
 
     #[test]
+    fn a_fix_written_once_is_given_to_every_entry_that_names_it() {
+        let known = known(Some(&[]));
+        let mut kev = finding(&["CVE-KEV"], "c2", "low", false);
+        kev["fix"] = json!("openssl");
+        let mut two = finding(&["CVE-2"], "c2", "low", false);
+        two["fix"] = json!("openssl");
+        let mut protect = issue(&json!({"setting": "default_branch_protection"}));
+        protect["fix"] = json!("protect");
+        let text = json!({
+            "fixes": {
+                "openssl": {"summary": "Upgrade openssl", "steps": [],
+                            "commands": ["brew upgrade openssl@3"]},
+                "protect": {"summary": "Protect main", "steps": ["Open Settings"],
+                            "commands": []}
+            },
+            "findings": [kev, two, finding(&["GHSA-1"], "c1", "low", false)],
+            "issues": [protect]
+        });
+        let verdict = validate(&text.to_string(), &known).unwrap();
+        for valid in &verdict.findings[..2] {
+            assert_eq!(valid.finding.fix.summary, "Upgrade openssl");
+            assert_eq!(valid.finding.fix.commands, ["brew upgrade openssl@3"]);
+        }
+        assert_eq!(
+            verdict.findings[2].finding.fix.commands,
+            ["npm i lodash"],
+            "a fix written in place, as before, is kept beside named ones"
+        );
+        assert_eq!(verdict.issues[0].fix.steps, ["Open Settings"]);
+        let written = serde_json::to_value(&verdict.findings[0].finding).unwrap();
+        assert_eq!(
+            written["fix"],
+            json!({"summary": "Upgrade openssl", "steps": [],
+                   "commands": ["brew upgrade openssl@3"]}),
+            "a report holds the fix written out"
+        );
+    }
+
+    #[test]
+    fn named_fixes_must_exist_be_used_and_be_written_once() {
+        let known = known(Some(&[]));
+        let mut missing = finding(&["GHSA-1"], "c1", "low", false);
+        missing["fix"] = json!("lodash");
+        let mut lost = issue(&json!({"setting": "default_branch_protection"}));
+        lost["fix"] = json!("gone");
+        let text = json!({
+            "fixes": {
+                "spare": {"summary": "Upgrade", "steps": [], "commands": ["npm i lodash"]},
+                "bad": {"summary": "Upgrade", "steps": [], "commands": ["npm i a; rm b"]}
+            },
+            "findings": [missing],
+            "issues": [lost]
+        });
+        assert_eq!(
+            validate(&text.to_string(), &known).unwrap_err(),
+            [
+                "fixes[\"bad\"].commands[0] has one of ; | & < > ` $ \\, which chain, \
+                 redirect, substitute or build commands; give one plain command per entry \
+                 (only `. <dir>/nvm.sh && nvm ...` may chain)",
+                r#"findings[0].fix: "lodash" is not in fixes"#,
+                r#"issues[0].fix: "gone" is not in fixes"#,
+                "fixes[\"bad\"]: no finding or issue names it; name it where it belongs or \
+                 remove it",
+                "fixes[\"spare\"]: no finding or issue names it; name it where it belongs or \
+                 remove it",
+            ]
+        );
+
+        let mut named = finding(&["GHSA-1"], "c1", "low", false);
+        named["fix"] = json!("a");
+        let mut also = finding(&["CVE-2"], "c2", "low", false);
+        also["fix"] = json!("a");
+        let text = r#"{"fixes": {"a": {"summary": "One", "steps": [], "commands": []},
+            "a": {"summary": "Two", "steps": [], "commands": []}}, "findings": FINDINGS}"#
+            .replace("FINDINGS", &json!([named, also]).to_string());
+        assert_eq!(
+            validate(&text, &known).unwrap_err(),
+            [r#"fixes: "a" is written twice; give each fix its own id"#]
+        );
+    }
+
+    #[test]
+    fn an_issue_holds_a_named_fix_to_the_issue_rules() {
+        let mut mac = known(Some(&[]));
+        mac.scope = IssueScope::Host;
+        let mut item = issue(&json!({"item": "/Library/LaunchDaemons/x.plist"}));
+        item["fix"] = json!("f");
+        let text = json!({
+            "fixes": {"f": {"summary": "Remove it", "steps": [],
+                            "commands": ["launchctl bootout system/x"],
+                            "no_fixed_release": false}},
+            "findings": [],
+            "issues": [item.clone()]
+        });
+        assert_eq!(
+            validate(&text.to_string(), &mac).unwrap_err(),
+            [
+                "issues[0].fix.commands: an issue on this Mac is fixed by hand; leave commands \
+                 empty and say how in steps"
+            ]
+        );
+        let text = json!({
+            "fixes": {"f": {"summary": "Wait", "steps": [], "commands": [],
+                            "no_fixed_release": true}},
+            "findings": [],
+            "issues": [item]
+        });
+        assert_eq!(
+            validate(&text.to_string(), &mac).unwrap_err(),
+            [
+                "issues[0].fix.no_fixed_release: only a finding has a release that fixes it; \
+                 leave it out of an issue"
+            ]
+        );
+    }
+
+    #[test]
+    fn more_fixes_than_entries_are_refused_alone() {
+        let fix = json!({"summary": "s", "steps": [], "commands": []});
+        let text = json!({"fixes": {"a": fix, "b": fix}, "findings": [], "issues": [
+            issue(&json!({"setting": "default_branch_protection"}))]});
+        assert_eq!(
+            validate(&text.to_string(), &known(None)).unwrap_err(),
+            [
+                "findings.json: 2 fixes for 1 findings and issues; write each fix once and name \
+                 it from the findings and issues it fixes"
+            ]
+        );
+        let mut named = issue(&json!({"setting": "default_branch_protection"}));
+        named["fix"] = json!("a");
+        let text = json!({"fixes": {"a": fix}, "findings": [], "issues": [named]});
+        assert!(
+            validate(&text.to_string(), &known(None)).is_ok(),
+            "as many is fine"
+        );
+    }
+
+    #[test]
+    fn a_misshapen_fix_names_what_is_wrong() {
+        let mut odd = finding(&["GHSA-1"], "c1", "low", false);
+        odd["fix"]["extra"] = json!(1);
+        let problems = check(&[odd], &known(None)).unwrap_err();
+        assert!(
+            problems[0].contains("unknown field `extra`"),
+            "{problems:?}"
+        );
+        let text = r#"{"fixes": [], "findings": []}"#;
+        let problems = validate(text, &known(None)).unwrap_err();
+        assert!(
+            problems[0].contains("an object of fixes by id"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn rejects_bad_shapes() {
         for text in [
             "not json",
@@ -1272,6 +1600,14 @@ mod tests {
             assert!(required.iter().any(|r| *r == field), "{field}");
         }
         assert_eq!(item["additionalProperties"], false);
+        let fix_ref = &schema["$defs"]["fix_ref"]["oneOf"];
+        assert_eq!(fix_ref[0]["type"], "string", "a fix by its id in fixes");
+        assert_eq!(fix_ref[1]["$ref"], "#/$defs/fix", "or written in place");
+        assert_eq!(item["properties"]["fix"]["$ref"], "#/$defs/fix_ref");
+        let issue = &schema["properties"]["issues"]["items"]["properties"]["fix"];
+        assert_eq!(issue["$ref"], "#/$defs/fix_ref");
+        let fixes = &schema["properties"]["fixes"];
+        assert_eq!(fixes["additionalProperties"]["$ref"], "#/$defs/fix");
     }
 
     #[test]

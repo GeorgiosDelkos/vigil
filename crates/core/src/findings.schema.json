@@ -6,6 +6,11 @@
   "additionalProperties": false,
   "required": ["findings", "issues"],
   "properties": {
+    "fixes": {
+      "description": "Each fix once, by an id you choose, such as \"openssl\": a finding or issue names its fix by that id, so the findings of one component that one upgrade fixes all name the same fix. Every fix must be named by at least one finding or issue.",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/fix" }
+    },
     "findings": {
       "type": "array",
       "items": {
@@ -43,7 +48,7 @@
           },
           "evidence": { "$ref": "#/$defs/evidence" },
           "explanation": { "$ref": "#/$defs/explanation" },
-          "fix": { "$ref": "#/$defs/fix" }
+          "fix": { "$ref": "#/$defs/fix_ref" }
         }
       }
     },
@@ -87,7 +92,7 @@
           "severity": { "$ref": "#/$defs/severity" },
           "evidence": { "$ref": "#/$defs/evidence" },
           "explanation": { "$ref": "#/$defs/explanation" },
-          "fix": { "$ref": "#/$defs/fix" }
+          "fix": { "$ref": "#/$defs/fix_ref" }
         }
       }
     }
@@ -106,6 +111,15 @@
       "description": "What the issue means for the user, in plain language.",
       "type": "string",
       "minLength": 1
+    },
+    "fix_ref": {
+      "oneOf": [
+        {
+          "description": "The id of this entry's fix in fixes.",
+          "type": "string"
+        },
+        { "$ref": "#/$defs/fix" }
+      ]
     },
     "fix": {
       "type": "object",

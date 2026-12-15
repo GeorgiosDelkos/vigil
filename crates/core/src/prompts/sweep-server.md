@@ -72,6 +72,10 @@ Write `findings.json` in this folder, following `findings.schema.json`:
   server's context, and say why in `evidence`.
 - `confidence` (findings only) is `confirmed` when the version is in the affected range,
   `likely` when you believe it is affected but cannot be certain.
+- Write each fix once in `fixes`, under an id you choose (`"openssl"`), and set each
+  finding's and issue's `fix` to that id: the findings of one component that one upgrade
+  fixes all name the same fix. Entries that need different fixes (one with no fixed release)
+  name different ones. Every fix in `fixes` is named at least once.
 - The `fix` names the safest change, with exact commands to run on the server (`sudo apt
   install --only-upgrade <package>`, `sudo apk upgrade <package>`), naming the installed
   packages from `found_in`. They are shown to the user, never run now. Each command is one
