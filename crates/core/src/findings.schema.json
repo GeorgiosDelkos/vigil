@@ -9,6 +9,7 @@
     "fixes": {
       "description": "Each fix once, by an id you choose, such as \"openssl\": a finding or issue names its fix by that id, so the findings of one component that one upgrade fixes all name the same fix. Every fix must be named by at least one finding or issue.",
       "type": "object",
+      "propertyNames": { "maxLength": 64 },
       "additionalProperties": { "$ref": "#/$defs/fix" }
     },
     "findings": {
@@ -116,7 +117,8 @@
       "oneOf": [
         {
           "description": "The id of this entry's fix in fixes.",
-          "type": "string"
+          "type": "string",
+          "maxLength": 64
         },
         { "$ref": "#/$defs/fix" }
       ]

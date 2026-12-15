@@ -85,11 +85,12 @@ Write `findings.json` in this folder, following `findings.schema.json`:
   repository's context, and say why in `evidence`.
 - `confidence` (findings only) is `confirmed` when the version is in the affected range,
   `likely` when you believe it is affected but cannot be certain.
-- Write each fix once in `fixes`, under an id you choose (`"openssl"`), and set each
-  finding's and issue's `fix` to that id: the findings of one component that one upgrade
-  fixes all name the same fix. Entries that need different fixes (one with no fixed release)
-  name different ones. Every fix in `fixes` is named at least once.
-- The `fix` names the safest change, with exact commands where there are any (`gh` commands,
+- Write each fix once in `fixes`, under an id you choose (`"openssl"`, at most 64
+  characters), and set each finding's and issue's `fix` to that id: the findings of one
+  component that one upgrade fixes all name the same fix. Entries that need different fixes
+  (one with no fixed release) name different ones. Every fix in `fixes` is named at least
+  once.
+- Each fix names the safest change, with exact commands where there are any (`gh` commands,
   edits described in `steps`). They are shown to the user, never run now. Each command is one
   line of printable ASCII with single spaces, at most 300 characters, and one command: no
   `;`, `|`, `&`, `<`, `>`, backticks, `$` or `\`. At most 20 steps and 20 commands; write web

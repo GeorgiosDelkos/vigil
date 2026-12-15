@@ -1579,11 +1579,11 @@ report, the review's `items.json`, fix planning, the CLI and the app all still s
 still confirms, each finding's fix written out, as before. A fix written in place (an object as
 `fix`) is still accepted, alone or beside named ones: `findings.json` files from before (a
 reused verdict) and prompts the user edited before keep validating. Each fix in `fixes` is
-checked once, as a fix in place is; an id that is not in `fixes`, an id written twice, more
-fixes than findings and issues, and a fix no entry names are errors. An unused fix is refused
+checked once, as a fix in place is; an id that is not in `fixes`, an id written twice, an id
+over 64 characters, more fixes than findings and issues, and a fix no entry names are errors. An unused fix is refused
 rather than dropped, since it most likely is the fix meant for an entry that names another
 component's instead. An issue's rules (no commands on this Mac, no `no_fixed_release`) apply to
-the fix it names.
+the fix it names, and the problem then asks for the issue's own fix in `fixes`.
 
 No fixed release (decided 2026-11-13, after a Fix all ran `brew upgrade sqlite` with no newer
 sqlite, and the item then read "Still found after a fix"): when no released version fixes a

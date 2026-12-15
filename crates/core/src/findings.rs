@@ -27,9 +27,9 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
-use serde::de::Error as _;
 use serde::de::MapAccess;
 use serde::de::Visitor;
+use serde::de::value::MapAccessDeserializer;
 
 use crate::bundle::component_id;
 
@@ -61,16 +61,25 @@ enum FixRef {
 }
 
 impl<'de> Deserialize<'de> for FixRef {
-    /// A string is an id, anything else a fix written in place. Not `#[serde(untagged)]`,
-    /// whose one error for any mistake would leave the agent's retry without the field to
-    /// correct.
+    /// A string is an id, an object a fix written in place. Not `#[serde(untagged)]`, whose one
+    /// error for any mistake would leave the agent's retry without the field to correct, and
+    /// not through `serde_json::Value`, which keeps the last of a repeated field where `Fix`
+    /// refuses it.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match serde_json::Value::deserialize(deserializer)? {
-            serde_json::Value::String(id) => Ok(Self::Id(id)),
-            other => Fix::deserialize(other)
-                .map(Self::Inline)
-                .map_err(D::Error::custom),
+        struct Either;
+        impl<'de> Visitor<'de> for Either {
+            type Value = FixRef;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the id of a fix in fixes, or a fix")
+            }
+            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<FixRef, E> {
+                Ok(FixRef::Id(id.to_owned()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<FixRef, A::Error> {
+                Fix::deserialize(MapAccessDeserializer::new(map)).map(FixRef::Inline)
+            }
         }
+        deserializer.deserialize_any(Either)
     }
 }
 
@@ -106,6 +115,10 @@ impl Fixes {
     fn check(written: Vec<(String, Fix)>, problems: &mut Vec<String>) -> Self {
         let mut by_id = BTreeMap::new();
         for (id, fix) in written {
+            if let Some(problem) = long_id(&id) {
+                problems.push(format!("fixes: {problem}"));
+                continue;
+            }
             check_fix(&format!("fixes[{id:?}]"), &fix, problems);
             match by_id.entry(id) {
                 Entry::Occupied(entry) => problems.push(format!(
@@ -132,6 +145,10 @@ impl Fixes {
                 Some(fix.clone())
             }
             FixRef::Id(id) => {
+                if let Some(problem) = long_id(id) {
+                    problems.push(format!("{at}.fix: {problem}"));
+                    return None;
+                }
                 let Some(fix) = self.by_id.get(id) else {
                     problems.push(format!("{at}.fix: {id:?} is not in fixes"));
                     return None;
@@ -152,6 +169,16 @@ impl Fixes {
             ));
         }
     }
+}
+
+/// The most characters in a fix id. Arbitrary: a name such as `openssl-upgrade` is short, and
+/// problems quote the id, so this bounds what a retry prompt repeats.
+const MAX_ID: usize = 64;
+
+/// Why `id` is too long to be a fix id, without quoting it; `None` when it is not.
+fn long_id(id: &str) -> Option<String> {
+    let chars = id.chars().count();
+    (chars > MAX_ID).then(|| format!("an id of {chars} characters; at most {MAX_ID}"))
 }
 
 /// One advisory that affects one installed component. `F` is how its fix is given: a [`Fix`]
@@ -441,13 +468,15 @@ pub(crate) fn validate(text: &str, known: &Known) -> Result<Verdict, Vec<String>
             findings.issues.len()
         )]);
     }
-    // Each fix is named by a finding or an issue, so there are at most as many.
-    let max_fixes = findings.findings.len() + findings.issues.len();
-    if findings.fixes.len() > max_fixes {
+    // Each fix is named by a finding or an issue, so there are at most as many. Counted by
+    // distinct id, so an id written twice is reported as that.
+    let entries = findings.findings.len() + findings.issues.len();
+    let ids: BTreeSet<&str> = findings.fixes.iter().map(|(id, _)| id.as_str()).collect();
+    if ids.len() > entries {
         return Err(vec![format!(
-            "findings.json: {} fixes for {max_fixes} findings and issues; write each fix once \
-             and name it from the findings and issues it fixes",
-            findings.fixes.len()
+            "findings.json: more fixes ({}) than findings and issues ({entries}); write each \
+             fix once and name it from the findings and issues it fixes",
+            ids.len()
         )]);
     }
 
@@ -502,18 +531,35 @@ fn check_issues(
         let Some(fix) = fixes.resolve(&at, &issue.fix, problems) else {
             continue;
         };
+        // A shared fix may be right for the findings that also name it, so the issue needs its
+        // own rather than a change to that one.
+        let named = match &issue.fix {
+            FixRef::Id(id) => Some(id),
+            FixRef::Inline(_) => None,
+        };
+        let mut refuse = |field: &str, why: &str, instead: &str| {
+            problems.push(match named {
+                Some(id) => format!(
+                    "{at}.fix ({id:?}): {why}, so its fix has no {field}; give this issue its \
+                     own fix in fixes"
+                ),
+                None => format!("{at}.fix.{field}: {why}; {instead}"),
+            });
+        };
         if known.scope == IssueScope::Host && !fix.commands.is_empty() {
-            problems.push(format!(
-                "{at}.fix.commands: an issue on this Mac is fixed by hand; leave commands empty \
-                 and say how in steps"
-            ));
+            refuse(
+                "commands",
+                "an issue on this Mac is fixed by hand",
+                "leave commands empty and say how in steps",
+            );
         }
         // An issue is a setting or a file, which a release does not fix.
         if fix.no_fixed_release {
-            problems.push(format!(
-                "{at}.fix.no_fixed_release: only a finding has a release that fixes it; leave \
-                 it out of an issue"
-            ));
+            refuse(
+                "no_fixed_release",
+                "only a finding has a release that fixes it",
+                "leave it out of an issue",
+            );
         }
         resolved.push(Issue {
             subject: issue.subject,
@@ -1472,8 +1518,9 @@ mod tests {
         assert_eq!(
             validate(&text.to_string(), &mac).unwrap_err(),
             [
-                "issues[0].fix.commands: an issue on this Mac is fixed by hand; leave commands \
-                 empty and say how in steps"
+                r#"issues[0].fix ("f"): an issue on this Mac is fixed by hand, so its fix has no "#
+                    .to_owned()
+                    + "commands; give this issue its own fix in fixes"
             ]
         );
         let text = json!({
@@ -1485,8 +1532,9 @@ mod tests {
         assert_eq!(
             validate(&text.to_string(), &mac).unwrap_err(),
             [
-                "issues[0].fix.no_fixed_release: only a finding has a release that fixes it; \
-                 leave it out of an issue"
+                r#"issues[0].fix ("f"): only a finding has a release that fixes it, so its fix "#
+                    .to_owned()
+                    + "has no no_fixed_release; give this issue its own fix in fixes"
             ]
         );
     }
@@ -1499,9 +1547,19 @@ mod tests {
         assert_eq!(
             validate(&text.to_string(), &known(None)).unwrap_err(),
             [
-                "findings.json: 2 fixes for 1 findings and issues; write each fix once and name \
-                 it from the findings and issues it fixes"
+                "findings.json: more fixes (2) than findings and issues (1); write each fix once \
+                 and name it from the findings and issues it fixes"
             ]
+        );
+        let mut named = issue(&json!({"setting": "default_branch_protection"}));
+        named["fix"] = json!("a");
+        let text = r#"{"fixes": {"a": FIX, "a": FIX}, "findings": [], "issues": [ISSUE]}"#
+            .replace("FIX", &fix.to_string())
+            .replace("ISSUE", &named.to_string());
+        assert_eq!(
+            validate(&text, &known(None)).unwrap_err(),
+            [r#"fixes: "a" is written twice; give each fix its own id"#],
+            "an id written twice is one fix, reported as written twice"
         );
         let mut named = issue(&json!({"setting": "default_branch_protection"}));
         named["fix"] = json!("a");
@@ -1509,6 +1567,51 @@ mod tests {
         assert!(
             validate(&text.to_string(), &known(None)).is_ok(),
             "as many is fine"
+        );
+    }
+
+    #[test]
+    fn a_fix_id_is_at_most_64_characters() {
+        let fix = json!({"summary": "s", "steps": [], "commands": []});
+        let fits = "f".repeat(MAX_ID);
+        let mut named = issue(&json!({"setting": "default_branch_protection"}));
+        named["fix"] = json!(fits);
+        let text = json!({"fixes": {fits.clone(): fix}, "findings": [], "issues": [named]});
+        assert!(validate(&text.to_string(), &known(None)).is_ok());
+
+        let long = "é".repeat(MAX_ID + 1);
+        let mut named = issue(&json!({"setting": "default_branch_protection"}));
+        named["fix"] = json!(long);
+        let text = json!({"fixes": {long.clone(): fix}, "findings": [], "issues": [named]});
+        assert_eq!(
+            validate(&text.to_string(), &known(None)).unwrap_err(),
+            [
+                "fixes: an id of 65 characters; at most 64",
+                "issues[0].fix: an id of 65 characters; at most 64",
+            ],
+            "counted in characters, and never quoted"
+        );
+    }
+
+    #[test]
+    fn a_fix_written_in_place_refuses_a_repeated_field() {
+        let mut item = finding(&["GHSA-1"], "c1", "low", false).to_string();
+        item = item.replace(
+            r#""commands":["npm i lodash"]"#,
+            r#""commands":["npm i lodash"],"commands":[]"#,
+        );
+        assert!(item.contains(r#""commands":[]"#), "{item}");
+        let text = format!(r#"{{"findings": [{item}]}}"#);
+        let problems = validate(&text, &known(None)).unwrap_err();
+        assert!(
+            problems[0].contains("duplicate field `commands`"),
+            "{problems:?}"
+        );
+        let text = r#"{"findings": [{"fix": 1}]}"#;
+        let problems = validate(text, &known(None)).unwrap_err();
+        assert!(
+            problems[0].contains("the id of a fix in fixes, or a fix"),
+            "{problems:?}"
         );
     }
 
@@ -1608,6 +1711,8 @@ mod tests {
         assert_eq!(issue["$ref"], "#/$defs/fix_ref");
         let fixes = &schema["properties"]["fixes"];
         assert_eq!(fixes["additionalProperties"]["$ref"], "#/$defs/fix");
+        assert_eq!(fixes["propertyNames"]["maxLength"], MAX_ID);
+        assert_eq!(fix_ref[0]["maxLength"], MAX_ID);
     }
 
     #[test]
