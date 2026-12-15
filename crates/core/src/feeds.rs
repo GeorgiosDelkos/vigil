@@ -190,14 +190,15 @@ impl Feeds {
     /// `If-Modified-Since`), and sends it again only when it did. A catalog is refused, like an
     /// unreachable one, when it lacks its version, lists fewer than 1000 vulnerabilities or
     /// holds an id that is not a CVE. When CISA cannot be asked or its catalog is refused, the
-    /// cached catalog, of any age, is returned with the reason in [`KevCatalog::stale`].
+    /// cached catalog under a week old is returned with the reason in [`KevCatalog::stale`].
     ///
     /// A cache that cannot be read is treated as absent, and one that cannot be written does not
     /// fail the fetch; either is reported in [`KevCatalog::cache_error`].
     ///
     /// # Errors
     ///
-    /// Fails when CISA cannot be asked or its catalog is refused and nothing is cached.
+    /// Fails when CISA cannot be asked or its catalog is refused and nothing is cached, or only
+    /// a catalog a week old or more ([`FeedError::TooOld`]).
     pub fn kev(&self) -> Result<KevCatalog, FeedError> {
         kev::fetch(self)
     }
@@ -434,6 +435,19 @@ pub enum FeedError {
     NvdRefused {
         /// The status of the refusal, 403 or 429.
         status: u16,
+    },
+    /// The source could not be asked or its answer was refused, and its cached copy is too old
+    /// to stand in.
+    #[error(
+        "the cached copy from {} is more than a week old and was not used",
+        checked.strftime("%Y-%m-%d")
+    )]
+    TooOld {
+        /// When the source last served or confirmed the cached copy.
+        checked: Timestamp,
+        /// Why the source could not be used.
+        #[source]
+        source: Box<Self>,
     },
     /// A source returned an id that cannot be a cache file name.
     #[error("refusing advisory or product id {id:?}: not a safe file name")]
