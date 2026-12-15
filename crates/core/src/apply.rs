@@ -653,6 +653,37 @@ pub enum ApplyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::findings::Severity;
+    use crate::lifecycle::FixKind;
+
+    #[test]
+    fn a_plan_that_dismisses_starts_with_a_dismissing_step() {
+        let item = |n: u64| PlanItem {
+            key: FindingKey::new(&[&n.to_string()]),
+            findings: Vec::new(),
+            target: "mac".to_owned(),
+            name: format!("item {n}"),
+            severity: Severity::High,
+            known_exploited: false,
+            fix: String::new(),
+            fix_kind: FixKind::Manual,
+            decision: Decision::Dismiss,
+            reason: "does not apply".to_owned(),
+        };
+        let plan = |dismissals: Vec<PlanItem>| ApplyPlan {
+            dir: PathBuf::from("/r"),
+            swept: Vec::new(),
+            dismissals,
+            batches: Vec::new(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(plan(Vec::new()).labels(), Vec::<String>::new());
+        assert_eq!(plan(vec![item(1)]).labels(), ["dismissing 1 item"]);
+        assert_eq!(
+            plan(vec![item(1), item(2)]).labels(),
+            ["dismissing 2 items"]
+        );
+    }
 
     #[test]
     fn the_latest_plan_is_the_newest_review_with_one() {
