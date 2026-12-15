@@ -1049,9 +1049,10 @@ pub fn last_sweep_started(data_dir: &DataDir) -> Result<Option<Timestamp>, State
         }))
 }
 
-/// The sweep folders under `sweeps`, newest first. A folder is named by its start second,
-/// `20261106T101500Z`, with `-2`, `-3` and so on for later sweeps that started in the same
-/// second; other names are not sweeps. Sorting by name alone would put `-10` before `-2`.
+/// The sweep folders under `sweeps`, newest first, or the review folders under `reviews`, named
+/// the same way ([`crate::sweep::create_unique_dir`]). A folder is named by its start second,
+/// `20261106T101500Z`, with `-2`, `-3` and so on for later runs that started in the same
+/// second; other names are not runs. Sorting by name alone would put `-10` before `-2`.
 pub(crate) fn newest_first(sweeps: &Path) -> Result<Vec<PathBuf>, StateError> {
     let mut found: Vec<((String, u32), PathBuf)> = folders(sweeps)?
         .into_iter()
