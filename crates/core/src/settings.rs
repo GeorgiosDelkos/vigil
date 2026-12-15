@@ -20,6 +20,7 @@ use toml_edit::Table;
 use toml_edit::value;
 
 use crate::agent::AgentKind;
+use crate::config::AgentJob;
 use crate::config::Config;
 use crate::config::DEFAULT_CONFIG;
 use crate::config::LoadConfigError;
@@ -90,6 +91,19 @@ pub enum Setting {
         /// one unsets it like `None`.
         model: Option<String>,
     },
+    /// What `agent` runs `job` with, under `[jobs.<job>.<agent>]`. Each value has spaces around
+    /// it dropped, and a blank or `None` one is unset: the job then runs the agent's model from
+    /// `[models]`, at its CLI's own effort.
+    Job {
+        /// The job.
+        job: AgentJob,
+        /// The agent.
+        agent: AgentKind,
+        /// The model, as the agent's CLI takes it.
+        model: Option<String>,
+        /// The effort level, as the agent's CLI takes it.
+        effort: Option<String>,
+    },
 }
 
 /// Applies `setting` to the config in `data_dir`, writes it, and returns the config as the
@@ -152,7 +166,7 @@ impl Shape {
 }
 
 /// The key a change cannot edit, and how it must be written instead.
-type NotEditable = (&'static str, Shape);
+type NotEditable = (String, Shape);
 
 /// Applies `setting` to `doc`. Fails when the file writes the key it edits another way (an
 /// inline `github = { repos = [...] }`, a `repos = "o/r"`): replacing it would drop the user's
@@ -232,12 +246,92 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
         Setting::Model { agent, model } => {
             let models = table(doc, "models")?;
             match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                Some(model) => models[agent.binary()] = value(model),
+                Some(model) => set_value(models, agent.binary(), model),
                 None => drop(models.remove(agent.binary())),
             }
         }
+        Setting::Job {
+            job,
+            agent,
+            model,
+            effort,
+        } => set_job(doc, *job, *agent, [("model", model), ("effort", effort)])?,
     }
     Ok(())
+}
+
+/// Sets or unsets each of `values` in `[jobs.<job>.<agent>]`, creating the tables when needed
+/// and removing those left empty, so unsetting everything leaves the file as before.
+fn set_job(
+    doc: &mut DocumentMut,
+    job: AgentJob,
+    agent: AgentKind,
+    values: [(&str, &Option<String>); 2],
+) -> Result<(), NotEditable> {
+    // Tables created here only hold the nested ones, so `[jobs.sweep.claude]` is written
+    // without `[jobs]` and `[jobs.sweep]` headers; a header the user wrote stays.
+    let fresh = !doc.contains_key("jobs");
+    let jobs = table(doc, "jobs")?;
+    jobs.set_implicit(fresh || jobs.is_implicit());
+    let fresh = !jobs.contains_key(job.name());
+    let one = sub_table(jobs, job.name(), "jobs")?;
+    one.set_implicit(fresh || one.is_implicit());
+    let own = sub_table(one, agent.binary(), &format!("jobs.{job}"))?;
+    for (key, set) in values {
+        match set.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(set) => set_value(own, key, set),
+            None => drop(own.remove(key)),
+        }
+    }
+    // A table left empty goes only when nothing of the user's goes with it: the agent's
+    // table unless comments are above it, the others only when they have no header, which
+    // is also where their comments would be.
+    if own.is_empty() && !commented(own) {
+        drop(one.remove(agent.binary()));
+    }
+    if one.is_empty() && one.is_implicit() {
+        drop(jobs.remove(job.name()));
+    }
+    if jobs.is_empty() && jobs.is_implicit() {
+        drop(doc.remove("jobs"));
+    }
+    Ok(())
+}
+
+/// Whether comments are written above or after `table`'s header.
+fn commented(table: &Table) -> bool {
+    let decor = table.decor();
+    [decor.prefix(), decor.suffix()]
+        .into_iter()
+        .flatten()
+        .any(|raw| raw.as_str().is_some_and(|text| text.contains('#')))
+}
+
+/// Sets `key` in `table` to `text`, keeping the spacing and comment around a value it
+/// replaces (`claude = "opus"  # for big repos`).
+fn set_value(table: &mut Table, key: &str, text: &str) {
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            let decor = old.decor().clone();
+            *old = text.into();
+            *old.decor_mut() = decor;
+        }
+        None => table[key] = value(text),
+    }
+}
+
+/// The table `name` inside `parent` (named `path`), created when missing; anything else under
+/// that name is refused, as in [`apply`].
+fn sub_table<'a>(
+    parent: &'a mut Table,
+    name: &str,
+    path: &str,
+) -> Result<&'a mut Table, NotEditable> {
+    parent
+        .entry(name)
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| (format!("{path}.{name}"), Shape::Section))
 }
 
 /// Undoes [`keep_opening_comments_on_top`] before `key` is removed: the opening comments it
@@ -305,7 +399,7 @@ fn table<'a>(doc: &'a mut DocumentMut, name: &'static str) -> Result<&'a mut Tab
     doc.entry(name)
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_mut()
-        .ok_or((name, Shape::Section))
+        .ok_or_else(|| (name.to_owned(), Shape::Section))
 }
 
 /// The array at `key` (`github.repos`) in its table, created when missing; anything else is
@@ -319,7 +413,7 @@ fn array<'a>(table: &'a mut Table, key: &'static str) -> Result<&'a mut Array, N
         .entry(name)
         .or_insert_with(|| value(Array::new()))
         .as_array_mut()
-        .ok_or((key, Shape::Array))
+        .ok_or_else(|| (key.to_owned(), Shape::Array))
 }
 
 /// Appends `entry` unless an entry is `same` as it.
@@ -335,7 +429,7 @@ fn servers(doc: &mut DocumentMut) -> Result<&mut ArrayOfTables, NotEditable> {
     doc.entry("servers")
         .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()))
         .as_array_of_tables_mut()
-        .ok_or(("servers", Shape::Tables))
+        .ok_or_else(|| ("servers".to_owned(), Shape::Tables))
 }
 
 /// Takes the exclusive lock that keeps saves apart, creating the config's folder first. Any
@@ -449,8 +543,8 @@ pub enum SaveSettingError {
     NotEditable {
         /// The file.
         path: PathBuf,
-        /// The key, such as `github` or `github.repos`.
-        key: &'static str,
+        /// The key, such as `github`, `github.repos` or `jobs.sweep.claude`.
+        key: String,
         /// How it must be written.
         shape: Shape,
     },
@@ -641,6 +735,179 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_job_s_model_and_effort_are_set_and_unset_back_to_the_file_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        save(&data_dir, Setting::Review { after_sweep: true }).unwrap();
+        let before = fs::read_to_string(data_dir.config_file()).unwrap();
+        let job = |job, model: &str, effort: &str| Setting::Job {
+            job,
+            agent: AgentKind::Claude,
+            model: Some(model.to_owned()),
+            effort: Some(effort.to_owned()),
+        };
+
+        let config = save(&data_dir, job(AgentJob::Sweep, " sonnet ", "low")).unwrap();
+        let config_fix = save(&data_dir, job(AgentJob::Fix, "", "max")).unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert!(
+            text.contains("[jobs.sweep.claude]\nmodel = \"sonnet\"\neffort = \"low\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[jobs.fix.claude]\neffort = \"max\"\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("[jobs]") && !text.contains("[jobs.sweep]\n"),
+            "{text}"
+        );
+        let sweep = config
+            .jobs
+            .get(&(AgentJob::Sweep, AgentKind::Claude))
+            .unwrap();
+        assert_eq!(sweep.model.as_ref().unwrap().as_str(), "sonnet");
+        assert_eq!(config_fix.jobs.len(), 2);
+
+        let err = save(&data_dir, job(AgentJob::Review, "-p", "")).unwrap_err();
+        assert!(
+            err.to_string().contains("jobs.review.claude.model"),
+            "{err}"
+        );
+        let err = save(&data_dir, job(AgentJob::Review, "", "--yolo")).unwrap_err();
+        assert!(
+            err.to_string().contains("jobs.review.claude.effort"),
+            "{err}"
+        );
+
+        save(&data_dir, job(AgentJob::Sweep, " ", "")).unwrap();
+        let unset = Setting::Job {
+            job: AgentJob::Fix,
+            agent: AgentKind::Claude,
+            model: None,
+            effort: None,
+        };
+        let config = save(&data_dir, unset).unwrap();
+        assert!(config.jobs.is_empty());
+        let after = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(after, before, "nothing of the jobs is left");
+    }
+
+    #[test]
+    fn a_job_keeps_the_other_jobs_and_a_jobs_header_the_user_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        fs::write(
+            data_dir.config_file(),
+            "# mine\n[jobs]\n\n[jobs.review.grok]\nmodel = \"grok-4.5\"\n",
+        )
+        .unwrap();
+        let set = Setting::Job {
+            job: AgentJob::Review,
+            agent: AgentKind::Claude,
+            model: Some("haiku".to_owned()),
+            effort: None,
+        };
+        let config = save(&data_dir, set).unwrap();
+        assert_eq!(config.jobs.len(), 2);
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert!(text.starts_with("# mine\n[jobs]\n"), "{text}");
+        assert!(
+            text.contains("[jobs.review.claude]\nmodel = \"haiku\"\n"),
+            "{text}"
+        );
+
+        for (text, table) in [
+            ("jobs = { sweep = {} }\n", "jobs"),
+            ("[jobs]\nsweep = 1\n", "jobs.sweep"),
+            ("[jobs.sweep]\nclaude = 1\n", "jobs.sweep.claude"),
+        ] {
+            fs::write(data_dir.config_file(), text).unwrap();
+            let set = Setting::Job {
+                job: AgentJob::Sweep,
+                agent: AgentKind::Claude,
+                model: Some("haiku".to_owned()),
+                effort: None,
+            };
+            let err = save(&data_dir, set).unwrap_err();
+            assert!(
+                matches!(&err, SaveSettingError::NotEditable { key, .. } if key == table),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_a_job_keeps_the_user_s_headers_and_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let unset = |job, agent| Setting::Job {
+            job,
+            agent,
+            model: None,
+            effort: None,
+        };
+        fs::write(
+            data_dir.config_file(),
+            "# mine\n[jobs]\n\n[jobs.review.grok]\nmodel = \"g\"\n",
+        )
+        .unwrap();
+        let config = save(&data_dir, unset(AgentJob::Review, AgentKind::Grok)).unwrap();
+        assert!(config.jobs.is_empty());
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(text, "# mine\n[jobs]\n");
+
+        fs::write(
+            data_dir.config_file(),
+            "[jobs.review]\n[jobs.review.grok]\nmodel = \"g\"\n",
+        )
+        .unwrap();
+        save(&data_dir, unset(AgentJob::Review, AgentKind::Grok)).unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(text, "[jobs.review]\n");
+
+        let commented = "# for big repos\n[jobs.sweep.claude]\nmodel = \"opus\"\n";
+        fs::write(data_dir.config_file(), commented).unwrap();
+        save(&data_dir, unset(AgentJob::Sweep, AgentKind::Claude)).unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(text, "# for big repos\n[jobs.sweep.claude]\n");
+    }
+
+    #[test]
+    fn a_replaced_value_keeps_its_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        fs::write(
+            data_dir.config_file(),
+            "[models]\nclaude = \"opus\"  # the big one\n\n[jobs.fix.claude]\neffort = \"low\" # cheap\n",
+        )
+        .unwrap();
+        save(
+            &data_dir,
+            Setting::Model {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".to_owned()),
+            },
+        )
+        .unwrap();
+        save(
+            &data_dir,
+            Setting::Job {
+                job: AgentJob::Fix,
+                agent: AgentKind::Claude,
+                model: None,
+                effort: Some("max".to_owned()),
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(
+            text,
+            "[models]\nclaude = \"sonnet\"  # the big one\n\n[jobs.fix.claude]\neffort = \"max\" # cheap\n"
+        );
+    }
+
     fn repo_added(repo: &str) -> Setting {
         Setting::AddRepo {
             repo: repo.to_owned(),
@@ -735,7 +1002,7 @@ mod tests {
         ] {
             let err = save(&data_dir, change).unwrap_err();
             assert!(
-                matches!(err, SaveSettingError::NotEditable { key, .. } if key == table),
+                matches!(&err, SaveSettingError::NotEditable { key, .. } if key == table),
                 "{err:?}"
             );
         }
@@ -756,7 +1023,7 @@ mod tests {
         assert_eq!(fs::read_to_string(data_dir.config_file()).unwrap(), text);
         let err = SaveSettingError::NotEditable {
             path: PathBuf::from("c.toml"),
-            key: "servers",
+            key: "servers".to_owned(),
             shape: Shape::Tables,
         };
         assert!(err.to_string().contains("[[servers]] tables"), "{err}");

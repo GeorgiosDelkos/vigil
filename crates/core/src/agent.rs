@@ -42,6 +42,7 @@ use serde::Serialize;
 use crate::cancel;
 use crate::cancel::Cancel;
 use crate::cancel::Ended;
+use crate::config::Effort;
 use crate::config::ModelName;
 use crate::inventory::InventoryError;
 use crate::login_shell;
@@ -301,6 +302,22 @@ impl AgentKind {
         }
     }
 
+    /// The flag that sets the reasoning effort, or `None` for a CLI without one, whose effort
+    /// setting is ignored. Checked on 2026-12-15: `claude --help` (2.1.347, `--effort`: low,
+    /// medium, high, xhigh, max), `grok --help` and its headless-mode guide (1.0.106,
+    /// `--reasoning-effort`: none, minimal, low, medium, high, xhigh, max), `opencode run
+    /// --help` (1.19.6, `--variant`, the provider's levels). Gemini CLI has none in its flags;
+    /// codex sets it only through `-c model_reasoning_effort=...`, not checked here as codex
+    /// is not installed, so it is left out.
+    pub fn effort_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("--effort"),
+            Self::Grok => Some("--reasoning-effort"),
+            Self::Opencode => Some("--variant"),
+            Self::Codex | Self::Gemini => None,
+        }
+    }
+
     /// Who serves the agent's models, or `None` for opencode, whose model names start with
     /// their provider.
     pub(crate) fn provider(self) -> Option<&'static str> {
@@ -487,8 +504,9 @@ impl AgentKind {
     }
 
     /// Starts the arguments of a headless run: the subcommand codex and opencode need, then
-    /// the chosen model. Every CLI takes `--model` (checked on 2026-11-07 in each `--help`, and
-    /// for codex in its CLI reference); it comes before the prompt, which codex and opencode
+    /// the chosen model and effort level. Every CLI takes `--model` (checked on 2026-11-07 in
+    /// each `--help`, and for codex in its CLI reference); an effort level goes only to a CLI
+    /// with an [`Self::effort_flag`]. Both come before the prompt, which codex and opencode
     /// take as their last argument.
     fn start_args(self, command: &mut Command, located: &Located) {
         match self {
@@ -498,6 +516,9 @@ impl AgentKind {
         }
         if let Some(model) = &located.model {
             command.arg("--model").arg(model.as_str());
+        }
+        if let (Some(effort), Some(flag)) = (&located.effort, self.effort_flag()) {
+            command.arg(flag).arg(effort.as_str());
         }
     }
 
@@ -715,12 +736,24 @@ pub(crate) struct Located {
     path: OsString,
     /// The model it runs with, or `None` for its own default.
     model: Option<ModelName>,
+    /// The effort level it runs with, or `None` for its own default.
+    effort: Option<Effort>,
 }
 
 impl Located {
     /// The model it runs with, or `None` for its own default.
     pub(crate) fn model(&self) -> Option<&ModelName> {
         self.model.as_ref()
+    }
+
+    /// The effort level it runs with, or `None` for its own default.
+    pub(crate) fn effort(&self) -> Option<&Effort> {
+        self.effort.as_ref()
+    }
+
+    /// The same agent running at `effort`.
+    pub(crate) fn with_effort(self, effort: Option<Effort>) -> Self {
+        Self { effort, ..self }
     }
 
     /// An agent at `binary` with its default model, for tests of code that only passes it on.
@@ -730,6 +763,7 @@ impl Located {
             binary: binary.to_owned(),
             path: OsString::from("/usr/bin:/bin"),
             model: None,
+            effort: None,
         }
     }
 
@@ -760,6 +794,7 @@ fn parse_located(stdout: &str, model: Option<&ModelName>) -> Option<Located> {
         binary,
         path: OsString::from(absolute_entries(lines[path_at + 1])),
         model: model.cloned(),
+        effort: None,
     })
 }
 
@@ -926,6 +961,44 @@ mod tests {
         let sweep = AgentKind::Claude.sweep_command(&default, bundle.path(), "P");
         let args = words(&sweep.unwrap());
         assert!(!args.iter().any(|a| a == "--model"), "{args:?}");
+    }
+
+    #[test]
+    fn an_effort_level_goes_only_to_a_cli_that_takes_one() {
+        let at = Located::at(Path::new("/bin/x")).with_effort(Some("high".parse().unwrap()));
+        let bundle = tempfile::tempdir().unwrap();
+        for kind in ALL {
+            let sweep = words(&kind.sweep_command(&at, bundle.path(), "P").unwrap());
+            let review = words(
+                &kind
+                    .restricted_command(&at, bundle.path(), "P", "decisions.json")
+                    .unwrap(),
+            );
+            let fix = words(&kind.fix_command(&at, Path::new("/f"), "P"));
+            let flag = match kind {
+                AgentKind::Claude => Some("--effort"),
+                AgentKind::Grok => Some("--reasoning-effort"),
+                AgentKind::Opencode => Some("--variant"),
+                AgentKind::Codex | AgentKind::Gemini => None,
+            };
+            assert_eq!(kind.effort_flag(), flag);
+            let skip = usize::from(matches!(kind, AgentKind::Codex | AgentKind::Opencode));
+            for args in [&sweep, &review, &fix] {
+                let start: Vec<&str> = args.iter().skip(skip).take(2).map(String::as_str).collect();
+                match flag {
+                    Some(flag) => assert_eq!(start, [flag, "high"], "{kind}: {args:?}"),
+                    None => assert!(!args.iter().any(|a| a == "high"), "{kind}: {args:?}"),
+                }
+            }
+        }
+        let both = Located::at(Path::new("/bin/x"))
+            .with_model("opus".parse().unwrap())
+            .with_effort(Some("low".parse().unwrap()));
+        let args = words(&AgentKind::Claude.fix_command(&both, Path::new("/f"), "P"));
+        assert_eq!(args[..4], ["--model", "opus", "--effort", "low"]);
+        let none = Located::at(Path::new("/bin/x")).with_effort(None);
+        let args = words(&AgentKind::Claude.fix_command(&none, Path::new("/f"), "P"));
+        assert!(!args.iter().any(|a| a == "--effort"), "{args:?}");
     }
 
     /// The config name, the binary and the display name are the same word, so a user who

@@ -34,6 +34,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+use crate::age::WEEK;
+use crate::age::within;
 use crate::config::History;
 use crate::feeds::Advisory;
 use crate::feeds::FeedError;
@@ -62,7 +64,7 @@ const FRESH: SignedDuration = SignedDuration::from_hours(2);
 /// Past this the product counts as not checked, so a target is never all clear on CVEs weeks
 /// out of date (NVD blocked by a firewall, say). A week is arbitrary: long enough to ride out an
 /// outage, short enough that the gap shows.
-const STALE_LIMIT: SignedDuration = SignedDuration::from_hours(24 * 7);
+const STALE_LIMIT: SignedDuration = WEEK;
 
 /// How long a product NVD's CPE dictionary does not know is not asked for CVEs. Shorter than
 /// [`UNKNOWN_PRODUCT_RECHECK`] on purpose: NVD tends to add a product's CPE name when it
@@ -605,13 +607,6 @@ fn skip_cve_request(
 /// (NVD ahead of us, or our clock moved back) has no known age and is not fresh.
 fn is_fresh(fetched_at: Timestamp, now: Timestamp) -> bool {
     within(fetched_at, now, FRESH)
-}
-
-/// Whether `at` is less than `span` before `now`. A time after `now` is not: its age is
-/// unknown, and trusting it would last as long as the clock error.
-fn within(at: Timestamp, now: Timestamp, span: SignedDuration) -> bool {
-    let age = now.duration_since(at);
-    age >= SignedDuration::ZERO && age < span
 }
 
 /// Returns the `lastModStartDate`..`lastModEndDate` range for a cache fetched at

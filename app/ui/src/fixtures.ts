@@ -3,6 +3,25 @@
 import type { Finding, Listed, Overview } from "./overview.ts";
 import type { SettingsView } from "./settings.ts";
 
+/** Each job's fields as Rust sends them with nothing set. */
+export const JOBS: NonNullable<SettingsView["model"]>["jobs"] = [
+  {
+    job: "sweep",
+    label: "Model for sweeps",
+    effort_label: "Effort for sweeps",
+    model: "",
+    effort: "",
+  },
+  {
+    job: "review",
+    label: "Model for reviews",
+    effort_label: "Effort for reviews",
+    model: "",
+    effort: "",
+  },
+  { job: "fix", label: "Model for fixes", effort_label: "Effort for fixes", model: "", effort: "" },
+];
+
 export function settingsView(changes: Partial<SettingsView> = {}): SettingsView {
   return {
     headline: "1 setting needs you",

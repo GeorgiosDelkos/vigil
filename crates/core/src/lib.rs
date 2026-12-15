@@ -8,6 +8,7 @@
 //!
 //! State lives in plain files under a [`DataDir`], configured by [`Config`].
 
+mod age;
 mod agent;
 mod apply;
 mod ask;
@@ -56,11 +57,15 @@ pub use crate::apply::worth_notifying;
 pub use crate::bundle::BundleError;
 pub use crate::cancel::Cancel;
 pub use crate::cancel::clean_up_interrupted;
+pub use crate::config::AgentJob;
 pub use crate::config::Config;
 pub use crate::config::ConfigProblem;
+pub use crate::config::Effort;
 pub use crate::config::History;
+pub use crate::config::JobSetting;
 pub use crate::config::LoadConfigError;
 pub use crate::config::ModelName;
+pub use crate::config::ParseEffortError;
 pub use crate::config::ParseModelNameError;
 pub use crate::config::ParseRepoSlugError;
 pub use crate::config::RemoteDir;

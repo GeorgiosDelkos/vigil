@@ -1036,12 +1036,7 @@ pub fn last_swept(
     let sweeps: Vec<(PathBuf, Timestamp)> = newest_first(&data_dir.sweeps_dir())?
         .into_iter()
         .filter_map(|path| {
-            let name = path.file_name()?.to_str()?;
-            let civil = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", name.get(..15)?).ok()?;
-            let started = civil
-                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-                .ok()?
-                .timestamp();
+            let started = folder_time(path.file_name()?.to_str()?)?;
             Some((path, started))
         })
         .collect();
@@ -1065,22 +1060,39 @@ pub(crate) fn newest_first(sweeps: &Path) -> Result<Vec<PathBuf>, StateError> {
     let mut found: Vec<((String, u32), PathBuf)> = folders(sweeps)?
         .into_iter()
         .filter_map(|path| {
-            let name = path.file_name()?.to_str()?.to_owned();
-            let (stamp, n) = match name.split_once('-') {
-                Some((stamp, n)) => (stamp, n.parse().ok()?),
-                None => (name.as_str(), 1),
-            };
-            let is_stamp = stamp.len() == 16
-                && stamp.bytes().enumerate().all(|(i, b)| match i {
-                    8 => b == b'T',
-                    15 => b == b'Z',
-                    _ => b.is_ascii_digit(),
-                });
-            is_stamp.then(|| ((stamp.to_owned(), n), path))
+            let (stamp, n) = folder_stamp(path.file_name()?.to_str()?)?;
+            Some(((stamp.to_owned(), n), path))
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
     Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
+/// A sweep or review folder's name ([`newest_first`]) split into its stamp, `20261106T101500Z`,
+/// and its number in that second, 1 without a suffix; `None` for any other name.
+fn folder_stamp(name: &str) -> Option<(&str, u32)> {
+    let (stamp, n) = match name.split_once('-') {
+        Some((stamp, n)) => (stamp, n.parse().ok()?),
+        None => (name, 1),
+    };
+    let is_stamp = stamp.len() == 16
+        && stamp.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        });
+    is_stamp.then_some((stamp, n))
+}
+
+/// When the sweep or review named `name` started, the second its name gives in UTC; `None` for
+/// a name [`newest_first`] does not take for a run, or one that is not a real time (month 13).
+pub(crate) fn folder_time(name: &str) -> Option<Timestamp> {
+    let (stamp, _) = folder_stamp(name)?;
+    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", stamp)
+        .ok()?
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .ok()
+        .map(|z| z.timestamp())
 }
 
 /// Reads `<target dir>/report.json`; `None` when the target was not in that sweep.
@@ -1264,6 +1276,42 @@ mod tests {
 
     use super::*;
     use crate::inventory::InventorySource;
+
+    #[test]
+    fn a_folder_is_dated_by_its_name_only_in_the_shapes_runs_are_named() {
+        let at = |name: &str| folder_time(name).unwrap();
+        let start = at("20261105T100000Z");
+        assert_eq!(start.to_string(), "2026-11-05T10:00:00Z", "in UTC");
+        assert_eq!(at("20261105T100000Z-2"), start);
+        assert_eq!(at("20261105T100000Z-12"), start);
+        for not_a_run in [
+            "",
+            "x",
+            "20261105T100000",
+            "20261105T1000Z",
+            "20261105T100000Z2",
+            "20261105T100000Z-",
+            "20261105T100000Z-x",
+            "20261105T100000Zx",
+            "20261105X100000Z",
+            "20261305T100000Z",
+        ] {
+            assert_eq!(folder_time(not_a_run), None, "{not_a_run}");
+        }
+        assert_eq!(
+            folder_stamp("20261105T100000Z"),
+            Some(("20261105T100000Z", 1))
+        );
+        assert_eq!(
+            folder_stamp("20261105T100000Z-3"),
+            Some(("20261105T100000Z", 3))
+        );
+        assert_eq!(
+            folder_stamp("20261305T100000Z"),
+            Some(("20261305T100000Z", 1)),
+            "a shape"
+        );
+    }
 
     #[test]
     fn keys_are_fnv1a_of_the_parts_and_parse_back() {

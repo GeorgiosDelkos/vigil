@@ -155,8 +155,9 @@ struct Finding { key: FindingKey, target: TargetId, advisory_ids: Vec<String>, c
 - Degraded sweeps (decided 2026-11-12; until then a source that failed, OSV offline say, made
   its findings show as resolved, confirmed pending fixes, and left a green icon and "All
   clear"): each report has `unchecked`, a typed record of the sources that failed for its
-  target: the KEV catalog, OSV (the id query, or records that could not be fetched and had no
-  cached copy), the NVD products with nothing fetched and nothing cached in the last week, and
+  target: the KEV catalog (with nothing cached that CISA served or confirmed in the last
+  week), OSV (the id query, or records that could not be fetched and had no cached copy), the
+  NVD products with nothing fetched and nothing cached in the last week, and
   (`inventory`, added 2026-11-13) the inventory sources that failed, each `{"kind": ...}`:
   `mac_os`, `homebrew` (formulae and casks), `rustup`, `cargo_install`, `node`, `npm_global`,
   `python`, `uv_tool`, `pipx`, `version_managers`, `lockfile` with its `path` (did not parse,
@@ -964,13 +965,20 @@ be, used as the verdict, and written into the new bundle; the agent does not run
 taken, and `sweep` names the sweep folder where the agent gave it, carried unchanged by every
 sweep that reuses it, so an unchanged target keeps reusing one verdict, dated by when the agent
 judged it. The report's `reused` is that name (the folder itself may be gone by retention), and
-`report.md` says the agent was not run. Anything that differs or cannot be read (an upgraded
-package, a changed or new advisory, a KEV change, an edited or newer prompt, a target file,
-another agent or model, a link or FIFO in the old bundle, no `judged-by.json` from before this
-change) runs the agent as before. A file the old bundle has and the new one lacks counts as a
-difference too. Accepted: with no model in the config (`model` null), a change of the CLI's own
-default model, or of the CLI's version, is not seen, and the old verdict is reused until the
-bundle changes.
+`report.md` says the agent was not run. A verdict is reused for under a week (`MAX_REUSE_AGE`)
+from the start of the sweep named by `sweep`, compared with the start of this sweep, both read
+from the folder names (decided 2026-12-15; until then one verdict could be reused forever):
+unchanged input does not mean an unchanged answer, since the agent may read files outside the
+bundle and an agent CLI's defaults change with its version. A week on, the agent judges the
+target again, though the last sweep reused it a minute ago, and that judgement starts a new
+week. Since `sweep` was always the sweep where the agent judged, records written before this
+need no new field; one whose `sweep` is not a sweep folder's name dates nothing, and the agent
+runs. Anything that differs or cannot be read (an upgraded package, a changed or new advisory,
+a KEV change, an edited or newer prompt, a target file, another agent or model, a link or FIFO
+in the old bundle, no `judged-by.json` from before this change) runs the agent as before. A
+file the old bundle has and the new one lacks counts as a difference too. Accepted: with no
+model in the config (`model` null), a change of the CLI's own default model, or of the CLI's
+version, is not seen, and the old verdict is reused until the bundle changes or its week ends.
 
 ### Fix flow
 
@@ -1179,9 +1187,16 @@ with the docs in #103. Decided with the owner:
   validation asks a decision for each of them. With none left the agent does not run, the
   summary says nothing changed, and the plan keeps no `finished`, so it does not pace the
   next review's progress bar; otherwise the agent's summary is followed by how many items
-  kept the last decisions. Anything that cannot be read keeps nothing. Since an item's
-  evidence comes from the sweep agent, a sweep that reran the agent usually changes it, so
-  reuse holds mostly where the sweep's verdict was reused too (see "Unchanged bundles").
+  kept the last decisions. Anything that cannot be read keeps nothing. A decision is kept for
+  under a week (`MAX_REUSE_AGE`, as for sweep verdicts, decided 2026-12-15) from when a review
+  agent made it: each item in `decided.json` has `decided_at`, the start of the review whose
+  agent decided it, carried unchanged by every review that keeps it, so a week on the agent is
+  asked again however recently the decision was last kept. An item written before
+  `decided_at` existed counts as decided when its file's review started (its plan's
+  `reviewed`), so a decision kept since before this change is asked again within a week.
+  Since an item's evidence comes from the sweep agent, a sweep that reran the agent usually
+  changes it, so reuse holds mostly where the sweep's verdict was reused too (see "Unchanged
+  bundles").
 
 Applying a plan (step 2, `apply`):
 
@@ -1401,6 +1416,23 @@ models` is experimental and Gemini CLI lists none). The provider is fixed by the
 (Anthropic, xAI, OpenAI, Google) except for opencode, whose `provider/model` names group its
 models by provider.
 
+Per-job model and effort (2026-12-15): `[jobs.<job>.<agent>]` with `<job>` one of `sweep`,
+`review` and `fix` (a Fix all is a `fix`) sets `model`, which replaces the agent's `[models]`
+entry for that job only, and `effort`, a reasoning-effort level; either can be left out. A
+config without `[jobs]` runs every job exactly as before, and no default model changed. The
+effort flag goes right after the model, only to a CLI that has one, checked on 2026-12-15:
+`claude --effort` (2.1.347: low, medium, high, xhigh, max), `grok --reasoning-effort` (1.0.106
+and its headless-mode guide: none, minimal, low, medium, high, xhigh, max), `opencode run
+--variant` (1.19.6, the provider's variant). Gemini CLI has no such flag, and codex sets it only
+through `-c model_reasoning_effort=...`, unverified here as codex is not installed; for both,
+an `effort` is accepted and ignored (`vigil config` says so, and the settings show no effort
+field for them). An effort level is 1-32 ASCII letters, digits, `-` and `_`, never starting
+with `-`; which levels a model takes is the CLI's to check. The effort a sweep or review ran
+with is part of the record compared before its verdict or decisions are reused
+(`judged-by.json`, `decided.json`), left out when none was set so earlier records still match;
+a fix's question says it ("claude with the model opus at high effort"). In the settings the
+three jobs' fields are folded under the model, open at first when one is set, and saved per job; clearing a job removes only tables Vigil would have written itself, never a header or comment of the user's.
+
 The prompt argument is one line pointing at `PROMPT.md` in the bundle, so the real prompt is a
 file the user can read and edit (`prompts/sweep.md` in the data dir, copied from the built-in
 default on first use). The agent's stdout and stderr go to `agent-<n>.log` beside the
@@ -1614,9 +1646,12 @@ not an OSV ecosystem, so formulae go through NVD.
   2026-12-15; until then it was downloaded whole on every sweep): for an hour after CISA last
   served or confirmed it, no request is sent; after that the request carries `If-None-Match`
   and `If-Modified-Since`, and a 304 keeps the cache. When CISA cannot be asked or its catalog
-  is refused, the cache of any age stands in and the report notes it; with nothing cached the
-  catalog is `unchecked`. The cache only saves requests: one that cannot be read counts as
-  absent, and one that cannot be written is a note, never a lost catalog.
+  is refused, a cache CISA served or confirmed in the last week stands in and the report notes
+  it; with nothing cached, or only an older cache, the catalog is `unchecked`, as a product's
+  NVD cache over a week old is, and the report's note gives the cached copy's date (decided
+  2026-12-15; until then a cache of any age stood in). The cache only saves requests: one that
+  cannot be read counts as absent, and one that cannot be written is a note, never a lost
+  catalog.
 - OSV records and GitHub workflow files are downloaded six at a time (scoped threads, no async
   runtime); results are taken in id or listing order, so reports do not depend on which
   download finished first.
