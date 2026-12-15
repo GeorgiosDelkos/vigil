@@ -36,6 +36,7 @@ use crate::inventory::Lookup;
 use crate::inventory::command;
 use crate::package::Ecosystem;
 use crate::package::Package;
+use crate::parallel;
 
 /// The most workflow files read from one repository. Arbitrary: real repositories have a
 /// handful; a cap keeps a repository with thousands from stalling the sweep.
@@ -237,34 +238,54 @@ impl Repo {
         // macOS file names ignore case, so `CI.yml` would overwrite `ci.yml` in the bundle and
         // one of them would go unread.
         let mut seen = BTreeSet::new();
-        for (name, size) in names.into_iter().take(WORKFLOW_LIMIT) {
-            if cache_key(name).is_err() {
-                self.problems.push(format!(
-                    "workflows: {name:?} is not a safe file name; not read"
-                ));
-                continue;
+        // Each file to read, or why it is not read, in listing order.
+        let steps: Vec<Result<&str, String>> = names
+            .into_iter()
+            .take(WORKFLOW_LIMIT)
+            .map(|(name, size)| {
+                if cache_key(name).is_err() {
+                    return Err(format!(
+                        "workflows: {name:?} is not a safe file name; not read"
+                    ));
+                }
+                if !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "workflows: {name:?} differs from another file only in case; not read"
+                    ));
+                }
+                // The listing gives each size, so a file over the limit is not even downloaded.
+                if let Some(size) = size.filter(|s| *s > WORKFLOW_SIZE_LIMIT as u64) {
+                    return Err(format!(
+                        "workflow {name}: {size} bytes, over the {WORKFLOW_SIZE_LIMIT}-byte \
+                         limit; not read"
+                    ));
+                }
+                Ok(name)
+            })
+            .collect();
+        // One `gh` process per file, several at once; the answers are taken in listing order.
+        let reads: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| s.as_ref().ok().copied())
+            .collect();
+        let answers = parallel::map(&reads, parallel::DOWNLOADS, |name| {
+            raw(gh, &format!("{base}/contents/.github/workflows/{name}"))
+        });
+        let mut answers = answers.into_iter();
+        for step in steps {
+            match step {
+                Ok(name) => {
+                    let answer = answers.next().expect("one answer per file read");
+                    self.workflow(name, answer);
+                }
+                Err(problem) => self.problems.push(problem),
             }
-            if !seen.insert(name.to_ascii_lowercase()) {
-                self.problems.push(format!(
-                    "workflows: {name:?} differs from another file only in case; not read"
-                ));
-                continue;
-            }
-            // The listing gives each size, so a file over the limit is not even downloaded.
-            if let Some(size) = size.filter(|s| *s > WORKFLOW_SIZE_LIMIT as u64) {
-                self.problems.push(format!(
-                    "workflow {name}: {size} bytes, over the {WORKFLOW_SIZE_LIMIT}-byte limit; \
-                     not read"
-                ));
-                continue;
-            }
-            self.workflow(gh, base, name);
         }
     }
 
-    fn workflow(&mut self, gh: &str, base: &str, name: &str) {
-        let path = format!("{base}/contents/.github/workflows/{name}");
-        match raw(gh, &path) {
+    /// Adds workflow `name`, given what fetching it answered.
+    fn workflow(&mut self, name: &str, answer: Result<Raw, GitHubError>) {
+        match answer {
             Ok(Raw::Text(text)) if text.len() > WORKFLOW_SIZE_LIMIT => self.problems.push(format!(
                 "workflow {name}: {} bytes, over the {WORKFLOW_SIZE_LIMIT}-byte limit; not read",
                 text.len()
