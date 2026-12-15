@@ -271,7 +271,10 @@ per advisory, each with the same `brew upgrade ffmpeg`. The owner chose to show 
 ### Mac inventory
 
 Decided 2026-11-05. Each source is collected on its own; a failing one is reported and the
-rest still count. A tool that is not installed is skipped, not an error.
+rest still count. A tool that is not installed is skipped, not an error. Since 2026-12-15 the
+sources are read side by side, one thread each (the apps after Homebrew, whose casks they are
+matched to), so the inventory takes as long as its slowest source; the result is put together
+in a fixed order, the same as when they were read in turn.
 
 | Source | Command or file | Looked up as |
 |---|---|---|
@@ -308,7 +311,7 @@ cannot hold the sweeps lock for good. macOS still asks once for `~/Desktop`, `~/
   stops it. The project folders walked before then count; the one it stopped in is named in
   the problem, and those after it are not walked. A system call that never returns (a stale
   SMB or NFS mount) leaves that thread blocked, and the sweep goes on without it.
-- The cancel also stops the running inventory command and starts no more; a cancelled
+- The cancel also stops the running inventory commands and starts no more; a cancelled
   inventory makes no report. `gh` and `ssh` collection is not cancellable yet: the sweep
   checks the cancel before each repository and server, and each command has its time limit.
 Workspace members and local path packages (no registry source) are left out of lockfile results.

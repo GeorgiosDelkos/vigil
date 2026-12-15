@@ -68,31 +68,58 @@ impl Inventory {
     /// `python3`, `uv`, `pipx`) found on `PATH`, each from `/` with a one-minute limit, lists
     /// the folders where version managers (nvm, fnm, volta, asdf, pyenv) keep Node.js and
     /// Python versions, reads each app's `Contents/Info.plist`, and walks `project_dirs`.
-    /// Blocks until all of them finish; `brew info` alone can take several seconds, and the
-    /// walk is limited to ten minutes.
+    /// The sources are read side by side, one thread each (the apps after Homebrew, whose casks
+    /// they are matched to), and blocks until all of them finish, so it takes as long as the
+    /// slowest: `brew info` alone can take several seconds, and the walk is limited to ten
+    /// minutes. The result is the same as reading them one after another, in the order above.
     ///
-    /// Once `cancel` is set, the running command or walk stops and nothing more is started:
+    /// Once `cancel` is set, the running commands and walk stop and nothing more is started:
     /// the result is then incomplete, with [`InventoryError::Cancelled`] in its problems.
     pub fn collect_mac(project_dirs: &[PathBuf], cancel: &Cancel) -> Self {
+        let homebrew_and_apps = |part: &mut Self, cancel: &Cancel| {
+            let casks = homebrew::collect(part, cancel);
+            // Reads a few folders, unbounded, as the version managers' are below.
+            if !cancel.is_cancelled() {
+                let home = std::env::home_dir();
+                let root = host::system_root();
+                applications::collect(part, &root, home.as_deref(), casks.as_ref());
+            }
+        };
+        // Lists a few known folders, unbounded: a manager's folder on a mount that does not
+        // answer (`NVM_DIR` on a dead share) would hang it, which is rare enough to accept,
+        // unlike a project folder walk. It starts no listing once cancelled.
+        let version_managers = |part: &mut Self, cancel: &Cancel| {
+            if !cancel.is_cancelled() {
+                version_managers::collect(part);
+            }
+        };
+        let lockfiles = |part: &mut Self, cancel: &Cancel| {
+            lockfiles::collect(project_dirs, part, cancel);
+        };
+        let mut sources: Vec<&Source<'_>> = vec![&toolchains::macos, &homebrew_and_apps];
+        sources.extend(toolchains::SOURCES.iter().map(|s| s as &Source<'_>));
+        sources.extend([&version_managers as &Source<'_>, &lockfiles]);
+        let mut parts = gather(&sources, cancel);
+        let walked = parts.pop().expect("one part per source");
         let mut inventory = Self::default();
-        toolchains::macos(&mut inventory, cancel);
-        let casks = homebrew::collect(&mut inventory, cancel);
-        // Reads a few folders on this thread, unbounded, as the version managers' are below.
-        if !cancel.is_cancelled() {
-            let home = std::env::home_dir();
-            let root = host::system_root();
-            applications::collect(&mut inventory, &root, home.as_deref(), casks.as_ref());
-        }
-        toolchains::collect(&mut inventory, cancel);
-        // Lists a few known folders on this thread, unbounded: a manager's folder on a mount
-        // that does not answer (`NVM_DIR` on a dead share) would hang it, which is rare enough
-        // to accept, unlike a project folder walk. It starts no listing once cancelled.
-        if !cancel.is_cancelled() {
-            version_managers::collect(&mut inventory);
+        for part in parts {
+            inventory.merge(part);
         }
         drop_path_duplicates(&mut inventory.components);
-        lockfiles::collect(project_dirs, &mut inventory, cancel);
+        inventory.merge(walked);
         inventory
+    }
+
+    /// Adds `part`, collected on its own, after what is here: the same as had it been
+    /// collected into `self` after the rest.
+    fn merge(&mut self, part: Self) {
+        self.components.extend(part.components);
+        self.problems.extend(part.problems);
+        self.failed.extend(part.failed);
+        for program in part.not_installed {
+            self.missing(program);
+        }
+        self.apps.extend(part.apps);
     }
 
     fn add(&mut self, lookup: Lookup, version: impl Into<String>, found_in: FoundIn) {
@@ -149,6 +176,36 @@ impl Inventory {
             }
         }
     }
+}
+
+/// One inventory source: collects into the inventory it is given, stopping once the
+/// [`Cancel`] is set.
+type Source<'a> = dyn Fn(&mut Inventory, &Cancel) + Sync + 'a;
+
+/// Runs each of `sources` on its own thread, each into an empty inventory, and returns those
+/// in the order of `sources`, whichever finished first. A source that panics panics here, once
+/// all have finished.
+fn gather(sources: &[&Source<'_>], cancel: &Cancel) -> Vec<Inventory> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                scope.spawn(move || {
+                    let mut part = Inventory::default();
+                    source(&mut part, cancel);
+                    part
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
 }
 
 /// Drops the `node` or `python3` on `PATH` when any other component (in practice a version
@@ -1700,5 +1757,93 @@ mod tests {
             InventorySource::deserialize(&later).unwrap(),
             InventorySource::Unknown
         );
+    }
+
+    /// What source `i` of [`collect_out_of_order`] finds: a component, a failure, a note, a
+    /// missing tool (one shared with another source) and an app.
+    fn found_by(i: usize, part: &mut Inventory) {
+        let sources = [
+            InventorySource::MacOs,
+            InventorySource::Homebrew,
+            InventorySource::Rustup,
+            InventorySource::Pipx,
+        ];
+        part.add(
+            Lookup::Product("curl".parse().unwrap()),
+            format!("{i}.0"),
+            FoundIn::MacOs,
+        );
+        part.fail(
+            sources[i].clone(),
+            InventoryError::parse(format!("source {i}"), &"bad"),
+        );
+        part.problems.push(InventoryError::NpmTree {
+            detail: format!("note {i}"),
+        });
+        part.missing(["uv", "npm", "pipx", "npm"][i]);
+        part.apps
+            .push(PathBuf::from(format!("/Applications/{i}.app")));
+    }
+
+    /// Runs the four sources of [`found_by`] through [`gather`], each finishing only after
+    /// every later one has, so they finish last to first, and merges them in order.
+    fn collect_out_of_order() -> Inventory {
+        let finished = std::sync::Mutex::new(0);
+        let changed = std::sync::Condvar::new();
+        let source = |i: usize| {
+            let (finished, changed) = (&finished, &changed);
+            move |part: &mut Inventory, _: &Cancel| {
+                let later = 3 - i;
+                let guard = finished.lock().unwrap();
+                let mut guard = changed.wait_while(guard, |n| *n < later).unwrap();
+                found_by(i, part);
+                *guard += 1;
+                changed.notify_all();
+            }
+        };
+        let sources = [source(0), source(1), source(2), source(3)];
+        let sources: Vec<&Source<'_>> = sources.iter().map(|s| s as &Source<'_>).collect();
+        let mut inventory = Inventory::default();
+        for part in gather(&sources, &Cancel::new()) {
+            inventory.merge(part);
+        }
+        inventory
+    }
+
+    #[test]
+    fn sources_gathered_side_by_side_add_up_as_if_read_in_turn() {
+        let mut in_turn = Inventory::default();
+        (0..4).for_each(|i| found_by(i, &mut in_turn));
+
+        let side_by_side = collect_out_of_order();
+
+        assert_eq!(format!("{side_by_side:?}"), format!("{in_turn:?}"));
+        let versions: Vec<_> = side_by_side.components.iter().map(|c| &c.version).collect();
+        assert_eq!(versions, ["0.0", "1.0", "2.0", "3.0"]);
+        assert_eq!(side_by_side.not_installed, ["uv", "npm", "pipx"]);
+        assert_eq!(side_by_side.problems.len(), 8);
+        assert_eq!(side_by_side.failed.len(), 4);
+    }
+
+    #[test]
+    fn each_gathered_source_is_given_the_cancel() {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let source = |part: &mut Inventory, cancel: &Cancel| {
+            if cancel.is_cancelled() {
+                part.missing("brew");
+            }
+        };
+        let parts = gather(&[&source, &source], &cancel);
+        let missing: Vec<_> = parts.iter().map(|p| p.not_installed.clone()).collect();
+        assert_eq!(missing, [["brew"], ["brew"]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "source failed")]
+    fn a_source_that_panics_panics_the_gathering() {
+        let fine = |_: &mut Inventory, _: &Cancel| {};
+        let panics = |_: &mut Inventory, _: &Cancel| panic!("source failed");
+        gather(&[&fine, &panics], &Cancel::new());
     }
 }
