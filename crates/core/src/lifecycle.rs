@@ -203,20 +203,9 @@ pub(crate) fn locked<T>(
     change: impl FnOnce(&Path) -> Result<T, StateError>,
 ) -> Result<T, StateError> {
     let state = data_dir.state_dir();
-    let write_err = |path: &Path| {
-        let path = path.to_owned();
-        move |source| StateError::Write { path, source }
-    };
-    fs::create_dir_all(&state).map_err(write_err(&state))?;
-    let lock_path = state.join(".lock");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(write_err(&lock_path))?;
     // Blocks: every holder writes one small file and lets go within milliseconds.
-    lock.lock().map_err(write_err(&lock_path))?;
+    let _lock = paths::hold_lock(&state, ".lock")
+        .map_err(|(path, source)| StateError::Write { path, source })?;
     change(&state)
 }
 
