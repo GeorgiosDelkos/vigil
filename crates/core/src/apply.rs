@@ -18,7 +18,6 @@
 //!   changes, and records what each run came to when it ends.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -127,18 +126,8 @@ pub fn latest_plan(data_dir: &DataDir) -> Result<Option<SavedPlan>, ApplyError> 
         let path = path.to_owned();
         move |source| ApplyError::Read { path, source }
     };
-    let mut dirs: Vec<PathBuf> = match fs::read_dir(&reviews) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path())
-            .collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(read_err(&reviews)(e)),
-    };
-    // Named by start time, so the newest sorts last.
-    dirs.sort();
-    for dir in dirs.into_iter().rev() {
+    // Named like sweep folders, by start time.
+    for dir in lifecycle::newest_first(&reviews)? {
         let path = dir.join("plan.json");
         let bytes = match paths::read_capped(&path, FILE_LIMIT) {
             Ok(bytes) => bytes,
@@ -619,4 +608,44 @@ pub enum ApplyError {
     /// Applying was cancelled.
     #[error("applying the plan was cancelled")]
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_latest_plan_is_the_newest_review_with_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        assert!(latest_plan(&data_dir).unwrap().is_none());
+        let reviews = data_dir.reviews_dir();
+        let plan = |summary: &str| {
+            serde_json::json!({
+                "reviewed": "2026-12-15T10:00:00Z",
+                "agent": "claude",
+                "model": null,
+                "summary": summary,
+                "targets": [],
+                "items": [],
+            })
+            .to_string()
+        };
+        // The tenth review of a second is newer than the second, though it sorts before it as
+        // text; a newer folder without a plan, a review that failed, is passed over.
+        for (name, summary) in [
+            ("20261215T100000Z-2", Some("second")),
+            ("20261215T100000Z-10", Some("tenth")),
+            ("20261215T100001Z", None),
+        ] {
+            let dir = reviews.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(summary) = summary {
+                std::fs::write(dir.join("plan.json"), plan(summary)).unwrap();
+            }
+        }
+        let latest = latest_plan(&data_dir).unwrap().unwrap();
+        assert_eq!(latest.plan().summary, "tenth");
+        assert_eq!(latest.dir(), reviews.join("20261215T100000Z-10"));
+    }
 }
