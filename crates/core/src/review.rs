@@ -1025,6 +1025,7 @@ mod tests {
         Judge {
             agent: "claude".to_owned(),
             model: None,
+            effort: None,
         }
     }
 
