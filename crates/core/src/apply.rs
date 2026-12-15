@@ -115,6 +115,45 @@ pub struct AppliedRun {
     pub summary: String,
 }
 
+impl Applied {
+    /// The targets to sweep again once the user has read the results, to confirm the fixes:
+    /// each, once, in the order they ran, whose fix ran on this Mac or a server and may have
+    /// changed it in place (`fixed`, `partial` or `unknown`). Not a repository, whose fixes
+    /// open pull requests and leave its default branch as it was until one is merged (the
+    /// schedule sweeps it then); not a run that reported `failed`, which changed nothing, or
+    /// one that could not start.
+    pub fn to_sweep_again(&self) -> Vec<String> {
+        let mut targets: Vec<String> = Vec::new();
+        for run in &self.runs {
+            let changed = matches!(
+                run.outcome,
+                Some(Outcome::Fixed | Outcome::Partial | Outcome::Unknown)
+            );
+            if changed && !run.target.starts_with("github:") && !targets.contains(&run.target) {
+                targets.push(run.target.clone());
+            }
+        }
+        targets
+    }
+}
+
+/// Whether `plan`, which a review just wrote, is worth a notification: it has something to fix
+/// or dismiss, and `previous`, the plan before it, is not one still waiting with exactly the
+/// same fixes and dismissals. A review that kept every decision writes the same plan again
+/// after each scheduled sweep; the user was told of it once. Reasons and summaries are not
+/// compared: the agent words them anew each time.
+pub fn worth_notifying(previous: Option<&SavedPlan>, plan: &Plan) -> bool {
+    let proposed = |plan: &Plan| -> BTreeSet<(FindingKey, bool)> {
+        plan.items
+            .iter()
+            .filter(|i| i.decision != Decision::Leave)
+            .map(|i| (i.key, i.decision == Decision::Fix))
+            .collect()
+    };
+    let now = proposed(plan);
+    !now.is_empty() && !previous.is_some_and(|p| p.applied.is_none() && proposed(&p.plan) == now)
+}
+
 /// The newest review that wrote a plan, if any.
 ///
 /// # Errors
@@ -647,5 +686,107 @@ mod tests {
         let latest = latest_plan(&data_dir).unwrap().unwrap();
         assert_eq!(latest.plan().summary, "tenth");
         assert_eq!(latest.dir(), reviews.join("20261215T100000Z-10"));
+    }
+
+    fn applied(runs: &[(&str, Option<Outcome>)]) -> Applied {
+        Applied {
+            started: Timestamp::UNIX_EPOCH,
+            finished: None,
+            skipped: Vec::new(),
+            dismissed: Vec::new(),
+            runs: runs
+                .iter()
+                .map(|(target, outcome)| AppliedRun {
+                    target: (*target).to_owned(),
+                    keys: Vec::new(),
+                    outcome: *outcome,
+                    summary: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn only_targets_a_fix_may_have_changed_in_place_are_swept_again() {
+        let ran = applied(&[
+            ("mac", Some(Outcome::Partial)),
+            ("server:web", Some(Outcome::Fixed)),
+            ("server:db", Some(Outcome::Unknown)),
+            ("server:old", Some(Outcome::Failed)),
+            ("server:down", None),
+            ("github:o/a", Some(Outcome::Fixed)),
+            ("github:o/a", Some(Outcome::Partial)),
+            ("mac", Some(Outcome::Fixed)),
+        ]);
+        assert_eq!(ran.to_sweep_again(), ["mac", "server:web", "server:db"]);
+        assert_eq!(applied(&[]).to_sweep_again(), Vec::<String>::new());
+    }
+
+    /// A plan whose items are `(key, decision)`.
+    fn plan_of(items: &[(&str, &str)]) -> Plan {
+        let items: Vec<_> = items
+            .iter()
+            .map(|(key, decision)| {
+                serde_json::json!({
+                    "key": key,
+                    "findings": [key],
+                    "target": "mac",
+                    "name": "openssl 3.0.0",
+                    "severity": "high",
+                    "known_exploited": false,
+                    "fix": "upgrade",
+                    "fix_kind": "run",
+                    "decision": decision,
+                    "reason": format!("{decision} {key}"),
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "reviewed": "2026-12-15T10:00:00Z",
+            "agent": "claude",
+            "model": null,
+            "summary": "s",
+            "targets": [],
+            "items": items,
+        }))
+        .unwrap()
+    }
+
+    fn saved(plan: Plan, applied: Option<Applied>) -> SavedPlan {
+        SavedPlan {
+            plan,
+            applied,
+            dir: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn a_plan_is_notified_unless_the_one_waiting_proposes_the_same() {
+        const A: &str = "00000000000000aa";
+        const B: &str = "00000000000000bb";
+        const C: &str = "00000000000000cc";
+        let plan = plan_of(&[(A, "fix"), (B, "dismiss")]);
+        assert!(worth_notifying(None, &plan), "the first plan");
+        assert!(
+            !worth_notifying(None, &plan_of(&[(A, "leave")])),
+            "nothing to fix or dismiss"
+        );
+        assert!(!worth_notifying(None, &plan_of(&[])));
+
+        // The same fixes and dismissals, in another order and with an item left for the user
+        // besides: not news.
+        let same = saved(plan_of(&[(C, "leave"), (B, "dismiss"), (A, "fix")]), None);
+        assert!(!worth_notifying(Some(&same), &plan));
+        // Applied already: proposing it again is news.
+        let applied_one = saved(plan_of(&[(A, "fix"), (B, "dismiss")]), Some(applied(&[])));
+        assert!(worth_notifying(Some(&applied_one), &plan));
+        // Another decision, one more or one fewer item.
+        for other in [
+            plan_of(&[(A, "dismiss"), (B, "dismiss")]),
+            plan_of(&[(A, "fix")]),
+            plan_of(&[(A, "fix"), (B, "dismiss"), (C, "fix")]),
+        ] {
+            assert!(worth_notifying(Some(&saved(other, None)), &plan));
+        }
     }
 }

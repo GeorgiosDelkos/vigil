@@ -1017,25 +1017,44 @@ impl Saved {
     }
 }
 
-/// When the newest sweep started, with or without a verdict; `None` before the first. For a
-/// schedule: a sweep that failed still counts, so it is not retried at once.
+/// When each configured target, by report name in sweep order, was last swept: the start of
+/// the newest sweep folder that holds its folder, with or without a verdict; `None` before its
+/// first. For a schedule kept per target, so a sweep of some targets (`vigil sweep --target`,
+/// the sweep after an applied plan) postpones only theirs. A sweep that failed still counts,
+/// so it is not retried at once; one stopped before it wrote the target's folder, or cancelled
+/// while on it, does not.
 ///
 /// # Errors
 ///
 /// Fails when the sweeps folder cannot be read.
-pub fn last_sweep_started(data_dir: &DataDir) -> Result<Option<Timestamp>, StateError> {
+pub fn last_swept(
+    data_dir: &DataDir,
+    config: &Config,
+) -> Result<Vec<(String, Option<Timestamp>)>, StateError> {
     // `newest_first` checks only the shape `YYYYMMDDTHHMMSSZ`; a name that is not a real time
     // (month 13) is skipped, not taken for "never swept", which would make a sweep due at once.
-    Ok(newest_first(&data_dir.sweeps_dir())?
+    let sweeps: Vec<(PathBuf, Timestamp)> = newest_first(&data_dir.sweeps_dir())?
         .into_iter()
-        .find_map(|path| {
+        .filter_map(|path| {
             let name = path.file_name()?.to_str()?;
             let civil = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", name.get(..15)?).ok()?;
-            civil
+            let started = civil
                 .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-                .ok()
-                .map(|z| z.timestamp())
-        }))
+                .ok()?
+                .timestamp();
+            Some((path, started))
+        })
+        .collect();
+    Ok(sweep::configured_targets(config)
+        .into_iter()
+        .map(|(target, dir_name)| {
+            let last = sweeps
+                .iter()
+                .find(|(path, _)| path.join(&dir_name).is_dir())
+                .map(|(_, started)| *started);
+            (target, last)
+        })
+        .collect())
 }
 
 /// The sweep folders under `sweeps`, newest first, or the review folders under `reviews`, named
@@ -2475,24 +2494,51 @@ mod tests {
     }
 
     #[test]
-    fn the_last_sweep_is_the_newest_folder_with_or_without_a_verdict() {
+    fn each_target_s_last_sweep_is_the_newest_folder_holding_it() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(tmp.path());
+        let text = "[github]\nrepos = [\"o/a\"]\n[[servers]]\nname = \"web\"\nssh = \"web\"\n";
+        let config =
+            Config::from_text(Path::new("/c/config.toml"), text, Path::new("/home")).unwrap();
+        let never = vec![
+            ("mac".to_owned(), None),
+            ("github:o/a".to_owned(), None),
+            ("server:web".to_owned(), None),
+        ];
         assert_eq!(
-            last_sweep_started(&data_dir).unwrap(),
-            None,
+            last_swept(&data_dir, &config).unwrap(),
+            never,
             "no sweeps folder"
         );
-        for name in [
-            "20261105T101500Z",
-            "20261106T090000Z-2",
-            "20261106T090000Z",
-            "notes",
-            "20261399T000000Z",
+        let at = |s: &str| Some(s.parse::<Timestamp>().unwrap());
+        // Every target, then the Mac alone and the server alone (with or without a verdict, a
+        // folder counts); names that are not real times, or not sweeps, are passed over, as is
+        // a file named like a target's folder.
+        for (name, folders) in [
+            (
+                "20261105T101500Z",
+                &["mac", "github-o--a", "server-web"][..],
+            ),
+            ("20261106T090000Z", &["mac"]),
+            ("20261106T090000Z-2", &["server-web"]),
+            ("20261107T000000Z", &[]),
+            ("notes", &["github-o--a"]),
+            ("20261399T000000Z", &["github-o--a"]),
         ] {
-            fs::create_dir_all(data_dir.sweeps_dir().join(name)).unwrap();
+            let dir = data_dir.sweeps_dir().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for folder in folders {
+                fs::create_dir_all(dir.join(folder)).unwrap();
+            }
         }
-        let last = last_sweep_started(&data_dir).unwrap();
-        assert_eq!(last, Some("2026-11-06T09:00:00Z".parse().unwrap()));
+        fs::write(data_dir.sweeps_dir().join("20261107T000000Z/mac"), "").unwrap();
+        assert_eq!(
+            last_swept(&data_dir, &config).unwrap(),
+            [
+                ("mac".to_owned(), at("2026-11-06T09:00:00Z")),
+                ("github:o/a".to_owned(), at("2026-11-05T10:15:00Z")),
+                ("server:web".to_owned(), at("2026-11-06T09:00:00Z")),
+            ]
+        );
     }
 }
