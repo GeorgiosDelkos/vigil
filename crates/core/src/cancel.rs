@@ -39,6 +39,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::paths::DataDir;
+use crate::spawn::spawn_locked;
 use crate::sweep::Lock;
 use crate::sweep::SweepError;
 
@@ -257,26 +258,30 @@ fn signal_group(group: u32, signal: &str) {
 fn kill(options: &[&str], targets: &[String]) {
     // Best effort: a process or group that has already gone makes `kill` fail, which is the
     // usual case, and there is nothing else to do about a signal that could not be sent.
-    drop(
+    let kill = spawn_locked(
         Command::new("/bin/kill")
             .args(options)
             .args(targets)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
+            .stderr(Stdio::null()),
     );
+    if let Ok(mut kill) = kill {
+        drop(kill.wait());
+    }
 }
 
 /// The processes descended from `root`, from `ps`: its children, theirs, and so on.
 fn descendants(root: u32) -> BTreeSet<u32> {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,ppid="])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let ps = spawn_locked(
+        Command::new("/bin/ps")
+            .args(["-A", "-o", "pid=,ppid="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
+    let Ok(output) = ps.and_then(Child::wait_with_output) else {
         return BTreeSet::new();
     };
     let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&output.stdout)

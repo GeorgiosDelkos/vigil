@@ -26,7 +26,6 @@ use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::sync::mpsc;
@@ -37,6 +36,7 @@ use std::time::Instant;
 use crate::cancel;
 use crate::cancel::Cancel;
 use crate::inventory::InventoryError;
+use crate::spawn::spawn_locked;
 
 /// How much of a failing command's stderr goes into the error, in characters. Arbitrary.
 const STDERR_LIMIT: usize = 300;
@@ -130,19 +130,6 @@ pub(crate) fn run_with_input(
 /// tool installed since ("Look again") is found by the next sweep as the settings show it.
 static SEARCH_PATH: RwLock<Option<OsString>> = RwLock::new(None);
 
-/// Held while a child process is started, and only then, not while it runs.
-///
-/// On macOS std makes a child's pipes with `pipe()` and only then marks them close-on-exec,
-/// and does not start children with `POSIX_SPAWN_CLOEXEC_DEFAULT`. A child started on one
-/// thread in that gap inherits the pipe ends another thread is making for its own child, and
-/// holds them open as long as it runs: the other thread then sees its tool's output stay open
-/// until this unrelated process group exits, or reports at its deadline that something the
-/// tool started kept its output open. Starting children one at a time closes the gap, since
-/// std makes the pipes inside `spawn`, while the inventory sources still run side by side.
-/// Every child started while other threads may be starting theirs (the inventory's listing
-/// commands and the kills that stop them, the host checks' `codesign`) is started under it.
-static SPAWN: Mutex<()> = Mutex::new(());
-
 /// Makes every tool the core runs from now on be found on `path` instead of the process's
 /// `PATH`.
 pub(crate) fn use_search_path(path: OsString) {
@@ -191,14 +178,12 @@ fn run_raw(
     command_builder.args(args).current_dir("/");
     // Under the watchdog, which leads its own process group, so a timeout stops the helpers
     // the tool starts as well, and the tool stops when the app or CLI ends.
-    let child = {
-        let _spawning = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let child = spawn_locked(
         cancel::supervised(&command_builder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-    };
+            .stderr(Stdio::piped()),
+    );
     let mut child = match child {
         Ok(child) => child,
         Err(source) => return Err(InventoryError::Spawn { command, source }),
@@ -327,15 +312,13 @@ fn wait(
 /// rare.
 fn stop(child: &mut Child) {
     let group = format!("-{}", child.id());
-    let kill = {
-        let _spawning = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let kill = spawn_locked(
         Command::new("/bin/kill")
             .args(["-KILL", &group])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    };
+            .stderr(Stdio::null()),
+    );
     if let Ok(mut kill) = kill {
         drop(kill.wait());
     }
