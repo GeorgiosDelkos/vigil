@@ -157,6 +157,26 @@ impl Schedule {
         let every = jiff::SignedDuration::from_hours(i64::from(hours.get()));
         now.duration_since(last) >= every
     }
+
+    /// The targets a scheduled sweep takes at `now`, given when each was last swept (`None`:
+    /// never), in the order given: none until one is [due](Self::due); then that one, and every
+    /// other whose last sweep is at least half an interval old. A target swept on its own (the
+    /// sweep after a plan, `vigil sweep --target`, a server just added) so joins the others'
+    /// sweep within an interval, rather than keeping a second sweep, and a second review, in
+    /// every interval for good.
+    pub fn due_targets(&self, last: &[(String, Option<Timestamp>)], now: Timestamp) -> Vec<String> {
+        let Self::EveryHours(hours) = self else {
+            return Vec::new();
+        };
+        if !last.iter().any(|(_, swept)| self.due(*swept, now)) {
+            return Vec::new();
+        }
+        let half = jiff::SignedDuration::from_mins(i64::from(hours.get()) * 30);
+        last.iter()
+            .filter(|(_, swept)| swept.is_none_or(|swept| now.duration_since(swept) >= half))
+            .map(|(target, _)| target.clone())
+            .collect()
+    }
 }
 
 /// How far back the first download of each advisory feed goes. Later sweeps fetch only
@@ -1399,6 +1419,47 @@ mod tests {
         let hourly = Schedule::EveryHours(NonZeroU32::new(1).unwrap());
         assert_eq!(hourly.to_string(), "every hour");
         assert_eq!(Schedule::Manual.to_string(), "manual");
+    }
+
+    #[test]
+    fn a_target_swept_out_of_step_rejoins_the_others_within_an_interval() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let every = Schedule::EveryHours(NonZeroU32::new(6).unwrap());
+        let last = |mac: &str| {
+            vec![
+                ("mac".to_owned(), Some(at(mac))),
+                ("server:web".to_owned(), Some(at("2026-11-06T00:00:00Z"))),
+                ("server:new".to_owned(), None),
+            ]
+        };
+        // The Mac swept again 3 hours after the others (the sweep after a plan): it is half an
+        // interval old when they are due, and goes with them.
+        let now = at("2026-11-06T06:00:00Z");
+        assert_eq!(
+            every.due_targets(&last("2026-11-06T03:00:00Z"), now),
+            ["mac", "server:web", "server:new"]
+        );
+        // 4 hours after: it waits, and the others go with it at its turn, 4 hours old.
+        let later = last("2026-11-06T04:00:00Z");
+        assert_eq!(every.due_targets(&later, now), ["server:web", "server:new"]);
+        let mut swept = later;
+        swept[1].1 = Some(now);
+        swept[2].1 = Some(now);
+        assert_eq!(
+            every.due_targets(&swept, at("2026-11-06T09:59:59Z")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            every.due_targets(&swept, at("2026-11-06T10:00:00Z")),
+            ["mac", "server:web", "server:new"]
+        );
+        // Nothing due, nothing taken, though some are half an interval old; nor by hand.
+        let none = vec![("mac".to_owned(), Some(at("2026-11-06T02:00:00Z")))];
+        assert_eq!(every.due_targets(&none, now), Vec::<String>::new());
+        assert_eq!(
+            Schedule::Manual.due_targets(&last("2026-11-05T00:00:00Z"), now),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

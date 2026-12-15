@@ -114,22 +114,27 @@ pub struct AppliedRun {
     pub outcome: Option<Outcome>,
     /// One line: "2 of 3 fixed: ...", the fix's summary, or why it could not run.
     pub summary: String,
+    /// With no `outcome`: whether it is known the agent never started (a check refused the
+    /// run, [`FixError::nothing_ran`]); otherwise it may have run before the error.
+    #[serde(default)]
+    pub never_started: bool,
 }
 
 impl Applied {
     /// The targets to sweep again once the user has read the results, to confirm the fixes:
     /// each, once, in the order they ran, whose fix ran on this Mac or a server and may have
-    /// changed it in place (`fixed`, `partial` or `unknown`). Not a repository, whose fixes
-    /// open pull requests and leave its default branch as it was until one is merged (the
-    /// schedule sweeps it then); not a run that reported `failed`, which changed nothing, or
-    /// one that could not start.
+    /// changed it in place: `fixed`, `partial` or `unknown`, or an error that may have come after
+    /// the agent ran (`state/fixes.jsonl` not written, say). Not a repository, whose fixes open
+    /// pull requests and leave its default branch as it was until one is merged (the schedule
+    /// sweeps it then); not a run that reported `failed`, which changed nothing, or one known
+    /// never to have started ([`AppliedRun::never_started`]).
     pub fn to_sweep_again(&self) -> Vec<String> {
         let mut targets: Vec<String> = Vec::new();
         for run in &self.runs {
-            let changed = matches!(
-                run.outcome,
-                Some(Outcome::Fixed | Outcome::Partial | Outcome::Unknown)
-            );
+            let changed = match run.outcome {
+                Some(outcome) => outcome != Outcome::Failed,
+                None => !run.never_started,
+            };
             if changed && !run.target.starts_with("github:") && !targets.contains(&run.target) {
                 targets.push(run.target.clone());
             }
@@ -142,7 +147,9 @@ impl Applied {
 /// or dismiss, and `previous`, the plan before it, is not one still waiting with exactly the
 /// same fixes and dismissals. A review that kept every decision writes the same plan again
 /// after each scheduled sweep; the user was told of it once. Reasons and summaries are not
-/// compared: the agent words them anew each time.
+/// compared: the agent words them anew each time. Nor are an item's findings, so a new advisory
+/// joining an item already planned does not notify again; the sweep that found it raised its
+/// own notification when it was critical or high.
 pub fn worth_notifying(previous: Option<&SavedPlan>, plan: &Plan) -> bool {
     let proposed = |plan: &Plan| -> BTreeMap<FindingKey, Decision> {
         plan.items
@@ -545,15 +552,15 @@ pub fn run_apply(
                 .map(|(record, log)| (one_outcome(&record), FixRun::single(record, log))),
         };
         let heading = target_label(batch.target()).to_owned();
-        let (outcome, summary) = match ran {
+        let (outcome, summary, never_started) = match ran {
             Ok(((outcome, summary), run)) => {
                 rows.push((heading, run));
-                (Some(outcome), summary)
+                (Some(outcome), summary, false)
             }
             Err(e) => {
                 let why = plain(&error_chain(&e));
                 rows.push((heading, FixRun::not_run(batch.names(), &why)));
-                (None, why)
+                (None, why, e.nothing_ran())
             }
         };
         applied.runs.push(AppliedRun {
@@ -561,6 +568,7 @@ pub fn run_apply(
             keys: batch.keys(),
             outcome,
             summary,
+            never_started,
         });
         if cancel.is_cancelled() {
             write_applied(&apply.dir, &applied)?;
@@ -689,7 +697,7 @@ mod tests {
         assert_eq!(latest.dir(), reviews.join("20261215T100000Z-10"));
     }
 
-    fn applied(runs: &[(&str, Option<Outcome>)]) -> Applied {
+    fn applied(runs: &[(&str, Option<Outcome>, bool)]) -> Applied {
         Applied {
             started: Timestamp::UNIX_EPOCH,
             finished: None,
@@ -697,11 +705,12 @@ mod tests {
             dismissed: Vec::new(),
             runs: runs
                 .iter()
-                .map(|(target, outcome)| AppliedRun {
+                .map(|(target, outcome, never_started)| AppliedRun {
                     target: (*target).to_owned(),
                     keys: Vec::new(),
                     outcome: *outcome,
                     summary: String::new(),
+                    never_started: *never_started,
                 })
                 .collect(),
         }
@@ -710,16 +719,21 @@ mod tests {
     #[test]
     fn only_targets_a_fix_may_have_changed_in_place_are_swept_again() {
         let ran = applied(&[
-            ("mac", Some(Outcome::Partial)),
-            ("server:web", Some(Outcome::Fixed)),
-            ("server:db", Some(Outcome::Unknown)),
-            ("server:old", Some(Outcome::Failed)),
-            ("server:down", None),
-            ("github:o/a", Some(Outcome::Fixed)),
-            ("github:o/a", Some(Outcome::Partial)),
-            ("mac", Some(Outcome::Fixed)),
+            ("mac", Some(Outcome::Partial), false),
+            ("server:web", Some(Outcome::Fixed), false),
+            ("server:db", Some(Outcome::Unknown), false),
+            ("server:old", Some(Outcome::Failed), false),
+            ("server:down", None, true),
+            ("server:unrecorded", None, false),
+            ("github:o/a", Some(Outcome::Fixed), false),
+            ("github:o/a", Some(Outcome::Partial), false),
+            ("github:o/b", None, false),
+            ("mac", Some(Outcome::Fixed), false),
         ]);
-        assert_eq!(ran.to_sweep_again(), ["mac", "server:web", "server:db"]);
+        assert_eq!(
+            ran.to_sweep_again(),
+            ["mac", "server:web", "server:db", "server:unrecorded"]
+        );
         assert_eq!(applied(&[]).to_sweep_again(), Vec::<String>::new());
     }
 

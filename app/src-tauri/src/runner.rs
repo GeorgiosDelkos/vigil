@@ -546,6 +546,10 @@ fn start_sweep(
     // Read once: the targets shown as pending are the ones the sweep takes, so its place and
     // percentage cannot disagree with an edit made while it starts.
     let config = runner.config();
+    let only = still_configured(only, &config);
+    if only.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
     let pending = match &only {
         Some(targets) => targets.clone(),
         None => config.as_ref().map_or_default(target_names),
@@ -1081,24 +1085,40 @@ fn schedule_failed(status: &mut Status, error: String) {
     }
 }
 
-/// The targets a scheduled sweep takes at `now`: each whose own last sweep, on disk (`on_disk`,
-/// [`last_swept`]) or started by the app (`started`), is a full interval old, in sweep order.
-/// A target swept on its own (`vigil sweep --target`, the sweep after an applied plan) moves
-/// only its own next sweep.
+/// The targets a scheduled sweep takes at `now` ([`Schedule::due_targets`]), each dated by its
+/// own last sweep, on disk (`on_disk`, [`last_swept`]) or started by the app (`started`),
+/// whichever is later, in sweep order. A target swept on its own (`vigil sweep --target`, the
+/// sweep after an applied plan) moves only its own next sweep.
 fn due(
     schedule: &Schedule,
     on_disk: Vec<(String, Option<Timestamp>)>,
     started: &BTreeMap<String, Timestamp>,
     now: Timestamp,
 ) -> Vec<String> {
-    on_disk
+    let last: Vec<_> = on_disk
         .into_iter()
-        .filter(|(target, swept)| {
-            let last = (*swept).max(started.get(target).copied());
-            schedule.due(last, now)
+        .map(|(target, swept)| {
+            let last = swept.max(started.get(&target).copied());
+            (target, last)
         })
-        .map(|(target, _)| target)
-        .collect()
+        .collect();
+    schedule.due_targets(&last, now)
+}
+
+/// `only`, less the targets `config` no longer has, so removing one while its sweep waits
+/// (the sweep after a plan) does not refuse the sweep of the others; `None` (every target)
+/// as it is. A config that cannot be read leaves it as it is: the sweep then says why.
+fn still_configured(
+    only: Option<Vec<String>>,
+    config: &Result<Config, String>,
+) -> Option<Vec<String>> {
+    match (only, config) {
+        (Some(only), Ok(config)) => {
+            let names = target_names(config);
+            Some(only.into_iter().filter(|t| names.contains(t)).collect())
+        }
+        (only, _) => only,
+    }
 }
 
 /// The title and body of the notification for `alerts`, or `None` when there are none.
@@ -1432,6 +1452,8 @@ mod tests {
             keys: Vec::new(),
             outcome,
             summary: String::new(),
+            // Refused before the agent started.
+            never_started: outcome.is_none(),
         };
         let applied = Applied {
             started: Timestamp::UNIX_EPOCH,
@@ -1529,11 +1551,46 @@ mod tests {
         let now = at("2026-12-15T12:00:00Z");
         assert_eq!(
             due(&every, on_disk.clone(), &started, now),
-            ["github:o/r", "server:web"]
+            ["github:o/r", "server:web"],
+            "the database server, started 2 hours ago by the app, waits"
+        );
+        // Half an interval after their last sweeps, the Mac and the database server go with
+        // the others.
+        assert_eq!(
+            due(
+                &every,
+                on_disk.clone(),
+                &started,
+                at("2026-12-15T14:00:00Z")
+            ),
+            ["mac", "github:o/r", "server:web", "server:db"]
         );
         assert_eq!(
             due(&Schedule::Manual, on_disk, &started, now),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_waiting_sweep_drops_the_targets_no_longer_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[[servers]]\nname = \"web\"\nssh = \"web\"\n").unwrap();
+        let config = Ok(Config::load(&path, Path::new("/home")).unwrap());
+        let only = vec![
+            "mac".to_owned(),
+            "server:gone".to_owned(),
+            "server:web".to_owned(),
+        ];
+        assert_eq!(
+            still_configured(Some(only.clone()), &config),
+            Some(vec!["mac".to_owned(), "server:web".to_owned()])
+        );
+        assert_eq!(still_configured(None, &config), None);
+        let unreadable = Err("cannot read".to_owned());
+        assert_eq!(
+            still_configured(Some(only.clone()), &unreadable),
+            Some(only)
         );
     }
 
