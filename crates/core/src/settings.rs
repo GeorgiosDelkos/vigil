@@ -246,7 +246,7 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
         Setting::Model { agent, model } => {
             let models = table(doc, "models")?;
             match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                Some(model) => models[agent.binary()] = value(model),
+                Some(model) => set_value(models, agent.binary(), model),
                 None => drop(models.remove(agent.binary())),
             }
         }
@@ -279,20 +279,44 @@ fn set_job(
     let own = sub_table(one, agent.binary(), &format!("jobs.{job}"))?;
     for (key, set) in values {
         match set.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-            Some(set) => own[key] = value(set),
+            Some(set) => set_value(own, key, set),
             None => drop(own.remove(key)),
         }
     }
-    if own.is_empty() {
+    // A table left empty goes only when nothing of the user's goes with it: the agent's
+    // table unless comments are above it, the others only when they have no header.
+    if own.is_empty() && !commented(own) {
         drop(one.remove(agent.binary()));
     }
-    if one.is_empty() {
+    if one.is_empty() && one.is_implicit() && !commented(one) {
         drop(jobs.remove(job.name()));
     }
-    if jobs.is_empty() {
+    if jobs.is_empty() && jobs.is_implicit() && !commented(jobs) {
         drop(doc.remove("jobs"));
     }
     Ok(())
+}
+
+/// Whether comments are written above or after `table`'s header.
+fn commented(table: &Table) -> bool {
+    let decor = table.decor();
+    [decor.prefix(), decor.suffix()]
+        .into_iter()
+        .flatten()
+        .any(|raw| raw.as_str().is_some_and(|text| text.contains('#')))
+}
+
+/// Sets `key` in `table` to `text`, keeping the spacing and comment around a value it
+/// replaces (`claude = "opus"  # for big repos`).
+fn set_value(table: &mut Table, key: &str, text: &str) {
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            let decor = old.decor().clone();
+            *old = text.into();
+            *old.decor_mut() = decor;
+        }
+        None => table[key] = value(text),
+    }
 }
 
 /// The table `name` inside `parent` (named `path`), created when missing; anything else under
@@ -811,6 +835,67 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn clearing_a_job_keeps_the_user_s_headers_and_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let unset = |job, agent| Setting::Job {
+            job,
+            agent,
+            model: None,
+            effort: None,
+        };
+        fs::write(
+            data_dir.config_file(),
+            "# mine\n[jobs]\n\n[jobs.review.grok]\nmodel = \"g\"\n",
+        )
+        .unwrap();
+        let config = save(&data_dir, unset(AgentJob::Review, AgentKind::Grok)).unwrap();
+        assert!(config.jobs.is_empty());
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(text, "# mine\n[jobs]\n");
+
+        let commented = "# for big repos\n[jobs.sweep.claude]\nmodel = \"opus\"\n";
+        fs::write(data_dir.config_file(), commented).unwrap();
+        save(&data_dir, unset(AgentJob::Sweep, AgentKind::Claude)).unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(text, "# for big repos\n[jobs.sweep.claude]\n");
+    }
+
+    #[test]
+    fn a_replaced_value_keeps_its_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        fs::write(
+            data_dir.config_file(),
+            "[models]\nclaude = \"opus\"  # the big one\n\n[jobs.fix.claude]\neffort = \"low\" # cheap\n",
+        )
+        .unwrap();
+        save(
+            &data_dir,
+            Setting::Model {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".to_owned()),
+            },
+        )
+        .unwrap();
+        save(
+            &data_dir,
+            Setting::Job {
+                job: AgentJob::Fix,
+                agent: AgentKind::Claude,
+                model: None,
+                effort: Some("max".to_owned()),
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert_eq!(
+            text,
+            "[models]\nclaude = \"sonnet\"  # the big one\n\n[jobs.fix.claude]\neffort = \"max\" # cheap\n"
+        );
     }
 
     fn repo_added(repo: &str) -> Setting {

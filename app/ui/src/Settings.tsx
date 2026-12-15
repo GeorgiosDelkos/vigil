@@ -9,6 +9,7 @@ import {
   createEffect,
   createResource,
   createSignal,
+  untrack,
 } from "solid-js";
 
 import { Icon } from "./icons.tsx";
@@ -554,8 +555,11 @@ type JobView = ModelView["jobs"][number];
 /** Each job's own model and effort level, folded away: most people run one model for all. */
 function Jobs(props: { model: ModelView; save: Props["save"] }) {
   const set = () => props.model.jobs.filter((j) => j.model !== "" || j.effort !== "").length;
+  // Open at first when a job has its own settings; after that only the user opens or closes
+  // it, so clearing the last one does not fold it away under the pointer.
+  const opened = untrack(set) > 0;
   return (
-    <details class="fld-more" open={set() > 0}>
+    <details class="fld-more" open={opened}>
       <summary>Per-job models{set() > 0 ? ` (${set()} set)` : ""}</summary>
       <p class="fld-hint" id="jobs-hint">
         Blank runs the model above

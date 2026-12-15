@@ -793,6 +793,20 @@ describe("per-job models", () => {
     expect((screen.getByLabelText("Effort for fixes") as HTMLInputElement).value).toBe("high");
   });
 
+  it("stay open when the last one set is cleared", async () => {
+    const set = JOBS.map((j) => (j.job === "review" ? { ...j, effort: "max" } : j));
+    answer({ settings_data: () => claude(set), save: () => claude() });
+    open("agent");
+    const effort = (await screen.findByLabelText("Effort for reviews")) as HTMLInputElement;
+    const details = effort.closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(true);
+    fireEvent.input(effort, { target: { value: "" } });
+    fireEvent.submit(effort.form as HTMLFormElement);
+    await screen.findByText("Saved");
+    expect(screen.getByText("Per-job models")).toBeTruthy();
+    expect(details.open).toBe(true);
+  });
+
   it("are open when one is set, and clearing one saves it blank", async () => {
     const set = JOBS.map((j) => (j.job === "sweep" ? { ...j, model: "sonnet" } : j));
     answer({ settings_data: () => claude(set), save: () => Promise.reject("refused") });
