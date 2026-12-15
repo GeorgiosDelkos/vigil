@@ -969,6 +969,7 @@ impl Shared<'_> {
             data_dir: self.data_dir,
             job: Job::Sweep,
             target,
+            counted: None,
         };
         let run = ask::Run {
             agent,
