@@ -1,9 +1,9 @@
 //! Runs sweeps off the UI thread, one at a time, and on the configured schedule.
 //!
 //! [`Runner`] holds the one piece of shared state behind a single lock: the status, when the
-//! app last started a sweep, and the update state (`crate::update`). [`start`] takes it to
-//! check and claim the sweeping state in one step, so two clicks, or a click and the schedule,
-//! cannot start two sweeps. The core's own lock on the sweeps folder still guards against a
+//! app last started a sweep of each target, and the update state (`crate::update`). [`start`]
+//! takes it to check and claim the sweeping state in one step, so two clicks, or a click and
+//! the schedule, cannot start two sweeps. The core's own lock on the sweeps folder still guards against a
 //! sweep from the CLI; that one surfaces as a failed sweep.
 //!
 //! Each sweep or fix gets its own [`Cancel`]. The user can cancel a sweep from the popover
@@ -19,6 +19,7 @@
 //! without being shown. The core still checks under the sweeps lock that the plan's finding is
 //! current.
 
+use std::collections::BTreeMap;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
@@ -36,6 +37,7 @@ use tauri::AppHandle;
 use tauri::Emitter as _;
 use tauri::Manager as _;
 use tauri_plugin_notification::NotificationExt as _;
+use vigil_core::Applied;
 use vigil_core::ApplyError;
 use vigil_core::ApplyPlan;
 use vigil_core::ApplyProgress;
@@ -50,16 +52,20 @@ use vigil_core::FixPlan;
 use vigil_core::FixProgress;
 use vigil_core::FixRun;
 use vigil_core::LogTail;
+use vigil_core::Plan;
 use vigil_core::Progress;
 use vigil_core::Report;
 use vigil_core::ReviewError;
 use vigil_core::ReviewProgress;
+use vigil_core::SavedPlan;
+use vigil_core::Schedule;
 use vigil_core::SweepError;
 use vigil_core::Targets;
 use vigil_core::alerts;
 use vigil_core::clean_up_interrupted;
 use vigil_core::error_chain;
-use vigil_core::last_sweep_started;
+use vigil_core::last_swept;
+use vigil_core::latest_plan;
 use vigil_core::review;
 use vigil_core::run_apply;
 use vigil_core::run_fix;
@@ -67,6 +73,7 @@ use vigil_core::run_fix_all;
 use vigil_core::sweep;
 use vigil_core::target_label;
 use vigil_core::target_names;
+use vigil_core::worth_notifying;
 
 use crate::tray;
 use crate::update::Ready;
@@ -105,10 +112,11 @@ const DISK_FRESH: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 struct Shared {
     status: Status,
-    /// When the app last started a sweep. A sweep that fails before it writes its folder (no
-    /// agent configured, another sweep running) leaves no trace on disk, so the schedule
-    /// counts this too, and does not retry such a sweep every minute.
-    started: Option<Timestamp>,
+    /// When the app last started a sweep of each target, by report name. A sweep that fails
+    /// before it writes a target's folder (no agent configured, another sweep running) leaves
+    /// no trace of it on disk, so the schedule counts this too, and does not retry such a
+    /// sweep every minute.
+    started: BTreeMap<String, Timestamp>,
     /// The cancel request of the sweep or fix that runs, or ran last.
     cancel: Cancel,
     /// How far quitting has got.
@@ -315,7 +323,7 @@ impl Runner {
             home,
             shared: Mutex::new(Shared {
                 status: Status::Idle,
-                started: None,
+                started: BTreeMap::new(),
                 cancel: Cancel::new(),
                 quit: Quit::No,
                 updates: Updates::default(),
@@ -384,8 +392,11 @@ impl Runner {
             // A new sweep or fix replaces the last fix's results.
             Status::Idle | Status::Fixed { .. } | Status::Failed { .. } => {}
         }
-        if matches!(status, Status::Sweeping { .. }) {
-            shared.started = Some(Timestamp::now());
+        if let Status::Sweeping { pending, .. } = &status {
+            let now = Timestamp::now();
+            for target in pending {
+                shared.started.insert(target.clone(), now);
+            }
         }
         shared.status = status;
         shared.cancel = Cancel::new();
@@ -523,9 +534,9 @@ pub(crate) fn start(app: &AppHandle) -> Result<(), &'static str> {
     start_sweep(app, None, false)
 }
 
-/// Starts a sweep of `only` those targets, or of every target, on its own thread; with
-/// `then_review`, a review of what is open follows a sweep that got a verdict for every target
-/// (`[schedule] review`, for scheduled sweeps).
+/// Starts a sweep of `only` those targets (in one sweep folder), or of every target, on its own
+/// thread; with `then_review`, a review of what is open follows a sweep that got a verdict for
+/// every target it took (`[schedule] review`, for scheduled sweeps only).
 fn start_sweep(
     app: &AppHandle,
     only: Option<Vec<String>>,
@@ -535,6 +546,10 @@ fn start_sweep(
     // Read once: the targets shown as pending are the ones the sweep takes, so its place and
     // percentage cannot disagree with an edit made while it starts.
     let config = runner.config();
+    let only = still_configured(only, &config);
+    if only.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
     let pending = match &only {
         Some(targets) => targets.clone(),
         None => config.as_ref().map_or_default(target_names),
@@ -577,23 +592,18 @@ pub(crate) fn start_review(app: &AppHandle) -> Result<(), &'static str> {
         move |app, cancel| {
             let runner = app.state::<Runner>();
             let config = config?;
+            // Read before the review writes its own. Best effort: one that cannot be read is no
+            // reason to keep a new plan quiet.
+            let previous = latest_plan(runner.data_dir()).ok().flatten();
             let mut progress = |p: ReviewProgress| {
                 advance_review(&mut runner.lock().status, p);
                 changed(app);
             };
             match review(runner.data_dir(), &config, &mut progress, cancel) {
                 Ok(Some(plan)) => {
-                    let fix = plan.with(Decision::Fix).count();
-                    let dismiss = plan.with(Decision::Dismiss).count();
-                    if fix + dismiss > 0 {
+                    if let Some((title, body)) = plan_notification(previous.as_ref(), &plan) {
                         // Best effort, as for a sweep's notification.
-                        drop(
-                            app.notification()
-                                .builder()
-                                .title(format!("A plan is ready: fix {fix}, dismiss {dismiss}"))
-                                .body(plan.summary.clone())
-                                .show(),
-                        );
+                        drop(app.notification().builder().title(title).body(body).show());
                     }
                     Ok(Status::Idle)
                 }
@@ -734,27 +744,8 @@ fn run(
             advance(&mut runner.lock().status, &p);
             changed(app);
         };
-        let swept = match only {
-            None => sweep(
-                runner.data_dir(),
-                &config,
-                Targets::All,
-                &mut progress,
-                cancel,
-            ),
-            // One target at a time, as a sweep of every target goes.
-            Some(targets) => targets.iter().try_fold(Vec::new(), |mut all, target| {
-                let reports = sweep(
-                    runner.data_dir(),
-                    &config,
-                    Targets::Only(target),
-                    &mut progress,
-                    cancel,
-                )?;
-                all.extend(reports);
-                Ok(all)
-            }),
-        };
+        let targets = only.map_or(Targets::All, Targets::Among);
+        let swept = sweep(runner.data_dir(), &config, targets, &mut progress, cancel);
         match swept {
             Err(SweepError::Cancelled) => Ok(None),
             swept => swept.map(Some).map_err(|e| error_chain(&e)),
@@ -877,30 +868,54 @@ fn start_apply(app: &AppHandle, plan: ApplyPlan) -> Result<(), &'static str> {
         why: "applying stopped unexpectedly".to_owned(),
     });
     spawn_job(app, status, job, panicked, move |shared, done| {
-        shared.status = match done {
-            Ok((applied, Some(run))) => {
-                shared.follow_up = applied.runs.iter().map(|r| r.target.clone()).collect();
-                shared.follow_up.dedup();
-                Status::Fixed {
-                    title: applied_title(applied.dismissed.len(), fixes),
-                    place: places(
-                        &applied
-                            .runs
-                            .iter()
-                            .map(|r| r.target.as_str())
-                            .collect::<Vec<_>>(),
-                    ),
-                    run,
-                    finished: Timestamp::now(),
-                }
-            }
-            Ok((_, None)) | Err(ApplyError::Cancelled) => Status::Idle,
-            Err(e) => Status::Failed {
-                error: format!("Last plan: {}", error_chain(&e)),
-            },
-        };
+        end_apply(shared, done, fixes);
         false
     })
+}
+
+/// Ends applying a plan of `fixes` fix runs: its results show, and the targets a fix may have
+/// changed in place ([`Applied::to_sweep_again`]) wait for the user to close them.
+fn end_apply(
+    shared: &mut Shared,
+    done: Result<(Applied, Option<FixRun>), ApplyError>,
+    fixes: usize,
+) {
+    shared.status = match done {
+        Ok((applied, Some(run))) => {
+            shared.follow_up = applied.to_sweep_again();
+            Status::Fixed {
+                title: applied_title(applied.dismissed.len(), fixes),
+                place: places(
+                    &applied
+                        .runs
+                        .iter()
+                        .map(|r| r.target.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                run,
+                finished: Timestamp::now(),
+            }
+        }
+        Ok((_, None)) | Err(ApplyError::Cancelled) => Status::Idle,
+        Err(e) => Status::Failed {
+            error: format!("Last plan: {}", error_chain(&e)),
+        },
+    };
+}
+
+/// The title and body of the notification for `plan`, which a review just wrote after
+/// `previous`; `None` when it is not news ([`worth_notifying`]): nothing to fix or dismiss, or
+/// the same fixes and dismissals as the plan still waiting.
+fn plan_notification(previous: Option<&SavedPlan>, plan: &Plan) -> Option<(String, String)> {
+    if !worth_notifying(previous, plan) {
+        return None;
+    }
+    let fix = plan.with(Decision::Fix).count();
+    let dismiss = plan.with(Decision::Dismiss).count();
+    Some((
+        format!("A plan is ready: fix {fix}, dismiss {dismiss}"),
+        plan.summary.clone(),
+    ))
 }
 
 /// The results' title of a plan that dismissed `dismissed` findings and ran `fixes` fixes.
@@ -1070,6 +1085,42 @@ fn schedule_failed(status: &mut Status, error: String) {
     }
 }
 
+/// The targets a scheduled sweep takes at `now` ([`Schedule::due_targets`]), each dated by its
+/// own last sweep, on disk (`on_disk`, [`last_swept`]) or started by the app (`started`),
+/// whichever is later, in sweep order. A target swept on its own (`vigil sweep --target`, the
+/// sweep after an applied plan) moves only its own next sweep.
+fn due(
+    schedule: &Schedule,
+    on_disk: Vec<(String, Option<Timestamp>)>,
+    started: &BTreeMap<String, Timestamp>,
+    now: Timestamp,
+) -> Vec<String> {
+    let last: Vec<_> = on_disk
+        .into_iter()
+        .map(|(target, swept)| {
+            let last = swept.max(started.get(&target).copied());
+            (target, last)
+        })
+        .collect();
+    schedule.due_targets(&last, now)
+}
+
+/// `only`, less the targets `config` no longer has, so removing one while its sweep waits
+/// (the sweep after a plan) does not refuse the sweep of the others; `None` (every target)
+/// as it is. A config that cannot be read leaves it as it is: the sweep then says why.
+fn still_configured(
+    only: Option<Vec<String>>,
+    config: &Result<Config, String>,
+) -> Option<Vec<String>> {
+    match (only, config) {
+        (Some(only), Ok(config)) => {
+            let names = target_names(config);
+            Some(only.into_iter().filter(|t| names.contains(t)).collect())
+        }
+        (only, _) => only,
+    }
+}
+
 /// The title and body of the notification for `alerts`, or `None` when there are none.
 fn notification(alerts: &[String]) -> Option<(String, String)> {
     let title = match alerts.len() {
@@ -1105,7 +1156,7 @@ pub(crate) fn schedule(app: AppHandle) {
             let Ok(config) = runner.config() else {
                 continue;
             };
-            let on_disk = match last_sweep_started(runner.data_dir()) {
+            let on_disk = match last_swept(runner.data_dir(), &config) {
                 Ok(on_disk) => on_disk,
                 Err(e) => {
                     // Under one lock, so a running sweep's status is never overwritten. The
@@ -1118,11 +1169,16 @@ pub(crate) fn schedule(app: AppHandle) {
                     continue;
                 }
             };
-            let last = on_disk.max(runner.lock().started);
-            if config.schedule.due(last, Timestamp::now()) {
+            let due = due(
+                &config.schedule,
+                on_disk,
+                &runner.lock().started,
+                Timestamp::now(),
+            );
+            if !due.is_empty() {
                 // Refused only when a sweep or fix from the popover is running; this check is
                 // then skipped.
-                start_sweep(&app, None, config.review_after_sweep).ok();
+                start_sweep(&app, Some(due), config.review_after_sweep).ok();
             }
         }
     });
@@ -1386,6 +1442,170 @@ mod tests {
         assert_eq!(runner.close_results(), ["mac", "server:web"]);
         assert!(matches!(runner.status(), Status::Idle));
         assert!(runner.close_results().is_empty(), "only once");
+    }
+
+    #[test]
+    fn an_applied_plan_sweeps_again_only_targets_changed_in_place() {
+        let runner = nowhere();
+        let run = |target: &str, outcome| vigil_core::AppliedRun {
+            target: target.to_owned(),
+            keys: Vec::new(),
+            outcome,
+            summary: String::new(),
+            // Refused before the agent started.
+            never_started: outcome.is_none(),
+        };
+        let applied = Applied {
+            started: Timestamp::UNIX_EPOCH,
+            finished: Some(Timestamp::UNIX_EPOCH),
+            skipped: Vec::new(),
+            dismissed: Vec::new(),
+            runs: vec![
+                run("github:o/r", Some(vigil_core::Outcome::Fixed)),
+                run("mac", Some(vigil_core::Outcome::Partial)),
+                run("server:db", None),
+                run("server:web", Some(vigil_core::Outcome::Failed)),
+            ],
+        };
+        end_apply(&mut runner.lock(), Ok((applied, Some(partial_run()))), 4);
+        assert!(matches!(runner.status(), Status::Fixed { .. }));
+        assert_eq!(runner.close_results(), ["mac"]);
+
+        // Only pull requests: nothing to sweep once the results close.
+        let applied = Applied {
+            started: Timestamp::UNIX_EPOCH,
+            finished: Some(Timestamp::UNIX_EPOCH),
+            skipped: Vec::new(),
+            dismissed: Vec::new(),
+            runs: vec![run("github:o/r", Some(vigil_core::Outcome::Fixed))],
+        };
+        end_apply(&mut runner.lock(), Ok((applied, Some(partial_run()))), 1);
+        assert_eq!(runner.close_results(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_plan_is_notified_once_while_it_waits() {
+        let plan = |decision: &str| {
+            serde_json::json!({
+                "reviewed": "2026-12-15T10:00:00Z",
+                "agent": "claude",
+                "model": null,
+                "summary": "fix sqlite",
+                "targets": [],
+                "items": [{
+                    "key": "00000000000000c1",
+                    "findings": ["00000000000000c1"],
+                    "target": "mac",
+                    "name": "sqlite 3.45",
+                    "severity": "high",
+                    "known_exploited": false,
+                    "fix": "upgrade",
+                    "fix_kind": "run",
+                    "decision": decision,
+                    "reason": "r",
+                }],
+            })
+        };
+        let new: Plan = serde_json::from_value(plan("fix")).unwrap();
+        assert_eq!(
+            plan_notification(None, &new),
+            Some((
+                "A plan is ready: fix 1, dismiss 0".to_owned(),
+                "fix sqlite".to_owned()
+            ))
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let dir = tmp.path().join("reviews/20261215T100000Z");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plan.json"), plan("fix").to_string()).unwrap();
+        let waiting = latest_plan(&data_dir).unwrap().unwrap();
+        assert_eq!(
+            plan_notification(Some(&waiting), &new),
+            None,
+            "the same plan"
+        );
+        std::fs::write(dir.join("plan.json"), plan("dismiss").to_string()).unwrap();
+        let other = latest_plan(&data_dir).unwrap().unwrap();
+        assert!(
+            plan_notification(Some(&other), &new).is_some(),
+            "a new decision"
+        );
+    }
+
+    #[test]
+    fn each_target_is_due_by_its_own_last_sweep() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let every = Schedule::EveryHours(6.try_into().unwrap());
+        let on_disk = vec![
+            ("mac".to_owned(), Some(at("2026-12-15T11:00:00Z"))),
+            ("github:o/r".to_owned(), Some(at("2026-12-15T05:00:00Z"))),
+            ("server:web".to_owned(), None),
+            ("server:db".to_owned(), Some(at("2026-12-15T05:00:00Z"))),
+        ];
+        // The app started a sweep of the database server that wrote no folder for it.
+        let started = BTreeMap::from([
+            ("server:db".to_owned(), at("2026-12-15T10:00:00Z")),
+            ("mac".to_owned(), at("2026-12-15T01:00:00Z")),
+        ]);
+        let now = at("2026-12-15T12:00:00Z");
+        assert_eq!(
+            due(&every, on_disk.clone(), &started, now),
+            ["github:o/r", "server:web"],
+            "the database server, started 2 hours ago by the app, waits"
+        );
+        // Half an interval after their last sweeps, the Mac and the database server go with
+        // the others.
+        assert_eq!(
+            due(
+                &every,
+                on_disk.clone(),
+                &started,
+                at("2026-12-15T14:00:00Z")
+            ),
+            ["mac", "github:o/r", "server:web", "server:db"]
+        );
+        assert_eq!(
+            due(&Schedule::Manual, on_disk, &started, now),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_waiting_sweep_drops_the_targets_no_longer_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[[servers]]\nname = \"web\"\nssh = \"web\"\n").unwrap();
+        let config = Ok(Config::load(&path, Path::new("/home")).unwrap());
+        let only = vec![
+            "mac".to_owned(),
+            "server:gone".to_owned(),
+            "server:web".to_owned(),
+        ];
+        assert_eq!(
+            still_configured(Some(only.clone()), &config),
+            Some(vec!["mac".to_owned(), "server:web".to_owned()])
+        );
+        assert_eq!(still_configured(None, &config), None);
+        let unreadable = Err("cannot read".to_owned());
+        assert_eq!(
+            still_configured(Some(only.clone()), &unreadable),
+            Some(only)
+        );
+    }
+
+    #[test]
+    fn a_sweep_records_when_each_of_its_targets_started() {
+        let runner = nowhere();
+        let targets = vec!["mac".to_owned(), "server:web".to_owned()];
+        runner
+            .claim(sweeping(targets.clone(), Timestamp::UNIX_EPOCH))
+            .unwrap();
+        let started = runner.lock().started.clone();
+        assert_eq!(started.keys().cloned().collect::<Vec<_>>(), targets);
+        runner.set(Status::Idle);
+        runner.claim(fixing()).unwrap();
+        assert_eq!(runner.lock().started, started, "a fix is no sweep");
     }
 
     #[test]
