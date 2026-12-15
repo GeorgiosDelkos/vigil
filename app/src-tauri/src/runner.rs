@@ -1,9 +1,9 @@
 //! Runs sweeps off the UI thread, one at a time, and on the configured schedule.
 //!
 //! [`Runner`] holds the one piece of shared state behind a single lock: the status, when the
-//! app last started a sweep of each target, and the update state (`crate::update`). [`start`] takes it to
-//! check and claim the sweeping state in one step, so two clicks, or a click and the schedule,
-//! cannot start two sweeps. The core's own lock on the sweeps folder still guards against a
+//! app last started a sweep of each target, and the update state (`crate::update`). [`start`]
+//! takes it to check and claim the sweeping state in one step, so two clicks, or a click and
+//! the schedule, cannot start two sweeps. The core's own lock on the sweeps folder still guards against a
 //! sweep from the CLI; that one surfaces as a failed sweep.
 //!
 //! Each sweep or fix gets its own [`Cancel`]. The user can cancel a sweep from the popover
