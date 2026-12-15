@@ -20,7 +20,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -52,6 +51,7 @@ use crate::lifecycle::FixState;
 use crate::lifecycle::StateError;
 use crate::paths;
 use crate::paths::DataDir;
+use crate::paths::WriteError;
 use crate::popover;
 use crate::popover::Listed;
 use crate::popover::PendingFix;
@@ -60,7 +60,8 @@ use crate::prompts::Prompt;
 use crate::sweep;
 use crate::sweep::Lock;
 use crate::sweep::SweepError;
-use crate::sweep::plain;
+use crate::text;
+use crate::text::plain;
 use crate::usage::Job;
 use crate::usage::Ledger;
 
@@ -191,11 +192,7 @@ impl fmt::Display for ReviewProgress {
                 agent,
                 attempt: 1,
                 items,
-            } => write!(
-                f,
-                "{agent} is reviewing {}",
-                popover::plural(*items, "item")
-            ),
+            } => write!(f, "{agent} is reviewing {}", text::plural(*items, "item")),
             Self::Agent { agent, .. } => {
                 write!(f, "{agent} is correcting its plan")
             }
@@ -273,20 +270,17 @@ pub fn review(
     }
     let (agent, located) = sweep::locate_configured(config, AgentJob::Review)?;
     let reviews = data_dir.reviews_dir();
-    fs::create_dir_all(&reviews).map_err(|source| ReviewError::Write {
-        path: reviews.clone(),
-        source,
-    })?;
-    let dir = sweep::create_unique_dir(&reviews, &reviewed.strftime("%Y%m%dT%H%M%SZ").to_string())?;
+    fs::create_dir_all(&reviews).map_err(paths::writing(&reviews))?;
+    let dir = paths::create_unique_dir(&reviews, &reviewed.strftime("%Y%m%dT%H%M%SZ").to_string())?;
     let bundle = dir.join("bundle");
-    let write = |path: PathBuf, text: &str| {
-        fs::create_dir_all(&bundle)
-            .and_then(|()| fs::write(&path, text))
-            .map_err(|source| ReviewError::Write { path, source })
-    };
+    let into_bundle =
+        |path: &Path, text: &str| fs::create_dir_all(&bundle).and_then(|()| fs::write(path, text));
     let prompt = prompts::render(data_dir, Prompt::Review, "")?;
-    write(bundle.join("PROMPT.md"), &prompt)?;
-    write(bundle.join("decisions.schema.json"), SCHEMA)?;
+    paths::write_files(
+        &bundle,
+        &[("PROMPT.md", &prompt), ("decisions.schema.json", SCHEMA)],
+        into_bundle,
+    )?;
     let judge_now = Judge {
         agent: agent.name().to_owned(),
         model: located.model().map(|m| m.as_str().to_owned()),
@@ -294,7 +288,7 @@ pub fn review(
     };
     let reused = reusable(data_dir, &prompt, &judge_now, &open, reviewed);
     let input = serde_json::to_string_pretty(&input(&open, &reused)).expect("the items serialize");
-    write(bundle.join("items.json"), &input)?;
+    paths::write_files(&bundle, &[("items.json", &input)], into_bundle)?;
 
     let run = Run {
         data_dir,
@@ -343,7 +337,7 @@ pub fn review(
     let decided = record(&judge_now, &open, &answer, &reused, reviewed);
     let path = dir.join(DECIDED);
     let json = serde_json::to_string(&decided).expect("the decisions serialize");
-    paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
+    paths::replace_file(&path, &json).map_err(paths::writing(path))?;
     let mut plan = plan(reviewed, agent, located.model(), answer, open);
     if asked == 0 {
         // It took no time, which says nothing of how long the agent takes.
@@ -351,7 +345,7 @@ pub fn review(
     }
     let path = dir.join("plan.json");
     let json = serde_json::to_string_pretty(&plan).expect("the plan serializes");
-    paths::replace_file(&path, &json).map_err(|source| ReviewError::Write { path, source })?;
+    paths::replace_file(&path, &json).map_err(paths::writing(path))?;
     remove_older(&reviews, &dir);
     Ok(Some(plan))
 }
@@ -696,7 +690,7 @@ fn judge(
             Unanswered::Agent(AgentError::Cancelled { .. }) => ReviewError::Cancelled,
             Unanswered::Agent(e) => e.into(),
             Unanswered::Unwritten(why) => ReviewError::NoPlan { why },
-            Unanswered::SetAside { path, source } => ReviewError::Write { path, source },
+            Unanswered::SetAside { path, source } => WriteError { path, source }.into(),
             Unanswered::Rejected(problems) => ReviewError::NoPlan {
                 why: format!("{agent}'s plan was rejected twice: {}", problems.join("; ")),
             },
@@ -869,14 +863,8 @@ pub enum ReviewError {
     #[error(transparent)]
     State(#[from] StateError),
     /// The review folder could not be written.
-    #[error("cannot write {}", path.display())]
-    Write {
-        /// The file or folder.
-        path: PathBuf,
-        /// Why.
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Write(#[from] WriteError),
     /// The agent wrote no valid plan.
     #[error("no plan: {why}")]
     NoPlan {
@@ -1242,7 +1230,7 @@ mod tests {
         assert!(prompt.contains("- no decision for 1"));
         let long = DECISIONS_FILE.retry_prompt(None, &["x".repeat(1000)]);
         assert!(long.ends_with(&format!("- {}", "x".repeat(DECISIONS_FILE.problem_chars))));
-        let missing = io::Error::from(io::ErrorKind::NotFound);
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert!(
             DECISIONS_FILE
                 .retry_prompt(Some(&missing), &[])

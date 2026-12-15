@@ -8,7 +8,6 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -17,6 +16,11 @@ use std::process::Output;
 use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
+
+use common::executable;
+use common::text;
+
+mod common;
 
 const FAKE_AGENT: &str = r#"#!/bin/sh
 echo "path: $PATH"
@@ -252,11 +256,7 @@ impl Sandbox {
     }
 
     fn script(&self, rel: &str, body: &str) {
-        let path = self.path().join(rel);
-        fs::create_dir_all(path.parent().expect("a relative path has a parent"))
-            .expect("the temp dir is writable");
-        fs::write(&path, body).expect("the temp dir is writable");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("the script exists");
+        executable(&self.path().join(rel), body);
     }
 
     fn sweep(&self, mode: &str) -> Output {
@@ -443,10 +443,6 @@ impl Sandbox {
         assert_eq!(dirs.len(), 1, "{dirs:?}");
         dirs.remove(0).join(target)
     }
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// The JSON file at `path`.

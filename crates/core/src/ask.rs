@@ -15,7 +15,7 @@ use crate::agent::Exited;
 use crate::agent::PROMPT_LINE;
 use crate::cancel::Cancel;
 use crate::findings;
-use crate::sweep::plain;
+use crate::text::plain;
 use crate::usage::Ledger;
 use crate::usage::Session;
 

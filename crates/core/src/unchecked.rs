@@ -31,7 +31,7 @@ use serde_json::Value;
 use crate::findings::Subject;
 use crate::inventory::FoundIn;
 use crate::inventory::InventorySource;
-use crate::sweep;
+use crate::text;
 
 /// The sources that failed for one target in one sweep. Empty when everything was checked.
 ///
@@ -109,7 +109,7 @@ impl Unchecked {
         }
         // Plain: an inventory source names a path from a cloned repository or a server, which
         // may hold control characters meant for the terminal it is printed in.
-        (!parts.is_empty()).then(|| sweep::plain(&parts.join(", ")))
+        (!parts.is_empty()).then(|| text::plain(&parts.join(", ")))
     }
 
     /// Whether a source that failed could have produced a finding of the component looked up

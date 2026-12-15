@@ -27,6 +27,7 @@ use crate::config::LoadConfigError;
 use crate::config::expand_home;
 use crate::paths;
 use crate::paths::DataDir;
+use crate::paths::WriteError;
 
 /// One change to the config.
 #[derive(Debug, Deserialize)]
@@ -437,9 +438,12 @@ fn servers(doc: &mut DocumentMut) -> Result<&mut ArrayOfTables, NotEditable> {
 fn lock(path: &Path) -> Result<fs::File, SaveSettingError> {
     let dir = path.parent().expect("the config file has a folder");
     let name = ".config.toml.lock";
-    paths::hold_lock(dir, name).map_err(|(_, source)| SaveSettingError::Write {
-        path: dir.join(name),
-        source,
+    paths::hold_lock(dir, name).map_err(|(_, source)| {
+        WriteError {
+            path: dir.join(name),
+            source,
+        }
+        .into()
     })
 }
 
@@ -453,10 +457,7 @@ fn write(path: &Path, text: &str) -> Result<(), SaveSettingError> {
     // The file to replace, and its permissions; `None` for a config that does not exist yet.
     let (target, permissions) = match fs::canonicalize(path) {
         Ok(target) => {
-            let meta = fs::metadata(&target).map_err(|source| SaveSettingError::Write {
-                path: target.clone(),
-                source,
-            })?;
+            let meta = fs::metadata(&target).map_err(paths::writing(&target))?;
             (target, Some(meta.permissions()))
         }
         // No config yet, and no link either: it is created with the default permissions.
@@ -472,10 +473,7 @@ fn write(path: &Path, text: &str) -> Result<(), SaveSettingError> {
             });
         }
     };
-    let write_err = |source| SaveSettingError::Write {
-        path: target.clone(),
-        source,
-    };
+    let write_err = |source| SaveSettingError::from(paths::writing(&target)(source));
     // `lock` created the folder of `path`; a link's target is in a folder that exists.
     let dir = target.parent().expect("the config file has a folder");
     // Named after the target, so configs of two data folders linked into one dotfiles folder
@@ -485,10 +483,7 @@ fn write(path: &Path, text: &str) -> Result<(), SaveSettingError> {
         .file_name()
         .expect("the config path and a link's target both name a file");
     let partial = dir.join(format!(".{}.partial", name.display()));
-    let partial_err = |source| SaveSettingError::Write {
-        path: partial.clone(),
-        source,
-    };
+    let partial_err = |source| SaveSettingError::from(paths::writing(&partial)(source));
     // A file left by a crashed save is removed, and the new one is created only if the name is
     // free: `create` would follow a symlink planted under that name (in a shared dotfiles
     // folder, say) and truncate whatever it points at. Removing a link removes the link only.
@@ -565,14 +560,8 @@ pub enum SaveSettingError {
         source: io::Error,
     },
     /// The config could not be written.
-    #[error("cannot write {}", path.display())]
-    Write {
-        /// The file.
-        path: PathBuf,
-        /// The underlying error.
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Write(#[from] WriteError),
 }
 
 #[cfg(test)]
@@ -1037,7 +1026,7 @@ mod tests {
         let data_dir = DataDir::new(&file);
         assert!(data_dir.config_file().starts_with(&file));
         let err = save(&data_dir, repo_added("o/r")).unwrap_err();
-        let SaveSettingError::Write { path, .. } = &err else {
+        let SaveSettingError::Write(WriteError { path, .. }) = &err else {
             panic!("{err:?}")
         };
         assert!(path.ends_with(".config.toml.lock"), "{err}");
@@ -1183,7 +1172,7 @@ mod tests {
         // A partial name that cannot be cleared is reported as itself.
         fs::create_dir_all(partial.join("x")).unwrap();
         let err = save(&data_dir, repo_added("o/s")).unwrap_err();
-        let SaveSettingError::Write { path, .. } = &err else {
+        let SaveSettingError::Write(WriteError { path, .. }) = &err else {
             panic!("{err:?}")
         };
         assert!(path.ends_with(".vigil.toml.partial"), "{err}");

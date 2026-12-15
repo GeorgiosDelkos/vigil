@@ -33,7 +33,9 @@ use crate::fix;
 use crate::inventory::FoundIn;
 use crate::paths;
 use crate::paths::DataDir;
+use crate::paths::WriteError;
 use crate::sweep;
+use crate::text;
 use crate::unchecked::Unchecked;
 
 /// The stable id of a finding or issue: 16 hex digits, the same in every sweep that finds it.
@@ -204,8 +206,8 @@ pub(crate) fn locked<T>(
 ) -> Result<T, StateError> {
     let state = data_dir.state_dir();
     // Blocks: every holder writes one small file and lets go within milliseconds.
-    let _lock = paths::hold_lock(&state, ".lock")
-        .map_err(|(path, source)| StateError::Write { path, source })?;
+    let _lock =
+        paths::hold_lock(&state, ".lock").map_err(|(path, source)| WriteError { path, source })?;
     change(&state)
 }
 
@@ -221,7 +223,7 @@ fn update<T>(
         let changed = change(&mut all)?;
         let json = serde_json::to_string_pretty(&all)
             .expect("string keys and plain structs always serialize to JSON");
-        paths::replace_file(&path, &json).map_err(|source| StateError::Write { path, source })?;
+        paths::replace_file(&path, &json).map_err(paths::writing(path))?;
         Ok(changed)
     })
 }
@@ -431,17 +433,9 @@ pub(crate) fn newest_verdict(
     sweeps: &Path,
     dir_name: &str,
 ) -> Result<Option<(PathBuf, Saved)>, StateError> {
-    newest_verdict_read_by(sweeps, dir_name, &mut read_saved)
-}
-
-/// [`newest_verdict`], reading each report with `read`: [`newest_readable_verdict`], failing
-/// when a report newer than the one found cannot be read.
-fn newest_verdict_read_by(
-    sweeps: &Path,
-    dir_name: &str,
-    read: &mut dyn FnMut(&Path) -> Result<Option<Saved>, StateError>,
-) -> Result<Option<(PathBuf, Saved)>, StateError> {
-    match newest_readable_verdict_read_by(sweeps, dir_name, read) {
+    // [`newest_readable_verdict`], failing when a report newer than the one found cannot be
+    // read.
+    match newest_readable_verdict(sweeps, dir_name) {
         (_, Some(e)) => Err(e),
         (found, None) => Ok(found),
     }
@@ -669,7 +663,7 @@ pub fn latest(data_dir: &DataDir, config: &Config) -> Vec<Latest> {
         .map(|(target, dir_name)| {
             let (saved, error) = newest_readable_verdict(&state.sweeps, &dir_name);
             let mut latest = state.latest_from(target, saved.map(|(_, saved)| saved));
-            let error = error.map(|e| sweep::plain(&sweep::error_chain(&e)));
+            let error = error.map(|e| text::plain(&text::error_chain(&e)));
             let all: Vec<String> = problems.iter().cloned().chain(error).collect();
             latest.problem = (!all.is_empty()).then(|| all.join("; "));
             latest
@@ -714,7 +708,7 @@ impl State {
     fn load_or_empty(data_dir: &DataDir) -> (Self, Vec<String>) {
         let mut problems = Vec::new();
         let mut note = |what: &str, e: &StateError| {
-            problems.push(sweep::plain(&format!("{what}: {}", sweep::error_chain(e))));
+            problems.push(text::plain(&format!("{what}: {}", text::error_chain(e))));
         };
         let dismissals = Dismissals::load(data_dir).unwrap_or_else(|e| {
             note("dismissals, so dismissed findings show", &e);
@@ -767,9 +761,9 @@ impl State {
             .filter(|run| confirmed(run, &found, saved.started))
             .map(|run| Fixed {
                 key: run.key,
-                title: sweep::plain(&run.title),
+                title: text::plain(&run.title),
                 fixed_at: run.finished,
-                summary: sweep::plain(&run.summary),
+                summary: text::plain(&run.summary),
                 pull_request: run.pull_request.clone(),
             })
             .collect();
@@ -814,7 +808,7 @@ fn fix_state(
     Some(if found >= unchecked_since {
         FixState::Reported {
             at: run.finished,
-            summary: sweep::plain(&run.summary),
+            summary: text::plain(&run.summary),
             pull_request: run.pull_request.clone(),
         }
     } else {
@@ -832,7 +826,7 @@ fn confirmed(run: &fix::Run, found: &BTreeSet<FindingKey>, report: Timestamp) ->
 /// `entry` as shown. Every text is a plain line: it holds agent text and names from the
 /// target. Commands passed the sweep's printable-ASCII check.
 fn open_entry(target: &str, entry: &SavedEntry, new: bool, fix_state: Option<FixState>) -> Open {
-    let plain = |text: &str| sweep::plain(text);
+    let plain = |text: &str| text::plain(text);
     Open {
         key: entry.key,
         severity: entry.severity,
@@ -970,7 +964,7 @@ impl SavedInstalled {
             name: place
                 .as_ref()
                 .and_then(|place| place.install_name(self.lookup["product"].as_str()))
-                .map_or_else(|| name.to_owned(), sweep::plain),
+                .map_or_else(|| name.to_owned(), text::plain),
         }
     }
 }
@@ -1053,7 +1047,7 @@ pub fn last_swept(
 }
 
 /// The sweep folders under `sweeps`, newest first, or the review folders under `reviews`, named
-/// the same way ([`crate::sweep::create_unique_dir`]). A folder is named by its start second,
+/// the same way ([`crate::paths::create_unique_dir`]). A folder is named by its start second,
 /// `20261106T101500Z`, with `-2`, `-3` and so on for later runs that started in the same
 /// second; other names are not runs. Sorting by name alone would put `-10` before `-2`.
 pub(crate) fn newest_first(sweeps: &Path) -> Result<Vec<PathBuf>, StateError> {
@@ -1258,14 +1252,8 @@ pub enum StateError {
         source: io::Error,
     },
     /// A state file could not be written.
-    #[error("cannot write {}", path.display())]
-    Write {
-        /// The file or folder.
-        path: PathBuf,
-        /// The underlying error.
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Write(#[from] WriteError),
 }
 
 #[cfg(test)]
@@ -1385,6 +1373,17 @@ mod tests {
         }
     }
 
+    /// [`newest_verdict`], reading each report with `read`.
+    fn verdict_read_by(
+        sweeps: &Path,
+        dir_name: &str,
+        read: &mut dyn FnMut(&Path) -> Result<Option<Saved>, StateError>,
+    ) -> Option<(PathBuf, Saved)> {
+        let (found, error) = newest_readable_verdict_read_by(sweeps, dir_name, read);
+        assert!(error.is_none(), "{error:?}");
+        found
+    }
+
     #[test]
     fn a_reader_racing_the_end_of_a_sweep_reads_again_and_finds_the_new_report() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1403,9 +1402,8 @@ mod tests {
         let new_report = report("2026-11-02T00:00:00Z", None, &[key], at);
 
         let mut read = racing_reader(old.clone(), new.clone(), new_report.clone());
-        let (path, saved) = newest_verdict_read_by(sweeps, "mac", &mut read)
-            .unwrap()
-            .expect("the new report, not \"never swept\"");
+        let (path, saved) =
+            verdict_read_by(sweeps, "mac", &mut read).expect("the new report, not \"never swept\"");
         assert_eq!(path, new.join("report.json"));
         assert_eq!(saved.started.to_string(), "2026-11-02T00:00:00Z");
 
@@ -1433,8 +1431,7 @@ mod tests {
         let new = sweeps.join("20261102T000000Z/mac");
         let new_report = report("2026-11-02T00:00:00Z", None, &[key], at);
         let mut read = racing_reader(old, new.clone(), new_report);
-        let (path, _) = newest_verdict_read_by(sweeps, "mac", &mut read)
-            .unwrap()
+        let (path, _) = verdict_read_by(sweeps, "mac", &mut read)
             .expect("the new sweep folder is listed on the second scan");
         assert_eq!(path, new.join("report.json"));
 
@@ -1492,11 +1489,7 @@ mod tests {
             reads += 1;
             read_saved(dir)
         };
-        assert!(
-            newest_verdict_read_by(sweeps, "mac", &mut read)
-                .unwrap()
-                .is_some()
-        );
+        assert!(verdict_read_by(sweeps, "mac", &mut read).is_some());
         assert!(
             newest_report_read_by(sweeps, key, &mut read)
                 .unwrap()
@@ -1525,7 +1518,7 @@ mod tests {
             fs::create_dir_all(sweeps.join(format!("20261101T000000Z-{}", scans + 1))).unwrap();
             read_saved(dir)
         };
-        let found = newest_verdict_read_by(sweeps, "mac", &mut read).unwrap();
+        let found = verdict_read_by(sweeps, "mac", &mut read);
         assert!(found.is_some());
         let found = newest_report_read_by(sweeps, FindingKey(9), &mut read).unwrap();
         assert!(found.is_none());

@@ -84,10 +84,14 @@ use crate::matching::OsvRecord;
 use crate::paths;
 use crate::paths::DataDir;
 use crate::paths::DataDirError;
+use crate::paths::WriteError;
 use crate::prompts;
 use crate::prompts::Prompt;
 use crate::retention;
 use crate::server;
+use crate::text::error_chain;
+use crate::text::plain;
+use crate::text::plural;
 use crate::unchecked;
 use crate::unchecked::OsvUnchecked;
 use crate::unchecked::Unchecked;
@@ -98,10 +102,6 @@ use crate::usage::Ledger;
 /// all is far longer than starting a process takes, and nothing a user would notice.
 const LOCK_TRIES: u32 = 5;
 const LOCK_RETRY: Duration = Duration::from_millis(20);
-
-/// How many sweep or fix folders may share one start second before the run gives up. Arbitrary:
-/// sweeps run one at a time and each takes seconds at least, so two is already rare.
-const SAME_SECOND_LIMIT: u32 = 100;
 
 /// What the sweep is doing, for a progress display.
 #[derive(Debug)]
@@ -733,10 +733,7 @@ impl Shared<'_> {
         target: String,
         error: &(impl std::error::Error + ?Sized),
     ) -> Result<Report, SweepError> {
-        fs::create_dir_all(dir).map_err(|source| SweepError::Write {
-            path: dir.to_owned(),
-            source,
-        })?;
+        fs::create_dir_all(dir).map_err(paths::writing(dir))?;
         let mut report = Report::new(started, target, self.agent, dir.to_owned());
         report.failure = Some(plain(&error_chain(error)));
         self.save(dir, &mut report);
@@ -1283,42 +1280,10 @@ fn path_key(kind: &str, path: &Path) -> String {
 /// Creates `<sweeps>/<start time>`, or `<start time>-2` and so on when an earlier sweep
 /// started in the same second.
 fn create_sweep_dir(sweeps: &Path, started: Timestamp) -> Result<PathBuf, SweepError> {
-    create_unique_dir(sweeps, &started.strftime("%Y%m%dT%H%M%SZ").to_string())
-}
-
-/// Creates `<parent>/<stamp>`, or `<stamp>-2` and so on when that exists: a run never reuses
-/// an earlier run's folder, whose files it would mix with its own. Numbering goes on after the
-/// highest number of `stamp` there, not from the first free one: runs are ordered by their
-/// folder names, and once an earlier run's `<stamp>` was removed with the oldest folders, a
-/// later run there would sort before `<stamp>-2` (seen in a test, 2026-12-14).
-pub(crate) fn create_unique_dir(parent: &Path, stamp: &str) -> Result<PathBuf, SweepError> {
-    let number = |name: &str| match name.strip_prefix(stamp)? {
-        "" => Some(1),
-        rest => rest.strip_prefix('-')?.parse::<u32>().ok(),
-    };
-    // From the highest, which exists, so the loop goes on to the next.
-    let first = fs::read_dir(parent)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| number(entry.ok()?.file_name().to_str()?))
-        .max()
-        .unwrap_or(1);
-    let name = |n: u32| match n {
-        1 => parent.join(stamp),
-        n => parent.join(format!("{stamp}-{n}")),
-    };
-    for n in first..=SAME_SECOND_LIMIT {
-        let path = name(n);
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(source) => return Err(SweepError::Write { path, source }),
-        }
-    }
-    Err(SweepError::Write {
-        path: name(SAME_SECOND_LIMIT),
-        source: io::ErrorKind::AlreadyExists.into(),
-    })
+    Ok(paths::create_unique_dir(
+        sweeps,
+        &started.strftime("%Y%m%dT%H%M%SZ").to_string(),
+    )?)
 }
 
 /// The KEV catalog, with a note when it came from the cache, could not be cached, or could not
@@ -1624,21 +1589,6 @@ pub(crate) fn locate_configured(
     Ok((agent, located))
 }
 
-/// `text` as one line: `\n`, `\r` and `\t` become spaces, and every other control or
-/// invisible character (a bidirectional override, a zero-width space, a tag character) becomes
-/// U+FFFD. For messages that quote the agent, a server or a file (a rejected id, a serde error
-/// naming its field, a lockfile's parse error) and reach the terminal, `report.json`, a
-/// notification or the agent's next prompt.
-pub fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            c if is_forging(c) => '\u{fffd}',
-            c => c,
-        })
-        .collect()
-}
-
 /// "this Mac (macOS 27.2)", or "this Mac" when the version is unknown.
 fn target_name(inventory: &Inventory) -> String {
     inventory
@@ -1669,19 +1619,18 @@ fn save_report(dir: &Path, report: &mut Report) -> bool {
 /// Writes `report.json` and `report.md`, each to a temporary name, synced, and then renamed,
 /// so neither a reader nor a crash leaves half a report.
 fn write_report(dir: &Path, report: &Report) -> Result<(), SweepError> {
-    let json = serde_json::to_string_pretty(report).map_err(|e| SweepError::Write {
-        path: dir.join("report.json"),
-        source: io::Error::other(e),
-    })?;
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| paths::writing(dir.join("report.json"))(io::Error::other(e)))?;
     // Markdown first: if it fails, no `report.json` is left that lacks the failure the returned
     // report carries.
-    for (name, text) in [
-        ("report.md", report_markdown(report)),
-        ("report.json", json),
-    ] {
-        let path = dir.join(name);
-        paths::replace_file(&path, &text).map_err(|source| SweepError::Write { path, source })?;
-    }
+    paths::write_files(
+        dir,
+        &[
+            ("report.md", &report_markdown(report)),
+            ("report.json", &json),
+        ],
+        paths::replace_file,
+    )?;
     Ok(())
 }
 
@@ -1722,11 +1671,7 @@ pub fn report_markdown(report: &Report) -> String {
         report.issues.iter().partition(|i| i.dismissed.is_none());
     for group in by_component(&report.target, &findings) {
         let first = group[0];
-        let advisories = if group.len() == 1 {
-            "1 advisory".to_owned()
-        } else {
-            format!("{} advisories", group.len())
-        };
+        let advisories = plural(group.len(), "advisory");
         out.push_str(&format!(
             "## {} {} {}\n\nFound in {}. {advisories}.\n\n",
             first.finding.severity.to_string().to_uppercase(),
@@ -1973,17 +1918,6 @@ fn component_name(component: &Component) -> String {
     }
 }
 
-/// Renders an error and its sources as `outer: inner`.
-pub fn error_chain(error: &(impl std::error::Error + ?Sized)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(e) = source {
-        text.push_str(&format!(": {e}"));
-        source = e.source();
-    }
-    text
-}
-
 /// The running sweep's hold on `.lock` in the sweeps folder ([`paths::open_lock`]), released on
 /// drop or when the process ends, so a crashed sweep leaves nothing stale.
 #[derive(Debug)]
@@ -1994,7 +1928,7 @@ pub(crate) struct Lock {
 impl Lock {
     pub(crate) fn acquire(sweeps: &Path) -> Result<Self, SweepError> {
         let (file, path) = paths::open_lock(sweeps, ".lock")
-            .map_err(|(path, source)| SweepError::Write { path, source })?;
+            .map_err(|(path, source)| WriteError { path, source })?;
         // A few tries, briefly apart: a process another thread is starting holds a copy of
         // every open file until it runs its program, so a lock released a moment ago can still
         // look held. A sweep that really holds it holds it for minutes.
@@ -2003,7 +1937,7 @@ impl Lock {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(fs::TryLockError::WouldBlock) => thread::sleep(LOCK_RETRY),
                 Err(fs::TryLockError::Error(source)) => {
-                    return Err(SweepError::Write { path, source });
+                    return Err(WriteError { path, source }.into());
                 }
             }
         }
@@ -2087,14 +2021,8 @@ pub enum SweepError {
         source: io::Error,
     },
     /// A sweep file or folder could not be written.
-    #[error("cannot write {}", path.display())]
-    Write {
-        /// The file or folder.
-        path: PathBuf,
-        /// The underlying error.
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Write(#[from] WriteError),
 }
 
 #[cfg(test)]
@@ -3766,13 +3694,13 @@ mod tests {
         assert_eq!(second, tmp.path().join("20261105T100000Z-2"));
         assert_eq!(third, tmp.path().join("20261105T100000Z-3"));
 
-        for n in 4..=SAME_SECOND_LIMIT {
+        for n in 4..=paths::SAME_SECOND_LIMIT {
             create_sweep_dir(tmp.path(), at).unwrap_or_else(|e| panic!("{n}: {e}"));
         }
         let err = create_sweep_dir(tmp.path(), at).unwrap_err();
         let exists = io::ErrorKind::AlreadyExists;
         assert!(
-            matches!(&err, SweepError::Write { source, .. } if source.kind() == exists),
+            matches!(&err, SweepError::Write(WriteError { source, .. }) if source.kind() == exists),
             "{err:?}"
         );
 
@@ -3789,7 +3717,7 @@ mod tests {
         let err = create_sweep_dir(&missing, at).unwrap_err();
         let first = missing.join("20261105T100000Z");
         assert!(
-            matches!(&err, SweepError::Write { path, .. } if *path == first),
+            matches!(&err, SweepError::Write(WriteError { path, .. }) if *path == first),
             "{err:?}"
         );
     }
@@ -3809,16 +3737,7 @@ mod tests {
         assert_eq!(left.len(), 2, "no partial files left");
 
         let err = write_report(&tmp.path().join("missing"), &report).unwrap_err();
-        assert!(matches!(err, SweepError::Write { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn error_chain_joins_sources() {
-        let err = SweepError::Read {
-            path: PathBuf::from("/x"),
-            source: io::Error::other("disk on fire"),
-        };
-        assert_eq!(error_chain(&err), "cannot read /x: disk on fire");
+        assert!(matches!(err, SweepError::Write(_)), "{err:?}");
     }
 
     #[test]
@@ -3831,12 +3750,12 @@ mod tests {
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let denied = io::ErrorKind::PermissionDenied;
         let lock = tmp.path().join(".lock");
-        let Err(SweepError::Write { path, source }) = &in_place else {
+        let Err(SweepError::Write(WriteError { path, source })) = &in_place else {
             panic!("{in_place:?}");
         };
         assert_eq!((path, source.kind()), (&lock, denied));
         assert!(
-            matches!(&missing, Err(SweepError::Write { path, .. }) if *path == sweeps),
+            matches!(&missing, Err(SweepError::Write(WriteError { path, .. })) if *path == sweeps),
             "the folder, not the lock: {missing:?}"
         );
     }

@@ -236,7 +236,7 @@ pub(crate) fn ensure_copy(data_dir: &DataDir, kind: Prompt) -> Result<(), SweepE
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&dir)
             .and_then(|()| paths::replace_file(&path, kind.default_text()))
-            .map_err(|source| SweepError::Write { path, source }),
+            .map_err(|source| paths::writing(path)(source).into()),
         Err(source) => Err(SweepError::Read { path, source }),
     }
 }

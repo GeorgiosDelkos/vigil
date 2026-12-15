@@ -28,6 +28,7 @@ use crate::config::SshWord;
 use crate::detect::Detected;
 use crate::feeds::NVD_PER_30_SECONDS_ANONYMOUS;
 use crate::feeds::NVD_PER_30_SECONDS_WITH_KEY;
+use crate::text::plural;
 
 /// The interval the "Every N hours" field shows while the schedule is manual. Arbitrary: four
 /// sweeps a day.
@@ -392,19 +393,19 @@ fn groups(config: &Config, detected: &Detected) -> Vec<SectionGroup> {
                 line(
                     Section::Mac,
                     "This Mac",
-                    count(config.project_dirs.len(), "folder", "folders"),
+                    plural(config.project_dirs.len(), "folder"),
                     false,
                 ),
                 line(
                     Section::Github,
                     "GitHub",
-                    count(config.repos.len(), "repository", "repositories"),
+                    plural(config.repos.len(), "repository"),
                     false,
                 ),
                 line(
                     Section::Servers,
                     "Servers",
-                    count(config.servers.len(), "server", "servers"),
+                    plural(config.servers.len(), "server"),
                     false,
                 ),
             ],
@@ -532,10 +533,6 @@ fn by_provider(agent: AgentKind, values: Vec<String>, chosen: Option<&str>) -> V
         provider.chosen = true;
     }
     providers
-}
-
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 fn schedule_choice(config: &Config) -> ScheduleChoice {
@@ -1090,7 +1087,5 @@ port = 2222
         assert_eq!(shown(Path::new("/Users/me"), home), "~");
         assert_eq!(shown(Path::new("/Users/me/code/x"), home), "~/code/x");
         assert_eq!(shown(Path::new("/Users/meg/code"), home), "/Users/meg/code");
-        assert_eq!(count(1, "folder", "folders"), "1 folder");
-        assert_eq!(count(0, "folder", "folders"), "0 folders");
     }
 }

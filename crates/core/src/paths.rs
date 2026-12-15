@@ -236,6 +236,76 @@ pub enum DataDirError {
     },
 }
 
+/// A file or folder could not be written.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot write {}", path.display())]
+pub struct WriteError {
+    /// The file or folder.
+    pub path: PathBuf,
+    /// The underlying error.
+    #[source]
+    pub source: io::Error,
+}
+
+/// Turns an io error from writing `path` into a [`WriteError`], for `map_err`.
+pub(crate) fn writing(path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> WriteError {
+    let path = path.into();
+    move |source| WriteError { path, source }
+}
+
+/// Writes `files`, by name and text, into the folder `dir` in their order with `write`
+/// ([`fs::write`] or [`replace_file`]), stopping at the first that fails.
+pub(crate) fn write_files(
+    dir: &Path,
+    files: &[(&str, &str)],
+    write: impl Fn(&Path, &str) -> io::Result<()>,
+) -> Result<(), WriteError> {
+    for (name, text) in files {
+        let path = dir.join(name);
+        write(&path, text).map_err(writing(path))?;
+    }
+    Ok(())
+}
+
+/// How many sweep or fix folders may share one start second before the run gives up. Arbitrary:
+/// sweeps run one at a time and each takes seconds at least, so two is already rare.
+pub(crate) const SAME_SECOND_LIMIT: u32 = 100;
+
+/// Creates `<parent>/<stamp>`, or `<stamp>-2` and so on when that exists: a run never reuses
+/// an earlier run's folder, whose files it would mix with its own. Numbering goes on after the
+/// highest number of `stamp` there, not from the first free one: runs are ordered by their
+/// folder names, and once an earlier run's `<stamp>` was removed with the oldest folders, a
+/// later run there would sort before `<stamp>-2` (seen in a test, 2026-12-14).
+pub(crate) fn create_unique_dir(parent: &Path, stamp: &str) -> Result<PathBuf, WriteError> {
+    let number = |name: &str| match name.strip_prefix(stamp)? {
+        "" => Some(1),
+        rest => rest.strip_prefix('-')?.parse::<u32>().ok(),
+    };
+    // From the highest, which exists, so the loop goes on to the next.
+    let first = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| number(entry.ok()?.file_name().to_str()?))
+        .max()
+        .unwrap_or(1);
+    let name = |n: u32| match n {
+        1 => parent.join(stamp),
+        n => parent.join(format!("{stamp}-{n}")),
+    };
+    for n in first..=SAME_SECOND_LIMIT {
+        let path = name(n);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(WriteError { path, source }),
+        }
+    }
+    Err(WriteError {
+        path: name(SAME_SECOND_LIMIT),
+        source: io::ErrorKind::AlreadyExists.into(),
+    })
+}
+
 /// Writes `text` to a temporary name beside `path`, syncs it, and renames it over `path`, so
 /// neither a reader nor a crash sees half a file. Two writers of one path at once would share
 /// the temporary file, so callers hold a lock.
