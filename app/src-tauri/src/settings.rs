@@ -10,6 +10,11 @@
 //! `async` are plain blocking functions that Tauri runs off the main thread; none of them is
 //! a future.
 
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri hands command arguments over by value"
+)]
+
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
@@ -56,10 +61,6 @@ pub(crate) fn detect_at_start(app: AppHandle) {
 
 /// The settings as they are now.
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn settings_data(app: AppHandle) -> Result<SettingsView, String> {
     // Detection takes seconds, so the config is read after it, as Look again does: a change
     // saved meanwhile shows.
@@ -73,10 +74,6 @@ pub(crate) fn settings_data(app: AppHandle) -> Result<SettingsView, String> {
 /// Detects the Mac again, for a tool installed or a repository created since. The config is
 /// read after detection, which takes seconds, so a change saved meanwhile shows.
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn detect_again(app: AppHandle) -> Result<SettingsView, String> {
     detect_now(&app);
     let config = read_config(&app)?;
@@ -86,10 +83,6 @@ pub(crate) fn detect_again(app: AppHandle) -> Result<SettingsView, String> {
 /// Applies one change to `config.toml`, refreshes the popover and the tray icon, and returns
 /// the settings as they now are.
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn save(app: AppHandle, setting: Setting) -> Result<SettingsView, String> {
     let config = apply(&app, &setting)?;
     Ok(view(&app, &config))
@@ -98,10 +91,6 @@ pub(crate) fn save(app: AppHandle, setting: Setting) -> Result<SettingsView, Str
 /// Lets the user pick a folder to search for lockfiles and adds it. `None` when the user
 /// cancels. The popover is held open while the system's picker has the focus.
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn add_folder(app: AppHandle) -> Result<Option<SettingsView>, String> {
     let picked = {
         let _held = tray::hold_popover(&app);
@@ -124,10 +113,6 @@ pub(crate) fn add_folder(app: AppHandle) -> Result<Option<SettingsView>, String>
 
 /// Stores the NVD API key in the Keychain, and returns the settings as they now are.
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn set_nvd_key(app: AppHandle, key: String) -> Result<SettingsView, String> {
     NvdAccess::save_to_keychain(&key).map_err(|e| error_chain(&e))?;
     if let Some(found) = app.state::<Detection>().lock().as_mut() {

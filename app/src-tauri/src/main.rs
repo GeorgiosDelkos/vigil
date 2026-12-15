@@ -2,12 +2,13 @@
 //! popover with each target's findings and a Sweep now button, sweeps on the configured
 //! schedule, and a notification for each sweep that finds something new and critical or high.
 //!
-//! All the work is in `vigil-core`; this crate wires it to Tauri. The popover is
-//! the one window: it shows what [`overview`] returns and asks again on every `changed` event.
-//! What it shows is worked out in Rust (the core's `PopoverView` and `SettingsView`); the UI
-//! only lays it out. Settings are saved into `config.toml`, keeping its comments, so the file
-//! stays the one source of truth that the CLI and agents also edit.
+//! All the work is in `vigil-core`; this crate wires it to Tauri. The popover is the one
+//! window: it shows what [`commands::overview`] returns and asks again on every `changed`
+//! event. What it shows is worked out in Rust (the core's `PopoverView` and `SettingsView`);
+//! the UI only lays it out. Settings are saved into `config.toml`, keeping its comments, so the
+//! file stays the one source of truth that the CLI and agents also edit.
 
+mod commands;
 mod plan;
 mod runner;
 mod settings;
@@ -15,36 +16,21 @@ mod tray;
 mod update;
 
 use std::cmp::Ordering;
-use std::ffi::OsStr;
-use std::process::Command;
 use std::thread;
 
 use jiff::Timestamp;
 use serde::Serialize;
 use tauri::ActivationPolicy;
-use tauri::AppHandle;
 use tauri::Manager as _;
 use tauri::RunEvent;
-use tauri::State;
 use tauri::WindowEvent;
 use tauri_plugin_autostart::MacosLauncher;
-use vigil_core::AgentKind;
 use vigil_core::DataDir;
 use vigil_core::Disk;
-use vigil_core::FindingKey;
 use vigil_core::FixRun;
-use vigil_core::LogTail;
-use vigil_core::ParseFindingKeyError;
 use vigil_core::PopoverView;
-use vigil_core::error_chain;
-use vigil_core::latest;
-use vigil_core::plan_fix;
-use vigil_core::plan_fix_all;
-use vigil_core::popover_view;
 use vigil_core::target_label;
-use vigil_core::write_html_report;
 
-use crate::runner::Previewed;
 use crate::runner::Runner;
 use crate::runner::Status;
 use crate::update::UpdateView;
@@ -78,22 +64,22 @@ fn main() {
         .manage(tray::Popover::default())
         .manage(settings::Detection::default())
         .invoke_handler(tauri::generate_handler![
-            overview,
-            sweep_now,
-            cancel_sweep,
-            open_config,
-            open_report,
-            quit,
-            fix_preview,
-            fix,
-            fix_all_preview,
-            close_fix,
-            fix_log,
-            dismiss,
-            mark_fixed,
+            commands::overview,
+            commands::sweep_now,
+            commands::cancel_sweep,
+            commands::open_config,
+            commands::open_report,
+            commands::quit,
+            commands::fix_preview,
+            commands::fix,
+            commands::fix_all_preview,
+            commands::close_fix,
+            commands::fix_log,
+            commands::dismiss,
+            commands::mark_fixed,
             plan::plan_preview,
             plan::review_now,
-            open_full_disk_access,
+            commands::open_full_disk_access,
             settings::settings_data,
             settings::detect_again,
             settings::save,
@@ -386,296 +372,11 @@ fn ticks(total: usize) -> Vec<f64> {
 /// about 28 px between marks.
 const MAX_MARKED_TARGETS: usize = 12;
 
-// Async: Tauri runs it off the main thread, so reading every report never stalls the UI.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn overview(app: AppHandle, runner: State<'_, Runner>) -> Overview {
-    // diskutil takes about 0.3 seconds, so a reading due runs while the reports are read.
-    thread::scope(|scope| {
-        let disk = scope.spawn(|| runner.startup_disk());
-        let status = runner.status();
-        let busy = status.is_busy();
-        let (config, problem) = match runner.config() {
-            Ok(config) => (Some(config), None),
-            Err(problem) => (None, Some(problem)),
-        };
-        // A report or state file that cannot be read is its targets' warning, not this
-        // problem: the problem view hides every target and the Sweep button.
-        let targets = config
-            .as_ref()
-            .map_or_else(Vec::new, |config| latest(runner.data_dir(), config));
-        let plan = plan::view(&runner, &targets);
-        Overview {
-            plan,
-            status: StatusView::of(status),
-            busy,
-            view: popover_view(targets),
-            agent: config.as_ref().and_then(|c| c.agent).map(AgentKind::name),
-            schedule: config.map(|c| c.schedule.to_string()).unwrap_or_default(),
-            problem,
-            disk: disk
-                .join()
-                .expect("startup_disk returns None on failure and does not panic"),
-            update: update::view(&app),
-            needs_full_disk_access: vigil_core::needs_full_disk_access(),
-        }
-    })
-}
-
-/// Opens System Settings at Privacy & Security > Full Disk Access, where the user turns Vigil
-/// on (checked on macOS 27.2). Async, so waiting for `open` never stalls the UI.
-#[tauri::command(async)]
-fn open_full_disk_access() -> Result<(), String> {
-    open(&[OsStr::new(
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-    )])
-}
-
-/// Runs `/usr/bin/open` with `args`, and waits for it.
-fn open(args: &[&OsStr]) -> Result<(), String> {
-    let status = Command::new("/usr/bin/open")
-        .args(args)
-        .status()
-        .map_err(|e| format!("cannot run open: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
-        Err(format!("open {} failed", args.join(" ")))
-    }
-}
-
-/// Async, so reading the config to list the targets never stalls the UI.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn sweep_now(app: AppHandle) -> Result<(), String> {
-    runner::start(&app).map_err(ToString::to_string)
-}
-
-/// Cancels the running sweep (see [`runner::cancel_sweep`]).
-#[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn cancel_sweep(app: AppHandle) -> Result<(), String> {
-    runner::cancel_sweep(&app).map_err(ToString::to_string)
-}
-
-/// Opens `config.toml` in the user's text editor, creating the default one first. Async, so
-/// waiting for `open` never stalls the UI.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn open_config(runner: State<'_, Runner>) -> Result<(), String> {
-    let path = runner.data_dir().config_file();
-    if !path.exists() {
-        runner.data_dir().init().map_err(|e| error_chain(&e))?;
-    }
-    open(&[OsStr::new("-t"), path.as_os_str()])
-}
-
-/// Writes the HTML report of every target (`report.html` in the data directory) and opens it
-/// in the default browser. Async, so reading every report and waiting for `open` never stalls
-/// the UI.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn open_report(runner: State<'_, Runner>) -> Result<(), String> {
-    let path =
-        write_html_report(runner.data_dir(), &runner.config()?).map_err(|e| error_chain(&e))?;
-    open(&[path.as_os_str()])
-}
-
-#[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn quit(app: AppHandle) {
-    runner::quit(&app);
-}
-
-/// What the detail view shows before the user confirms a fix: everything the agent is told the
-/// user confirmed.
-#[derive(Debug, Serialize)]
-struct FixPreview {
-    /// The number [`fix`] takes to run exactly this plan.
-    preview: u64,
-    /// Where it runs: "this Mac", the repository, or the server and its ssh command.
-    destination: String,
-    summary: String,
-    steps: Vec<String>,
-    commands: Vec<String>,
-    agent: String,
-    /// What to read before confirming, one sentence each ([`vigil_core::FixPlan::notes`]).
-    notes: Vec<String>,
-}
-
-/// Checks the fix of `key` as the CLI's `fix` does before it asks: the finding is current and
-/// not dismissed, its fix is well formed, the target is configured and the agent installed.
-/// Keeps the plan, which [`fix`] then runs.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn fix_preview(runner: State<'_, Runner>, key: String) -> Result<FixPreview, String> {
-    let key: FindingKey = key
-        .parse()
-        .map_err(|e: ParseFindingKeyError| e.to_string())?;
-    let plan = plan_fix(runner.data_dir(), &runner.config()?, key).map_err(|e| error_chain(&e))?;
-    let mut shown = FixPreview {
-        preview: 0,
-        destination: plan.destination().to_owned(),
-        summary: plan.fix().summary.clone(),
-        steps: plan.fix().steps.clone(),
-        commands: plan.fix().commands.clone(),
-        agent: plan.agent_and_model(),
-        notes: plan.notes(),
-    };
-    shown.preview = runner.keep_preview(Previewed::One(plan));
-    Ok(shown)
-}
-
-/// Runs the plan of the confirmation numbered `preview`, a fix or a Fix all, which the user
-/// just confirmed, with full access (see [`runner::start_fix`]).
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn fix(app: AppHandle, preview: u64) -> Result<(), String> {
-    runner::start_fix(&app, preview)
-}
-
-/// What the target view shows before the user confirms a Fix all: every item's fix, as the
-/// detail view shows one.
-#[derive(Debug, Serialize)]
-struct FixAllPreview {
-    /// The number [`fix`] takes to run exactly this plan.
-    preview: u64,
-    /// Where they run: "this Mac", or the server and its ssh command.
-    destination: String,
-    agent: String,
-    /// The confirming button's label: "Fix all 3".
-    confirm: String,
-    items: Vec<FixAllPreviewItem>,
-    /// What to read before confirming, one sentence each.
-    notes: Vec<String>,
-}
-
-/// One item of a [`FixAllPreview`].
-#[derive(Debug, Serialize)]
-struct FixAllPreviewItem {
-    /// "curl 8.1.2", or an issue's subject.
-    name: String,
-    summary: String,
-    steps: Vec<String>,
-    commands: Vec<String>,
-}
-
-/// Checks the Fix all of `target` as the CLI's `fix all` does before it asks: every item is
-/// current and not dismissed, its fix well formed, the target configured and not a
-/// repository, and the agent installed. Keeps the plan, which [`fix`] then runs.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn fix_all_preview(runner: State<'_, Runner>, target: String) -> Result<FixAllPreview, String> {
-    let plan =
-        plan_fix_all(runner.data_dir(), &runner.config()?, &target).map_err(|e| error_chain(&e))?;
-    let mut shown = FixAllPreview {
-        preview: 0,
-        notes: plan.notes(),
-        destination: plan.destination().to_owned(),
-        agent: plan.agent_and_model(),
-        confirm: format!("Fix all {}", plan.items().len()),
-        items: plan
-            .items()
-            .iter()
-            .map(|item| FixAllPreviewItem {
-                name: item.name().to_owned(),
-                summary: item.fix().summary.clone(),
-                steps: item.fix().steps.clone(),
-                commands: item.fix().commands.clone(),
-            })
-            .collect(),
-    };
-    shown.preview = runner.keep_preview(Previewed::All(plan));
-    Ok(shown)
-}
-
-/// Closes the last fix's results (see [`runner::close_fix`]). Async: the tray icon's refresh
-/// then reads every report, which on the main thread would stall the UI.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn close_fix(app: AppHandle) {
-    runner::close_fix(&app);
-}
-
-/// The end of the last fix's agent log, while its results show; the run kept it in memory.
-#[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn fix_log(app: AppHandle) -> Result<LogTail, String> {
-    runner::fix_log(&app).map_err(str::to_owned)
-}
-
-/// Dismisses `key` for `reason`; it shows again when its advisory changes.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn dismiss(app: AppHandle, key: String, reason: String) -> Result<(), String> {
-    let key: FindingKey = key
-        .parse()
-        .map_err(|e: ParseFindingKeyError| e.to_string())?;
-    let runner = app.state::<Runner>();
-    vigil_core::dismiss(runner.data_dir(), key, &reason).map_err(|e| error_chain(&e))?;
-    runner::changed(&app);
-    Ok(())
-}
-
-/// Marks the open item that holds `key` fixed by the user, every finding of it, with what they
-/// did in `note` (`vigil_core::mark_fixed`); the next sweep confirms it.
-#[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
-fn mark_fixed(app: AppHandle, key: String, note: String) -> Result<(), String> {
-    let key: FindingKey = key
-        .parse()
-        .map_err(|e: ParseFindingKeyError| e.to_string())?;
-    let runner = app.state::<Runner>();
-    let config = runner.config()?;
-    vigil_core::mark_fixed(runner.data_dir(), &config, key, &note).map_err(|e| error_chain(&e))?;
-    runner::changed(&app);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use vigil_core::AgentKind;
     use vigil_core::FixProgress;
 
     #[test]
