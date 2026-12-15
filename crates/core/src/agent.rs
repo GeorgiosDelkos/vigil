@@ -50,6 +50,7 @@ use crate::login_shell::PATH_MARK;
 use crate::paths;
 use crate::usage;
 use crate::usage::Ledger;
+use crate::usage::Session;
 
 /// The one line every agent is given; the real instructions are in the bundle's `PROMPT.md`.
 pub(crate) const PROMPT_LINE: &str =
@@ -500,13 +501,23 @@ impl AgentKind {
         }
     }
 
+    /// Adds to `command`, from [`Self::restricted_command`], the flag that continues the
+    /// earlier run's `session` instead of starting a new one; every other flag, the sandbox and
+    /// permission ones included, stays as built. Only Claude Code reports a session
+    /// ([`Exited::session`]), so only its runs are continued. `--resume <session-id>` checked in
+    /// `claude --help` (2.1.347) on 2026-12-15.
+    pub(crate) fn resume(self, command: &mut Command, session: &str) {
+        debug_assert_eq!(self, Self::Claude, "only Claude Code reports a session");
+        command.arg("--resume").arg(session);
+    }
+
     /// Runs `command`, from [`Self::sweep_command`] or [`Self::fix_command`], with its stdout
     /// and stderr in `log`, and waits for it. It runs under the `cancel` module's watchdog, so
     /// it stops when this process ends, and `cancel` stops it and everything it started.
     /// Returns its exit status: what a failure means depends on whether it wrote its result
-    /// file, which is the caller's to check. A Claude Code run's usage goes to `ledger`, and its
-    /// log is left as text (`usage::take_claude_result`). There is no time limit: an agent can take many
-    /// minutes, and the user chose to let it run.
+    /// file, which is the caller's to check. A Claude Code run's usage goes to `ledger`, its
+    /// log is left as text, and its session is returned (`usage::take_claude_result`). There
+    /// is no time limit: an agent can take many minutes, and the user chose to let it run.
     ///
     /// # Errors
     ///
@@ -518,7 +529,7 @@ impl AgentKind {
         log: &Path,
         cancel: &Cancel,
         ledger: &Ledger<'_>,
-    ) -> Result<ExitStatus, AgentError> {
+    ) -> Result<Exited, AgentError> {
         // The watchdog shell always starts, so a binary that has gone is caught here; the
         // binary is the login shell's absolute path.
         if !Path::new(command.get_program()).is_file() {
@@ -550,10 +561,12 @@ impl AgentKind {
                         source: io::Error::other(reason),
                     });
                 }
-                if self == Self::Claude {
-                    usage::take_claude_result(log, ledger);
-                }
-                Ok(status)
+                let session = if self == Self::Claude {
+                    usage::take_claude_result(log, ledger)
+                } else {
+                    None
+                };
+                Ok(Exited { status, session })
             }
             Ok(Ended::Cancelled) => Err(AgentError::Cancelled { agent: self }),
             Err(source) => Err(AgentError::Watch {
@@ -562,6 +575,15 @@ impl AgentKind {
             }),
         }
     }
+}
+
+/// How an agent run ended.
+#[derive(Debug)]
+pub(crate) struct Exited {
+    pub(crate) status: ExitStatus,
+    /// The session it ran in, which [`AgentKind::resume`] can continue: Claude Code's, when
+    /// its result named one.
+    pub(crate) session: Option<Session>,
 }
 
 impl fmt::Display for AgentKind {
@@ -834,6 +856,7 @@ mod tests {
             data_dir,
             job: Job::Sweep,
             target: "mac",
+            counted: None,
         }
     }
 
@@ -1430,10 +1453,11 @@ mod tests {
         );
 
         let fail = script(tmp.path(), "fail", "exit 3");
-        let status = AgentKind::Gemini
+        let exited = AgentKind::Gemini
             .run(&sweep(&fail), &log, &Cancel::new(), &ledger)
             .unwrap();
-        assert_eq!(status.code(), Some(3));
+        assert_eq!(exited.status.code(), Some(3));
+        assert!(exited.session.is_none());
 
         let missing = tmp.path().join("missing");
         let err = AgentKind::Gemini
@@ -1445,21 +1469,23 @@ mod tests {
     #[test]
     fn a_claude_run_records_its_usage_and_keeps_its_log_readable() {
         let tmp = tempfile::tempdir().unwrap();
-        let result = r#"{"type":"result","result":"Fixed it.","num_turns":2,"modelUsage":{"m":{"outputTokens":5}}}"#;
+        let result = r#"{"type":"result","result":"Fixed it.","num_turns":2,"session_id":"s-1","modelUsage":{"m":{"outputTokens":5}}}"#;
         let agent = script(tmp.path(), "agent", &format!("echo '{result}'"));
         let data_dir = DataDir::new(tmp.path().join("data"));
         let log = tmp.path().join("agent.log");
         for kind in [AgentKind::Gemini, AgentKind::Claude] {
-            kind.run(
-                &kind.fix_command(&Located::at(&agent), tmp.path(), "P"),
-                &log,
-                &Cancel::new(),
-                &test_ledger(&data_dir),
-            )
-            .unwrap();
+            let exited = kind
+                .run(
+                    &kind.fix_command(&Located::at(&agent), tmp.path(), "P"),
+                    &log,
+                    &Cancel::new(),
+                    &test_ledger(&data_dir),
+                )
+                .unwrap();
             let text = fs::read_to_string(&log).unwrap();
             let ledger = data_dir.state_dir().join("usage.jsonl");
             if kind == AgentKind::Claude {
+                assert_eq!(exited.session.map(|s| s.id).as_deref(), Some("s-1"));
                 assert_eq!(text, "Fixed it.\n");
                 assert!(
                     fs::read_to_string(ledger)
@@ -1467,6 +1493,7 @@ mod tests {
                         .contains(r#""output":5"#)
                 );
             } else {
+                assert!(exited.session.is_none());
                 assert_eq!(text.trim(), result, "only Claude Code's output is read");
                 assert!(!ledger.exists());
             }
@@ -1484,7 +1511,7 @@ mod tests {
         // So a regression to a blocking open cannot hang this test; the link tests of the
         // regular-file open catch it instead.
         paths::release_fifo(&tmp.path().join("agent.log"));
-        let status = AgentKind::Claude
+        let exited = AgentKind::Claude
             .run(
                 &AgentKind::Claude.fix_command(&Located::at(&swap), tmp.path(), "P"),
                 &tmp.path().join("agent.log"),
@@ -1492,7 +1519,11 @@ mod tests {
                 &test_ledger(&DataDir::new(tmp.path())),
             )
             .unwrap();
-        assert_eq!(status.code(), Some(0), "it ran, and the run returned");
+        assert_eq!(
+            exited.status.code(),
+            Some(0),
+            "it ran, and the run returned"
+        );
     }
 
     #[test]
