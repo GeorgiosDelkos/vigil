@@ -6,6 +6,11 @@
 //! number, and the popover's Apply sends the number back to `fix`, which runs exactly it. The
 //! user can untick items; each change asks for the preview again.
 
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri hands command arguments over by value"
+)]
+
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
@@ -146,10 +151,6 @@ struct RunItemView {
 /// Checks the newest plan, without the items in `skip`, as `vigil apply` does before it asks,
 /// and keeps it for `fix` to run.
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn plan_preview(
     runner: State<'_, Runner>,
     skip: Vec<String>,
@@ -230,10 +231,6 @@ fn confirm_label(fixes: usize, dismissals: usize) -> String {
 
 /// Starts a review of what is open (see [`runner::start_review`]).
 #[tauri::command(async)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri hands command arguments over by value"
-)]
 pub(crate) fn review_now(app: AppHandle) -> Result<(), String> {
     runner::start_review(&app).map_err(ToString::to_string)
 }
