@@ -439,11 +439,11 @@ pub fn sweep(
         }
         for repo in config.repos.iter().filter(|r| wanted(&repo_target(r))) {
             cancel.check()?;
-            reports.push(shared.sweep_repo(&dir, repo, progress)?);
+            reports.push(shared.sweep_remote(&dir, Remote::Repo(repo), progress)?);
         }
         for server in config.servers.iter().filter(|s| wanted(&server_target(s))) {
             cancel.check()?;
-            reports.push(shared.sweep_server(&dir, server, progress)?);
+            reports.push(shared.sweep_remote(&dir, Remote::Server(server), progress)?);
         }
         Ok(())
     };
@@ -576,6 +576,13 @@ struct Sources<'a> {
     cancel: &'a Cancel,
 }
 
+/// A target collected over the network: a GitHub repository or a server.
+#[derive(Debug, Clone, Copy)]
+enum Remote<'a> {
+    Repo(&'a RepoSlug),
+    Server(&'a Server),
+}
+
 /// One target, collected and ready for its bundle.
 #[derive(Debug)]
 struct Collected {
@@ -635,71 +642,57 @@ fn github_dir_name(repo: &RepoSlug) -> String {
 }
 
 impl Shared<'_> {
-    /// Collects `repo` with `gh` and sweeps it. A repository that cannot be read gets a report
-    /// with the reason and no agent run.
-    fn sweep_repo(
+    /// Collects `remote`, a repository with `gh` or a server over ssh, and sweeps it. One that
+    /// cannot be read gets a report with the reason and no agent run.
+    fn sweep_remote(
         &self,
         sweep_dir: &Path,
-        repo: &RepoSlug,
+        remote: Remote<'_>,
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<Report, SweepError> {
-        let target = repo_target(repo);
-        let dir_name = github_dir_name(repo);
+        let (target, dir_name, title, prompt) = match remote {
+            Remote::Repo(repo) => (
+                repo_target(repo),
+                github_dir_name(repo),
+                format!("the GitHub repository {repo}"),
+                Prompt::GitHub,
+            ),
+            // `server-` keeps a server named `mac` from sharing the Mac's folder.
+            Remote::Server(server) => (
+                server_target(server),
+                server_dir_name(server),
+                format!("the server {}", server.name),
+                Prompt::Server,
+            ),
+        };
         progress(Progress::Target { target: &target });
         progress(Progress::Inventory);
         let started = Timestamp::now();
-        let collected = match github::collect("gh", repo) {
+        let collected: Result<_, Box<dyn std::error::Error>> = match remote {
+            Remote::Repo(repo) => github::collect("gh", repo)
+                .map(|c| (c.components, c.files, c.settings, c.problems, c.failed))
+                .map_err(Into::into),
+            Remote::Server(server) => server::collect("ssh", server)
+                .map(|c| (c.components, c.files, Vec::new(), c.problems, c.failed))
+                .map_err(Into::into),
+        };
+        let (components, files, settings, problems, failed) = match collected {
             Ok(collected) => collected,
-            Err(e) => return self.uncollected(&sweep_dir.join(dir_name), started, target, &e),
+            Err(e) => return self.uncollected(&sweep_dir.join(dir_name), started, target, &*e),
         };
         let collected = Collected {
             target,
             dir_name,
-            title: format!("the GitHub repository {repo}"),
-            prompt: Prompt::GitHub,
-            components: collected.components,
-            files: collected.files,
-            settings: collected.settings,
+            title,
+            prompt,
+            components,
+            files,
+            settings,
             items: BTreeMap::new(),
             keyboard: BTreeMap::new(),
             scope: IssueScope::Bundle,
-            problems: collected.problems,
-            failed: collected.failed,
-        };
-        self.sweep_target(sweep_dir, collected, progress)
-    }
-
-    /// Collects `server` over ssh and sweeps it. A server that cannot be read gets a report
-    /// with the reason and no agent run.
-    fn sweep_server(
-        &self,
-        sweep_dir: &Path,
-        server: &Server,
-        progress: &mut dyn FnMut(Progress<'_>),
-    ) -> Result<Report, SweepError> {
-        let target = server_target(server);
-        // `server-` keeps a server named `mac` from sharing the Mac's folder.
-        let dir_name = server_dir_name(server);
-        progress(Progress::Target { target: &target });
-        progress(Progress::Inventory);
-        let started = Timestamp::now();
-        let collected = match server::collect("ssh", server) {
-            Ok(collected) => collected,
-            Err(e) => return self.uncollected(&sweep_dir.join(dir_name), started, target, &e),
-        };
-        let collected = Collected {
-            target,
-            dir_name,
-            title: format!("the server {}", server.name),
-            prompt: Prompt::Server,
-            components: collected.components,
-            files: collected.files,
-            settings: Vec::new(),
-            items: BTreeMap::new(),
-            keyboard: BTreeMap::new(),
-            scope: IssueScope::Bundle,
-            problems: collected.problems,
-            failed: collected.failed,
+            problems,
+            failed,
         };
         self.sweep_target(sweep_dir, collected, progress)
     }
@@ -726,7 +719,7 @@ impl Shared<'_> {
         dir: &Path,
         started: Timestamp,
         target: String,
-        error: &impl std::error::Error,
+        error: &(impl std::error::Error + ?Sized),
     ) -> Result<Report, SweepError> {
         fs::create_dir_all(dir).map_err(|source| SweepError::Write {
             path: dir.to_owned(),
