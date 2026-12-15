@@ -43,7 +43,7 @@ use crate::lifecycle::FindingKey;
 use crate::lifecycle::StateError;
 use crate::paths;
 use crate::paths::DataDir;
-use crate::popover;
+use crate::paths::WriteError;
 use crate::popover::target_label;
 use crate::review;
 use crate::review::Decision;
@@ -51,8 +51,9 @@ use crate::review::Plan;
 use crate::review::PlanItem;
 use crate::review::ReviewError;
 use crate::sweep;
-use crate::sweep::error_chain;
-use crate::sweep::plain;
+use crate::text;
+use crate::text::error_chain;
+use crate::text::plain;
 
 /// The file in a review folder that says the plan was applied.
 const APPLIED: &str = "applied.json";
@@ -239,12 +240,8 @@ impl ApplyPlan {
     /// fix run ("fixing 2 on this Mac", "fixing curl 8.1.2"). [`ApplyProgress::step`] says which
     /// runs.
     pub fn labels(&self) -> Vec<String> {
-        let dismissing = (!self.dismissals.is_empty()).then(|| {
-            format!(
-                "dismissing {}",
-                popover::plural(self.dismissals.len(), "item")
-            )
-        });
+        let dismissing = (!self.dismissals.is_empty())
+            .then(|| format!("dismissing {}", text::plural(self.dismissals.len(), "item")));
         dismissing
             .into_iter()
             .chain(self.batches.iter().map(Batch::label))
@@ -593,7 +590,8 @@ fn one_outcome(record: &FixRecord) -> (Outcome, String) {
 fn write_applied(dir: &Path, applied: &Applied) -> Result<(), ApplyError> {
     let path = dir.join(APPLIED);
     let json = serde_json::to_string_pretty(applied).expect("Applied serializes");
-    paths::replace_file(&path, &json).map_err(|source| ApplyError::Write { path, source })
+    paths::replace_file(&path, &json).map_err(paths::writing(path))?;
+    Ok(())
 }
 
 /// Error that stops applying a plan.
@@ -645,14 +643,8 @@ pub enum ApplyError {
         source: io::Error,
     },
     /// `applied.json` could not be written.
-    #[error("cannot write {}", path.display())]
-    Write {
-        /// The file.
-        path: PathBuf,
-        /// Why.
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Write(#[from] WriteError),
     /// Applying was cancelled.
     #[error("applying the plan was cancelled")]
     Cancelled,
@@ -661,6 +653,37 @@ pub enum ApplyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::findings::Severity;
+    use crate::lifecycle::FixKind;
+
+    #[test]
+    fn a_plan_that_dismisses_starts_with_a_dismissing_step() {
+        let item = |n: u64| PlanItem {
+            key: FindingKey::new(&[&n.to_string()]),
+            findings: Vec::new(),
+            target: "mac".to_owned(),
+            name: format!("item {n}"),
+            severity: Severity::High,
+            known_exploited: false,
+            fix: String::new(),
+            fix_kind: FixKind::Manual,
+            decision: Decision::Dismiss,
+            reason: "does not apply".to_owned(),
+        };
+        let plan = |dismissals: Vec<PlanItem>| ApplyPlan {
+            dir: PathBuf::from("/r"),
+            swept: Vec::new(),
+            dismissals,
+            batches: Vec::new(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(plan(Vec::new()).labels(), Vec::<String>::new());
+        assert_eq!(plan(vec![item(1)]).labels(), ["dismissing 1 item"]);
+        assert_eq!(
+            plan(vec![item(1), item(2)]).labels(),
+            ["dismissing 2 items"]
+        );
+    }
 
     #[test]
     fn the_latest_plan_is_the_newest_review_with_one() {

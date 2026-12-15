@@ -66,7 +66,9 @@ use crate::lifecycle::Dismissals;
 use crate::lifecycle::FindingKey;
 use crate::lifecycle::FixKind;
 use crate::lifecycle::StateError;
+use crate::paths;
 use crate::paths::DataDir;
+use crate::paths::WriteError;
 use crate::paths::open_regular;
 use crate::paths::read_capped;
 use crate::popover;
@@ -77,6 +79,7 @@ use crate::server;
 use crate::sweep;
 use crate::sweep::Lock;
 use crate::sweep::SweepError;
+use crate::text;
 use crate::usage::Job;
 use crate::usage::Ledger;
 
@@ -373,7 +376,7 @@ fn plan_finding(data_dir: &DataDir, key: FindingKey) -> Result<Planned, FixError
             return Err(FixError::OtherRepository {
                 key,
                 repo: repo.to_owned(),
-                command: sweep::plain(command),
+                command: text::plain(command),
                 why,
             });
         }
@@ -393,7 +396,7 @@ fn plan_finding(data_dir: &DataDir, key: FindingKey) -> Result<Planned, FixError
         report: path,
         target: report.target,
         found: report.started,
-        title: sweep::plain(entry["title"].as_str().unwrap_or_default()),
+        title: text::plain(entry["title"].as_str().unwrap_or_default()),
         fix,
         brief,
     })
@@ -470,6 +473,14 @@ pub struct FixRecord {
     pub pull_request: Option<String>,
     /// How the user confirmed it.
     pub confirmed: Confirmed,
+}
+
+impl FixRecord {
+    /// Whether the agent's run counts as a fix ([`succeeded`]): it reported `fixed` and
+    /// exited 0.
+    pub fn succeeded(&self) -> bool {
+        succeeded(self.outcome, self.exit_code)
+    }
 }
 
 /// How a fix ended.
@@ -605,7 +616,7 @@ fn last_activity(log: &Path) -> Option<String> {
     file.take(ACTIVITY_TAIL).read_to_end(&mut tail).ok()?;
     let text = String::from_utf8_lossy(&tail);
     let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
-    Some(sweep::plain(line).chars().take(ACTIVITY_CHARS).collect())
+    Some(text::plain(line).chars().take(ACTIVITY_CHARS).collect())
 }
 
 /// Runs the confirmed `plan` with full access, records the run in `state/fixes.jsonl`, and
@@ -659,13 +670,14 @@ pub fn run_fix(
     let dir = fix_dir(data_dir, started, &key)?;
     let branch = branch_of(&key, started);
     let brief = serde_json::to_string_pretty(&finding.brief).expect("a JSON value serializes");
-    write_files(
+    paths::write_files(
         &dir,
         &[
             ("PROMPT.md", &plan.setup.prompt(&finding.target, &branch)),
             ("fix.json", &brief),
             ("result.schema.json", RESULT_SCHEMA),
         ],
+        |path, text| fs::write(path, text),
     )?;
 
     progress(FixProgress::Agent {
@@ -755,7 +767,7 @@ fn run_log(dir: &Path) -> LogTail {
         text: String::new(),
         note: Some(format!(
             "The agent's log could not be read: {}.",
-            sweep::error_chain(&e)
+            text::error_chain(&e)
         )),
     })
 }
@@ -787,21 +799,9 @@ fn still_current(data_dir: &DataDir, finding: &Planned) -> Result<bool, FixError
 /// Creates a new, empty fix folder `fixes/<started>-<name>[-n]/`.
 fn fix_dir(data_dir: &DataDir, started: Timestamp, name: &str) -> Result<PathBuf, FixError> {
     let fixes = data_dir.fixes_dir();
-    fs::create_dir_all(&fixes).map_err(|source| FixError::Write {
-        path: fixes.clone(),
-        source,
-    })?;
+    fs::create_dir_all(&fixes).map_err(paths::writing(&fixes))?;
     let stamp = format!("{}-{name}", started.strftime("%Y%m%dT%H%M%SZ"));
-    Ok(sweep::create_unique_dir(&fixes, &stamp)?)
-}
-
-/// Writes `files`, by name and text, into the fix folder `dir`.
-fn write_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), FixError> {
-    for (file, text) in files {
-        let path = dir.join(file);
-        fs::write(&path, text).map_err(|source| FixError::Write { path, source })?;
-    }
-    Ok(())
+    Ok(paths::create_unique_dir(&fixes, &stamp)?)
 }
 
 /// How the agent's run ended.
@@ -832,12 +832,12 @@ fn run_agent(setup: &Setup, dir: &Path, cancel: &Cancel, ledger: &Ledger<'_>) ->
             exit_code: None,
             stopped: Some(format!(
                 "the agent was stopped partway and may have made part of the fix: {}",
-                sweep::error_chain(&e)
+                text::error_chain(&e)
             )),
         },
         Err(e) => Ran {
             exit_code: None,
-            stopped: Some(format!("the agent did not run: {}", sweep::error_chain(&e))),
+            stopped: Some(format!("the agent did not run: {}", text::error_chain(&e))),
         },
     }
 }
@@ -1033,7 +1033,7 @@ fn fixable(
                 Some(version) => format!("{} {version}", item.name),
                 None => item.name.clone(),
             };
-            (item.lead.key, sweep::plain(&name))
+            (item.lead.key, text::plain(&name))
         })
         .collect())
 }
@@ -1165,7 +1165,7 @@ pub fn run_fix_all(
     let briefs: Vec<&Value> = plan.items.iter().map(|item| &item.finding.brief).collect();
     let briefs = serde_json::to_string_pretty(&briefs).expect("JSON values serialize");
     let dir = fix_dir(data_dir, started, "all")?;
-    write_files(
+    paths::write_files(
         &dir,
         &[
             // Fix all is never for a repository, so it names no branch.
@@ -1173,6 +1173,7 @@ pub fn run_fix_all(
             ("fixes.json", &briefs),
             ("result.schema.json", FIX_ALL_RESULT_SCHEMA),
         ],
+        |path, text| fs::write(path, text),
     )?;
 
     progress(FixProgress::Agent {
@@ -1231,7 +1232,7 @@ pub fn run_fix_all(
 /// otherwise; and one line, "2 of 3 fixed", naming each item that did not succeed with its
 /// outcome and summary.
 pub fn fix_all_outcome(records: &[FixRecord]) -> (Outcome, String) {
-    let fixed = |r: &&FixRecord| succeeded(r.outcome, r.exit_code);
+    let fixed = |r: &&FixRecord| r.succeeded();
     let done = records.iter().filter(fixed).count();
     let outcome = if done == records.len() {
         Outcome::Fixed
@@ -1332,10 +1333,10 @@ impl FixRun {
             .map(|(name, record)| {
                 let state = shown_state(&record);
                 FixRunItem {
-                    name: sweep::plain(&name),
+                    name: text::plain(&name),
                     state,
                     state_label: state_label(state),
-                    summary: sweep::plain(&record.summary),
+                    summary: text::plain(&record.summary),
                     pull_request: record.pull_request,
                 }
             })
@@ -1362,13 +1363,13 @@ impl FixRun {
             }
             text.push_str(&format!(
                 "== {} ==\n{}",
-                sweep::plain(&heading),
+                text::plain(&heading),
                 run.log.text
             ));
             notes.extend(
                 run.log
                     .note
-                    .map(|n| format!("{}: {n}", sweep::plain(&heading))),
+                    .map(|n| format!("{}: {n}", text::plain(&heading))),
             );
         }
         let summary = run_summary(&items);
@@ -1387,10 +1388,10 @@ impl FixRun {
         let items: Vec<FixRunItem> = names
             .into_iter()
             .map(|name| FixRunItem {
-                name: sweep::plain(&name),
+                name: text::plain(&name),
                 state: Outcome::Unknown,
                 state_label: "not run",
-                summary: sweep::plain(why),
+                summary: text::plain(why),
                 pull_request: None,
             })
             .collect();
@@ -1416,7 +1417,7 @@ impl FixRun {
 /// else, so one without it is shown as having no result.
 fn shown_state(record: &FixRecord) -> Outcome {
     match record.outcome {
-        Outcome::Fixed if !succeeded(record.outcome, record.exit_code) => Outcome::Unknown,
+        Outcome::Fixed if !record.succeeded() => Outcome::Unknown,
         outcome => outcome,
     }
 }
@@ -1496,7 +1497,7 @@ fn log_tail(path: &Path) -> Result<LogTail, FixError> {
     };
     let text = String::from_utf8_lossy(whole_lines)
         .lines()
-        .map(sweep::plain)
+        .map(text::plain)
         .collect::<Vec<_>>()
         .join("\n");
     let note = if cut {
@@ -1711,7 +1712,7 @@ pub(crate) fn append(data_dir: &DataDir, records: &[FixRecord]) -> Result<(), Fi
                 // tell the two apart, so the cheaper rule would go unchecked.
                 fs::File::open(state)?.sync_all()
             });
-        written.map_err(|source| StateError::Write { path, source })
+        Ok(written.map_err(paths::writing(path))?)
     })?;
     Ok(())
 }
@@ -1889,14 +1890,8 @@ pub enum FixError {
         source: io::Error,
     },
     /// A fix file could not be written.
-    #[error("cannot write {}", path.display())]
-    Write {
-        /// The file.
-        path: PathBuf,
-        /// The underlying error.
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Write(#[from] WriteError),
 }
 
 impl FixError {
@@ -1934,7 +1929,7 @@ impl FixError {
             | Self::Agent(_)
             | Self::State(_)
             | Self::Read { .. }
-            | Self::Write { .. } => false,
+            | Self::Write(_) => false,
         }
     }
 }
@@ -1957,10 +1952,10 @@ mod tests {
         assert!(FixError::NoAccess { prompt: "fix.md" }.nothing_ran());
         assert!(FixError::Sweep(SweepError::NoAgent).nothing_ran());
         assert!(!FixError::Sweep(SweepError::Cancelled).nothing_ran());
-        let write = FixError::Write {
+        let write = FixError::Write(WriteError {
             path: PathBuf::from("/x"),
             source: io::Error::other("full"),
-        };
+        });
         assert!(!write.nothing_ran(), "it may have come after the agent ran");
     }
 
@@ -2614,7 +2609,7 @@ mod tests {
             };
             assert!(matches!(**why, FixError::ListChanged { .. }), "{err:?}");
             assert_eq!(err.to_string(), format!("nothing was run: {name}"));
-            let chain = sweep::error_chain(&err);
+            let chain = text::error_chain(&err);
             assert!(
                 chain.ends_with(
                     "changed the list while it was being confirmed; run `fix all mac` again to \
@@ -2683,7 +2678,7 @@ mod tests {
                     && matches!(**why, FixError::Malformed { .. })),
             "{err:?}"
         );
-        let chain = sweep::error_chain(&err);
+        let chain = text::error_chain(&err);
         assert!(chain.contains("VIGIL_END is reserved"), "{chain}");
 
         let mut plan = fix_all_of(&keys, &report);
@@ -3166,9 +3161,9 @@ mod tests {
         std::os::unix::fs::symlink(&secret, &log).unwrap();
         let err = log_tail(&log).unwrap_err();
         assert!(
-            sweep::error_chain(&err).contains("not a regular file"),
+            text::error_chain(&err).contains("not a regular file"),
             "{}",
-            sweep::error_chain(&err)
+            text::error_chain(&err)
         );
 
         fs::remove_file(&log).unwrap();

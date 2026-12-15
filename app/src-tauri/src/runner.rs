@@ -66,6 +66,7 @@ use vigil_core::clean_up_interrupted;
 use vigil_core::error_chain;
 use vigil_core::last_swept;
 use vigil_core::latest_plan;
+use vigil_core::plural;
 use vigil_core::review;
 use vigil_core::run_apply;
 use vigil_core::run_fix;
@@ -920,15 +921,10 @@ fn plan_notification(previous: Option<&SavedPlan>, plan: &Plan) -> Option<(Strin
 
 /// The results' title of a plan that dismissed `dismissed` findings and ran `fixes` fixes.
 fn applied_title(dismissed: usize, fixes: usize) -> String {
-    let fixes = if fixes == 1 {
-        "1 fix".to_owned()
-    } else {
-        format!("{fixes} fixes")
-    };
+    let fixes = plural(fixes, "fix");
     match dismissed {
         0 => format!("The plan: {fixes}"),
-        1 => format!("The plan: {fixes}, 1 finding dismissed"),
-        n => format!("The plan: {fixes}, {n} findings dismissed"),
+        n => format!("The plan: {fixes}, {} dismissed", plural(n, "finding")),
     }
 }
 

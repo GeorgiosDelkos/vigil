@@ -30,8 +30,8 @@ use crate::popover::FixedListed;
 use crate::popover::Listed;
 use crate::popover::PopoverView;
 use crate::popover::ReportedFix;
-use crate::popover::plural;
 use crate::popover::popover_view;
+use crate::text::plural;
 
 /// Writes the HTML report of every configured target to `<data dir>/report.html`, replacing
 /// the last one, and returns its path.
@@ -46,10 +46,6 @@ use crate::popover::popover_view;
 pub fn write_html_report(data_dir: &DataDir, config: &Config) -> Result<PathBuf, StateError> {
     let html = render(latest(data_dir, config), Timestamp::now());
     let path = data_dir.report_html_file();
-    let write_err = |source| StateError::Write {
-        path: path.clone(),
-        source,
-    };
     let dir = path
         .parent()
         .expect("the report file is inside the data directory");
@@ -58,7 +54,7 @@ pub fn write_html_report(data_dir: &DataDir, config: &Config) -> Result<PathBuf,
     locked(data_dir, |_| {
         fs::create_dir_all(dir)
             .and_then(|()| paths::replace_file(&path, &html))
-            .map_err(write_err)
+            .map_err(|e| paths::writing(&path)(e).into())
     })?;
     Ok(path)
 }

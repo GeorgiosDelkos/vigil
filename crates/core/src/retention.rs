@@ -20,6 +20,7 @@ use std::path::Path;
 
 use crate::lifecycle;
 use crate::lifecycle::StateError;
+use crate::paths;
 
 /// Removes the folders of the target whose report was just written at
 /// `<target_dir>/report.json` in sweeps older than `target_dir`'s, keeping the target's newest
@@ -44,17 +45,13 @@ pub(crate) fn remove_older(sweeps: &Path, target_dir: &Path) -> Result<(), State
         .expect("a target folder is named in UTF-8");
     let kept = lifecycle::newest_verdict(sweeps, dir_name)?
         .and_then(|(report, _)| report.parent().map(Path::to_owned));
-    let write_err = |path: &Path| {
-        let path = path.to_owned();
-        move |source| StateError::Write { path, source }
-    };
     // So a crash after a removal cannot keep the removal and lose the new report: the report
     // and its entry were synced as they were written; these sync the entries of its target
     // folder and of its sweep folder.
     for folder in [current, sweeps] {
         fs::File::open(folder)
             .and_then(|folder| folder.sync_all())
-            .map_err(write_err(folder))?;
+            .map_err(paths::writing(folder))?;
     }
     let all = lifecycle::newest_first(sweeps)?;
     // Only sweeps older than this one: a newer name can only come from a clock set back, and
@@ -68,16 +65,16 @@ pub(crate) fn remove_older(sweeps: &Path, target_dir: &Path) -> Result<(), State
         let is_folder = match fs::symlink_metadata(&target) {
             Ok(meta) => meta.is_dir(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-            Err(e) => return Err(write_err(&target)(e)),
+            Err(e) => return Err(paths::writing(&target)(e).into()),
         };
         if is_folder {
             // Does not follow symlinks inside it either: it removes the links themselves.
-            fs::remove_dir_all(&target).map_err(write_err(&target))?;
+            fs::remove_dir_all(&target).map_err(paths::writing(&target))?;
         }
         match fs::remove_dir(sweep) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
-            Err(e) => return Err(write_err(sweep)(e)),
+            Err(e) => return Err(paths::writing(sweep)(e).into()),
         }
     }
     Ok(())
@@ -88,6 +85,8 @@ mod tests {
     use super::*;
 
     use std::path::PathBuf;
+
+    use crate::paths::WriteError;
 
     /// Saves a report for `target` in sweep `sweep` under `sweeps`, with a verdict or with a
     /// failure, plus a bundle file and an agent log as a sweep leaves them.
@@ -295,7 +294,7 @@ mod tests {
         let err = remove_older(&sweeps, &new);
         set_mode(&locked, 0o755);
         assert!(
-            matches!(&err, Err(StateError::Write { path, .. }) if path.starts_with(&locked)),
+            matches!(&err, Err(StateError::Write(WriteError { path, .. })) if path.starts_with(&locked)),
             "{err:?}"
         );
 
@@ -304,7 +303,7 @@ mod tests {
         let err = remove_older(&sweeps, &new);
         set_mode(&sweeps, 0o755);
         assert!(
-            matches!(&err, Err(StateError::Write { path, .. }) if *path == locked),
+            matches!(&err, Err(StateError::Write(WriteError { path, .. })) if *path == locked),
             "{err:?}"
         );
     }

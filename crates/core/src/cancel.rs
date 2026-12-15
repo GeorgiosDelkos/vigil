@@ -38,7 +38,9 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::paths;
 use crate::paths::DataDir;
+use crate::paths::WriteError;
 use crate::spawn::spawn_locked;
 use crate::sweep::Lock;
 use crate::sweep::SweepError;
@@ -314,10 +316,7 @@ fn tree(pairs: &[(u32, u32)], root: u32) -> BTreeSet<u32> {
 /// folder; accepted, as the window is one file write.
 pub(crate) fn mark_running(sweep: &Path) -> Result<Running, SweepError> {
     let marker = sweep.join(RUNNING);
-    fs::write(&marker, "").map_err(|source| SweepError::Write {
-        path: marker.clone(),
-        source,
-    })?;
+    fs::write(&marker, "").map_err(paths::writing(&marker))?;
     Ok(Running {
         marker,
         kept: false,
@@ -404,10 +403,11 @@ fn remove_unfinished(sweep: &Path, finished: &[PathBuf]) -> Result<(), SweepErro
     if let Err(source) = fs::remove_file(&marker)
         && source.kind() != io::ErrorKind::NotFound
     {
-        return Err(SweepError::Write {
+        return Err(WriteError {
             path: marker,
             source,
-        });
+        }
+        .into());
     }
     let empty = fs::read_dir(sweep).is_ok_and(|mut entries| entries.next().is_none());
     if empty {
@@ -442,10 +442,8 @@ fn subdirs(dir: &Path) -> Result<Vec<PathBuf>, SweepError> {
 }
 
 fn remove(dir: &Path) -> Result<(), SweepError> {
-    fs::remove_dir_all(dir).map_err(|source| SweepError::Write {
-        path: dir.to_owned(),
-        source,
-    })
+    fs::remove_dir_all(dir).map_err(paths::writing(dir))?;
+    Ok(())
 }
 
 #[cfg(test)]

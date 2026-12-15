@@ -5,6 +5,10 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 
+use common::text;
+
+mod common;
+
 /// `advisories` on the data directory `data_dir` with `args`, every request to a dead proxy.
 fn advisories(data_dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_vigil"))
@@ -23,10 +27,6 @@ fn advisories(data_dir: &Path, args: &[&str]) -> Output {
         .expect("the test binary was built by cargo")
 }
 
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
 /// With every source unreachable, nothing is printed, each failure is reported, and the exit
 /// status says the output is incomplete.
 #[test]
@@ -39,7 +39,7 @@ fn reports_every_failed_source() {
         &["--package", "npm:lodash", "--product", "zlib"],
     );
 
-    let stderr = stderr(&out);
+    let stderr = text(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     assert!(stderr.contains("warning: CISA KEV catalog"), "{stderr}");
@@ -60,11 +60,11 @@ fn nvd_is_not_asked_while_a_sweep_runs() {
     lock.try_lock()
         .expect("no sweep runs in a fresh data directory");
 
-    let nvd = stderr(&advisories(tmp.path(), &["--product", "zlib"]));
+    let nvd = text(&advisories(tmp.path(), &["--product", "zlib"]).stderr);
     assert!(nvd.contains("a sweep or fix is running"), "{nvd}");
     assert!(!nvd.contains("NVD product zlib"), "{nvd}");
 
-    let osv = stderr(&advisories(tmp.path(), &["--package", "npm:lodash"]));
+    let osv = text(&advisories(tmp.path(), &["--package", "npm:lodash"]).stderr);
     assert!(!osv.contains("a sweep or fix is running"), "{osv}");
     assert!(osv.contains("warning: OSV:"), "{osv}");
     drop(lock);

@@ -56,6 +56,7 @@ use vigil_core::plain;
 use vigil_core::plan_apply;
 use vigil_core::plan_fix;
 use vigil_core::plan_fix_all;
+use vigil_core::plural;
 use vigil_core::report_markdown;
 use vigil_core::review;
 use vigil_core::run_apply;
@@ -316,16 +317,11 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Fixed { key, note } => {
             let marked = mark_fixed(&data_dir, &load_config(&data_dir)?, key, &note)?;
-            let count = marked.keys.len();
             print(&format!(
                 "marked {} on {} fixed ({}); the next sweep confirms it",
                 marked.name,
                 marked.target,
-                if count == 1 {
-                    "1 finding".to_owned()
-                } else {
-                    format!("{count} findings")
-                }
+                plural(marked.keys.len(), "finding")
             ));
         }
         Command::Fix { key, yes, all } => {
@@ -600,20 +596,6 @@ fn apply_text(plan: &Plan, apply: &ApplyPlan, skip: &BTreeSet<FindingKey>) -> St
     text
 }
 
-/// "1 fix", "3 fixes", "2 items".
-fn plural(n: usize, noun: &str) -> String {
-    let plural = if noun.ends_with('x') {
-        format!("{noun}es")
-    } else {
-        format!("{noun}s")
-    };
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {plural}")
-    }
-}
-
 /// Opens `path` with the default app for its type, as Finder would.
 fn open_in_browser(path: &Path) -> anyhow::Result<()> {
     let status = std::process::Command::new("/usr/bin/open")
@@ -832,7 +814,7 @@ fn fix(data_dir: &DataDir, config: &Config, key: FindingKey, yes: bool) -> anyho
         "{}: {}{pull_request}",
         record.outcome, record.summary
     ));
-    if record.outcome != Outcome::Fixed || record.exit_code != Some(0) {
+    if !record.succeeded() {
         print_log(&log);
         let exit = record
             .exit_code

@@ -44,6 +44,7 @@ use crate::lifecycle::FixState;
 use crate::lifecycle::Fixed;
 use crate::lifecycle::Latest;
 use crate::lifecycle::Open;
+use crate::text::plural;
 
 /// The popover's content.
 #[derive(Debug, Serialize)]
@@ -598,15 +599,6 @@ fn checked(components: usize) -> String {
     match components {
         0 => "no components listed".to_owned(),
         n => format!("{} checked", plural(n, "component")),
-    }
-}
-
-/// "1 component", "3 components".
-pub(crate) fn plural(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
     }
 }
 

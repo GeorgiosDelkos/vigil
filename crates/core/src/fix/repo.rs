@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::cancel::Cancel;
 use crate::inventory::command;
-use crate::sweep;
+use crate::text;
 
 /// The environment a repository fix's agent runs with. Every git command it runs, `gh repo
 /// clone` included, reads `GIT_CONFIG_COUNT` and its pairs as command-line configuration
@@ -515,7 +515,7 @@ impl Watch {
             return Err(format!(
                 "the default branch of {repo} changed during the fix, from {default_branch} to \
                  {}; check the repository's settings",
-                sweep::plain(&now_default)
+                text::plain(&now_default)
             ));
         }
         let now = head(gh, repo, default_branch)?;
@@ -551,7 +551,7 @@ impl Watch {
             None
         };
         match wrong {
-            Some(why) => Err(format!("the pull request {url} {}", sweep::plain(&why))),
+            Some(why) => Err(format!("the pull request {url} {}", text::plain(&why))),
             None => Ok(()),
         }
     }
@@ -593,7 +593,7 @@ fn head(gh: &str, repo: &str, branch: &str) -> Result<String, String> {
     {
         return Err(format!(
             "the default branch of {repo} has a name the app does not read: {}",
-            sweep::plain(branch)
+            text::plain(branch)
         ));
     }
     let answer = api(gh, &format!("repos/{repo}/git/ref/heads/{branch}"))?;
@@ -608,7 +608,7 @@ fn head(gh: &str, repo: &str, branch: &str) -> Result<String, String> {
 /// The JSON `gh api` answers for `path`.
 fn api(gh: &str, path: &str) -> Result<Value, String> {
     let text = command::run(gh, &["api", path], &Cancel::new())
-        .map_err(|e| sweep::error_chain(&e))?
+        .map_err(|e| text::error_chain(&e))?
         .ok_or_else(|| "gh is not installed".to_owned())?;
     serde_json::from_str(&text)
         .map_err(|e| format!("unexpected answer from GitHub for {path}: {e}"))

@@ -5,6 +5,10 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 
+use common::text;
+
+mod common;
+
 fn run(data_dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_vigil"))
         .arg("--data-dir")
@@ -13,10 +17,6 @@ fn run(data_dir: &Path, args: &[&str]) -> Output {
         .env("HOME", "/Users/me")
         .output()
         .expect("the test binary was built by cargo")
-}
-
-fn text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).expect("CLI output is UTF-8")
 }
 
 #[test]

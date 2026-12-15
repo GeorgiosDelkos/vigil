@@ -1,11 +1,15 @@
 //! End-to-end test of `inventory` with fake listing tools on `PATH`.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+
+use common::executable;
+use common::text;
+
+mod common;
 
 /// A temporary home with a `bin` folder of fake tools, the only thing on `PATH`.
 struct Sandbox {
@@ -29,9 +33,7 @@ impl Sandbox {
 
     /// Writes an executable shell script `name` into `bin`.
     fn tool(&self, name: &str, script: &str) {
-        let path = self.bin().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("the temp dir is writable");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("the script exists");
+        executable(&self.bin().join(name), &format!("#!/bin/sh\n{script}\n"));
     }
 
     /// Runs `inventory` with `config` as config.toml.
@@ -57,10 +59,6 @@ impl Sandbox {
             .output()
             .expect("the test binary was built by cargo")
     }
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[test]
