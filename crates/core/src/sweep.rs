@@ -1918,10 +1918,8 @@ pub fn error_chain(error: &(impl std::error::Error + ?Sized)) -> String {
     text
 }
 
-/// The running sweep's hold on `.lock` in the sweeps folder. The system releases it when the
-/// file closes: on drop, or when the process ends, so a crashed sweep leaves nothing stale.
-/// The file is never deleted: a sweep that deleted it could let the next one lock a new file of
-/// the same name while a third still holds the old one.
+/// The running sweep's hold on `.lock` in the sweeps folder ([`paths::open_lock`]), released on
+/// drop or when the process ends, so a crashed sweep leaves nothing stale.
 #[derive(Debug)]
 pub(crate) struct Lock {
     _file: fs::File,
@@ -1929,21 +1927,8 @@ pub(crate) struct Lock {
 
 impl Lock {
     pub(crate) fn acquire(sweeps: &Path) -> Result<Self, SweepError> {
-        let path = sweeps.join(".lock");
-        let write_err = |source| SweepError::Write {
-            path: path.clone(),
-            source,
-        };
-        fs::create_dir_all(sweeps).map_err(|source| SweepError::Write {
-            path: sweeps.to_owned(),
-            source,
-        })?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(write_err)?;
+        let (file, path) = paths::open_lock(sweeps, ".lock")
+            .map_err(|(path, source)| SweepError::Write { path, source })?;
         // A few tries, briefly apart: a process another thread is starting holds a copy of
         // every open file until it runs its program, so a lock released a moment ago can still
         // look held. A sweep that really holds it holds it for minutes.
@@ -1951,7 +1936,9 @@ impl Lock {
             match file.try_lock() {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(fs::TryLockError::WouldBlock) => thread::sleep(LOCK_RETRY),
-                Err(fs::TryLockError::Error(e)) => return Err(write_err(e)),
+                Err(fs::TryLockError::Error(source)) => {
+                    return Err(SweepError::Write { path, source });
+                }
             }
         }
         Err(SweepError::Busy { lock: path })
