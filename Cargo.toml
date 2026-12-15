@@ -98,10 +98,10 @@ format_push_string = "allow"
 missing_panics_doc = "allow"
 
 # The shipped CLI and app. Thin LTO and one codegen unit let the optimizer work across crates,
-# and strip drops the symbol tables (a panic's backtrace then shows addresses, not names), at
-# the cost of a slower release build. Measured 2026-12-15 on arm64: the CLI went from 7.6 MB to
-# 5.1 MB and the app binary from 22.8 MB to 13.6 MB.
+# at the cost of a slower release build. Stripping only the debug info keeps the symbol table,
+# so a panic's backtrace still names its functions. Measured 2026-12-15 on arm64: the CLI went
+# from 7.6 MB to 6.2 MB and the app binary from 22.8 MB to 16.8 MB.
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+strip = "debuginfo"

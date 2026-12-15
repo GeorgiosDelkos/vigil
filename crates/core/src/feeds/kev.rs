@@ -69,12 +69,13 @@ struct Cached {
 }
 
 impl Cached {
-    fn catalog(self, stale: Option<FeedError>) -> KevCatalog {
+    fn catalog(self, stale: Option<FeedError>, cache_error: Option<FeedError>) -> KevCatalog {
         KevCatalog {
             kev: Kev {
                 cves: self.cves.into_iter().collect(),
             },
             stale,
+            cache_error,
         }
     }
 }
@@ -82,11 +83,18 @@ impl Cached {
 /// Returns the catalog, from the cache while it is fresh, else asking CISA whether it changed
 /// since it was cached. When asking fails, or CISA serves a catalog that fails the checks of
 /// [`parse`], a cached catalog of any age is returned with the error as `stale`.
+///
+/// The cache only saves requests, so it never costs the catalog: a cache that cannot be read is
+/// treated as absent, and one that cannot be written leaves the catalog CISA sent returned, with
+/// the error as `cache_error` either way.
 pub(super) fn fetch(feeds: &Feeds) -> Result<KevCatalog, FeedError> {
-    let cached: Option<Cached> = feeds.cache.read(KIND, KEY)?;
+    let (cached, read_error): (Option<Cached>, _) = match feeds.cache.read(KIND, KEY) {
+        Ok(cached) => (cached, None),
+        Err(error) => (None, Some(error)),
+    };
     let now = Timestamp::now();
     let cached = match cached {
-        Some(cached) if is_fresh(cached.checked, now) => return Ok(cached.catalog(None)),
+        Some(cached) if is_fresh(cached.checked, now) => return Ok(cached.catalog(None, None)),
         cached => cached,
     };
     let url = &feeds.endpoints.kev;
@@ -117,11 +125,11 @@ pub(super) fn fetch(feeds: &Feeds) -> Result<KevCatalog, FeedError> {
                 what: "the catalog was not modified, though none was asked about",
             });
         }
-        (Err(error), Some(cached)) => return Ok(cached.catalog(Some(error))),
+        (Err(error), Some(cached)) => return Ok(cached.catalog(Some(error), None)),
         (Err(error), None) => return Err(error),
     };
-    feeds.cache.write(KIND, KEY, &current)?;
-    Ok(current.catalog(None))
+    let write_error = feeds.cache.write(KIND, KEY, &current).err();
+    Ok(current.catalog(None, write_error.or(read_error)))
 }
 
 /// Whether a catalog checked at `checked` is fresh at `now`. One checked in the future (the
@@ -412,6 +420,61 @@ mod tests {
             "a 304 to a request that named no catalog"
         );
         assert!(!tmp.path().join("kev/catalog.json").exists());
+    }
+
+    /// A folder where the cache file belongs can be neither read nor replaced.
+    #[test]
+    fn a_cache_that_cannot_be_read_or_written_never_costs_the_catalog() {
+        let answer = Arc::new(Mutex::new(served(&["CVE-2024-0001"])));
+        let server = scripted(&answer);
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("kev/catalog.json")).unwrap();
+        let feeds = feeds(&server, tmp.path());
+
+        let fetched = feeds.kev().unwrap();
+        assert!(fetched.kev.contains("CVE-2024-0001"), "CISA was asked");
+        assert!(fetched.stale.is_none());
+        assert!(
+            matches!(fetched.cache_error, Some(FeedError::Cache { .. })),
+            "{:?}",
+            fetched.cache_error
+        );
+        assert_eq!(
+            server.requests()[0].header("if-none-match"),
+            None,
+            "an unreadable cache is no cache"
+        );
+
+        feeds.kev().unwrap();
+        assert_eq!(server.requests().len(), 2, "nothing cached, so asked again");
+    }
+
+    #[test]
+    fn a_failed_write_after_a_304_still_returns_the_catalog() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let answer = Arc::new(Mutex::new(served(&["CVE-2024-0001"])));
+        let server = scripted(&answer);
+        let tmp = tempfile::tempdir().unwrap();
+        let feeds = feeds(&server, tmp.path());
+        let first = feeds.kev().unwrap();
+        assert!(first.cache_error.is_none(), "{:?}", first.cache_error);
+        age_cache(tmp.path(), SignedDuration::from_hours(5));
+
+        *answer.lock().unwrap() = (304, None, String::new());
+        let dir = tmp.path().join("kev");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = feeds.kev();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let unchanged = result.unwrap();
+        assert!(unchanged.kev.contains("CVE-2024-0001"));
+        assert!(unchanged.stale.is_none(), "CISA answered");
+        assert!(
+            matches!(unchanged.cache_error, Some(FeedError::Cache { .. })),
+            "{:?}",
+            unchanged.cache_error
+        );
     }
 
     #[test]

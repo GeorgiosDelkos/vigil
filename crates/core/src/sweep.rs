@@ -394,25 +394,7 @@ pub fn sweep(
     prompts::update(data_dir, &mut notes);
 
     let feeds = Feeds::new(data_dir, nvd_access(&mut notes));
-    let kev = match feeds.kev() {
-        Ok(catalog) => {
-            if let Some(e) = &catalog.stale {
-                notes.push(format!(
-                    "CISA KEV catalog could not be asked again, so its cached copy was used: {}",
-                    error_chain(e)
-                ));
-            }
-            Some(catalog.kev)
-        }
-        Err(e) => {
-            notes.push(format!(
-                "CISA KEV catalog, so known_exploited is unknown and crowded OS packages keep \
-                 every advisory: {}",
-                error_chain(&e)
-            ));
-            None
-        }
-    };
+    let kev = kev_catalog(&feeds, &mut notes);
     let dismissals = Dismissals::load(data_dir).unwrap_or_else(|e| {
         notes.push(format!(
             "dismissals, so dismissed findings show again: {}",
@@ -1295,6 +1277,37 @@ pub(crate) fn create_unique_dir(parent: &Path, stamp: &str) -> Result<PathBuf, S
         path: name(SAME_SECOND_LIMIT),
         source: io::ErrorKind::AlreadyExists.into(),
     })
+}
+
+/// The KEV catalog, with a note when it came from the cache, could not be cached, or could not
+/// be had at all.
+fn kev_catalog(feeds: &Feeds, notes: &mut Vec<String>) -> Option<Kev> {
+    match feeds.kev() {
+        Ok(catalog) => {
+            if let Some(e) = &catalog.stale {
+                notes.push(format!(
+                    "CISA KEV catalog: no new copy could be fetched or the one sent was refused, \
+                     so the cached copy was used: {}",
+                    error_chain(e)
+                ));
+            }
+            if let Some(e) = &catalog.cache_error {
+                notes.push(format!(
+                    "CISA KEV catalog cache, so the next sweep downloads it again: {}",
+                    error_chain(e)
+                ));
+            }
+            Some(catalog.kev)
+        }
+        Err(e) => {
+            notes.push(format!(
+                "CISA KEV catalog, so known_exploited is unknown and crowded OS packages keep \
+                 every advisory: {}",
+                error_chain(&e)
+            ));
+            None
+        }
+    }
 }
 
 /// The API key from the Keychain, or anonymous access with a note when it cannot be read. Read
@@ -2212,6 +2225,70 @@ mod tests {
             "affected": [{"package": {"ecosystem": ecosystem, "name": name}}]
         })
         .to_string()
+    }
+
+    /// Each way the KEV catalog can come back leaves its own note, or none.
+    #[test]
+    fn the_kev_catalog_notes_say_where_it_came_from() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        let entries: Vec<Value> = (0..1000)
+            .map(|n| json!({"cveID": format!("CVE-1999-{n:05}")}))
+            .collect();
+        let catalog = json!({"catalogVersion": "1", "vulnerabilities": entries}).to_string();
+        let answer = Arc::new(Mutex::new((200, catalog)));
+        let served = Arc::clone(&answer);
+        let server = TestServer::start(move |_| served.lock().unwrap().clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let feeds = |dir: &Path| {
+            Feeds::with_endpoints(
+                dir.to_owned(),
+                NvdAccess::Anonymous,
+                Endpoints {
+                    osv: String::new(),
+                    nvd: String::new(),
+                    kev: server.url.clone(),
+                },
+            )
+        };
+        let notes_of = |feeds: &Feeds| {
+            let mut notes = Vec::new();
+            let kev = kev_catalog(feeds, &mut notes);
+            (kev.is_some(), notes)
+        };
+
+        let fresh = feeds(tmp.path());
+        assert_eq!(notes_of(&fresh), (true, vec![]), "downloaded and cached");
+
+        let blocked = tmp.path().join("blocked");
+        fs::create_dir_all(blocked.join("kev/catalog.json")).unwrap();
+        let (found, notes) = notes_of(&feeds(&blocked));
+        assert!(found);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("CISA KEV catalog cache, so"),
+            "{notes:?}"
+        );
+
+        // A year-old cache, and CISA down.
+        let path = tmp.path().join("kev/catalog.json");
+        let mut cached: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        cached["checked"] = json!("2025-01-01T00:00:00Z");
+        fs::write(&path, cached.to_string()).unwrap();
+        *answer.lock().unwrap() = (503, "down".to_owned());
+        let (found, notes) = notes_of(&fresh);
+        assert!(found, "the cache stands in");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("so the cached copy was used"),
+            "{notes:?}"
+        );
+
+        let (found, notes) = notes_of(&feeds(&tmp.path().join("empty")));
+        assert!(!found, "nothing cached");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("known_exploited is unknown"), "{notes:?}");
     }
 
     #[test]

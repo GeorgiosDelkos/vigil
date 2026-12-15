@@ -1579,7 +1579,8 @@ not an OSV ecosystem, so formulae go through NVD.
   served or confirmed it, no request is sent; after that the request carries `If-None-Match`
   and `If-Modified-Since`, and a 304 keeps the cache. When CISA cannot be asked or its catalog
   is refused, the cache of any age stands in and the report notes it; with nothing cached the
-  catalog is `unchecked`.
+  catalog is `unchecked`. The cache only saves requests: one that cannot be read counts as
+  absent, and one that cannot be written is a note, never a lost catalog.
 - OSV records and GitHub workflow files are downloaded six at a time (scoped threads, no async
   runtime); results are taken in id or listing order, so reports do not depend on which
   download finished first.

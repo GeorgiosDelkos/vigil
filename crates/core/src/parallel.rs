@@ -2,6 +2,7 @@
 //! process: no async runtime, and results in input order so reports stay deterministic.
 
 use std::panic;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -11,28 +12,33 @@ use std::thread;
 /// for no more than 100 concurrent requests.
 pub(crate) const DOWNLOADS: usize = 6;
 
-/// Returns `f` of each item, in `items` order, running at most `workers` calls at once.
+/// Returns `f` of each item, in `items` order, running at most `workers` calls at once (at
+/// least one).
 ///
-/// A panic in `f` is raised again here once every worker has stopped.
+/// A panic in `f` stops the other workers from starting another item and is raised again here
+/// once every worker has stopped.
 pub(crate) fn map<T: Sync, R: Send>(
     items: &[T],
     workers: usize,
     f: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
     let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
     let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
     thread::scope(|scope| {
-        let workers: Vec<_> = (0..workers.min(items.len()))
+        let workers: Vec<_> = (0..workers.max(1).min(items.len()))
             .map(|_| {
                 scope.spawn(|| {
+                    let _stop_on_panic = StopOnPanic(&stop);
                     let mut done = Vec::new();
-                    loop {
+                    while !stop.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(item) = items.get(i) else {
-                            return done;
+                            break;
                         };
                         done.push((i, f(item)));
                     }
+                    done
                 })
             })
             .collect();
@@ -46,6 +52,17 @@ pub(crate) fn map<T: Sync, R: Send>(
         .into_iter()
         .map(|r| r.expect("each index is claimed by exactly one worker, which returns it"))
         .collect()
+}
+
+/// Sets the flag when dropped during a panic, so the other workers stop taking items.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +100,27 @@ mod tests {
         );
         assert_eq!(map(&[1, 2], 8, |n| n + 1), [2, 3]);
         assert_eq!(map(&[1, 2, 3], 1, |n| n * 10), [10, 20, 30]);
+    }
+
+    #[test]
+    fn zero_workers_means_one() {
+        assert_eq!(map(&[1, 2, 3], 0, |n| n * 10), [10, 20, 30]);
+    }
+
+    #[test]
+    fn a_panic_stops_the_other_workers_taking_items() {
+        let started = AtomicUsize::new(0);
+        let items: Vec<u32> = (0..100).collect();
+        let result = panic::catch_unwind(|| {
+            map(&items, 2, |&n| {
+                started.fetch_add(1, Ordering::Relaxed);
+                assert!(n != 0, "boom");
+                thread::sleep(Duration::from_millis(20));
+            })
+        });
+        assert!(result.is_err());
+        let started = started.load(Ordering::Relaxed);
+        assert!(started < 10, "{started} items started after the panic");
     }
 
     #[test]

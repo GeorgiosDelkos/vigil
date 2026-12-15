@@ -192,10 +192,12 @@ impl Feeds {
     /// holds an id that is not a CVE. When CISA cannot be asked or its catalog is refused, the
     /// cached catalog, of any age, is returned with the reason in [`KevCatalog::stale`].
     ///
+    /// A cache that cannot be read is treated as absent, and one that cannot be written does not
+    /// fail the fetch; either is reported in [`KevCatalog::cache_error`].
+    ///
     /// # Errors
     ///
-    /// Fails when CISA cannot be asked or its catalog is refused and nothing is cached, and on a
-    /// cache read or write error.
+    /// Fails when CISA cannot be asked or its catalog is refused and nothing is cached.
     pub fn kev(&self) -> Result<KevCatalog, FeedError> {
         kev::fetch(self)
     }
@@ -242,6 +244,9 @@ pub struct KevCatalog {
     /// Why CISA could not be asked, or its catalog was refused, when `kev` is the catalog cached
     /// by an earlier fetch.
     pub stale: Option<FeedError>,
+    /// Why the catalog cache could not be read or written. The catalog is current all the
+    /// same; the next sweep just asks CISA again.
+    pub cache_error: Option<FeedError>,
 }
 
 /// One OSV lookup: a package, and the installed version for packages whose ecosystem is

@@ -984,7 +984,17 @@ fn advisories(
     let kev = match feeds.kev() {
         Ok(catalog) => {
             if let Some(e) = &catalog.stale {
-                stale("CISA KEV catalog", e);
+                warn(&format!(
+                    "CISA KEV catalog: cached copy, as fetching failed or the catalog sent was \
+                     refused: {}",
+                    error_chain(e)
+                ));
+            }
+            if let Some(e) = &catalog.cache_error {
+                warn(&format!(
+                    "CISA KEV catalog cache, so it is downloaded again next time: {}",
+                    error_chain(e)
+                ));
             }
             Some(catalog.kev)
         }
