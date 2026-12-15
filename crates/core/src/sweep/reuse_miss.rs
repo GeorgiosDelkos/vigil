@@ -438,6 +438,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_grew_after_it_was_listed_reads_longer_than_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.json"), "abcd").unwrap();
+        let lengths = Lengths::from([(PathBuf::from("a.json"), 3)]);
+        assert_eq!(
+            read(tmp.path(), &lengths, Path::new("a.json")).unwrap(),
+            b"abcd",
+            "one byte past the listed length shows the file changed"
+        );
+        assert!(read(tmp.path(), &lengths, Path::new("b.json")).is_none());
+    }
+
+    #[test]
     fn groups_are_compared_by_identity_not_position() {
         let tmp = tempfile::tempdir().unwrap();
         let (last, new) = (tmp.path().join("last"), tmp.path().join("new"));
