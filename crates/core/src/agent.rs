@@ -466,15 +466,18 @@ impl AgentKind {
     /// no sandbox. Only for a fix the user confirmed (spec, "Fix flow"). The flags were checked
     /// on 2026-11-06 in each CLI's `--help` (codex, not installed here, in its CLI reference).
     /// It inherits this process's environment, which a fix may need (a cloud CLI's token).
+    ///
+    /// It loads none of what a fix does not need and every turn would pay for (see
+    /// [`claude_fix_args`], [`GROK_COMPAT_OFF`]): the user's MCP servers, connectors, skills
+    /// and instruction files. The user's settings still load, as their deny rules, sandbox and
+    /// hooks guard a full-access run; codex keeps its `config.toml` and command rules, and
+    /// gemini and opencode keep their extensions and plugins, for the same reason.
     pub(crate) fn fix_command(self, located: &Located, dir: &Path, prompt: &str) -> Command {
         let mut command = Command::new(&located.binary);
         set_up(&mut command, located, dir);
         self.start_args(&mut command, located);
         match self {
-            Self::Claude => {
-                command.args(["-p", prompt, "--permission-mode", "bypassPermissions"]);
-                command.args(CLAUDE_JSON);
-            }
+            Self::Claude => claude_fix_args(&mut command, prompt),
             Self::Grok => {
                 command.args([
                     "-p",
@@ -484,11 +487,17 @@ impl AgentKind {
                     "--cwd",
                 ]);
                 command.arg(dir);
+                command.env("GROK_MEMORY", "0");
+                for name in GROK_COMPAT_OFF {
+                    command.env(name, "false");
+                }
             }
             Self::Codex => {
                 command.args([
                     "--dangerously-bypass-approvals-and-sandbox",
                     "--skip-git-repo-check",
+                    "--disable",
+                    "apps",
                 ]);
                 command.arg("-C").arg(dir).arg(prompt);
             }
@@ -643,6 +652,36 @@ fn set_up(command: &mut Command, located: &Located, dir: &Path) {
 /// Claude Code's output as one JSON result with the tokens and cost, which `usage` reads.
 const CLAUDE_JSON: [&str; 2] = ["--output-format", "json"];
 
+/// Claude Code for a fix: full access, without the user's MCP servers
+/// (`--strict-mcp-config` with no `--mcp-config`), the claude.ai connectors
+/// (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), skills and commands (`--disable-slash-commands`) or
+/// any `CLAUDE.md` and auto memory (`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`). The variables are from
+/// Claude Code's environment variable reference and the flags from `claude --help` (2.1.347),
+/// checked 2026-12-15, when they took a trivial run from 31.4k to 26.9k input tokens.
+/// `--setting-sources ""`, which sweeps pass, is left out: it would also drop the user's deny
+/// rules, sandbox and hooks, which still hold under `bypassPermissions`.
+fn claude_fix_args(command: &mut Command, prompt: &str) {
+    command.args(["-p", prompt, "--permission-mode", "bypassPermissions"]);
+    command.args(CLAUDE_JSON);
+    command.args(["--strict-mcp-config", "--disable-slash-commands"]);
+    command.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+    command.env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+}
+
+/// Grok's switches that stop it loading Claude Code's and Cursor's agents, MCP servers, rules
+/// and skills (`26-config-reference.md`, `compat`). A sweep also turns their hooks off; a fix
+/// keeps them, as a hook can guard a full-access run.
+const GROK_COMPAT_OFF: [&str; 8] = [
+    "GROK_CLAUDE_AGENTS_ENABLED",
+    "GROK_CLAUDE_MCPS_ENABLED",
+    "GROK_CLAUDE_RULES_ENABLED",
+    "GROK_CLAUDE_SKILLS_ENABLED",
+    "GROK_CURSOR_AGENTS_ENABLED",
+    "GROK_CURSOR_MCPS_ENABLED",
+    "GROK_CURSOR_RULES_ENABLED",
+    "GROK_CURSOR_SKILLS_ENABLED",
+];
+
 /// Claude Code: reads anywhere but [`CREDENTIAL_PATHS`], writes only `findings.json`, and has no
 /// other tool. `--setting-sources ""` loads none of the user's, project or local settings, so
 /// their allow rules, hooks and plugins do not apply; `--tools` leaves only the file tools (no
@@ -692,18 +731,10 @@ fn grok_sweep_args(command: &mut Command, bundle: &Path, prompt: &str, output: &
     // rules, which the Claude Code sweep does not load either (`26-config-reference.md`,
     // `compat`).
     command.env("GROK_MEMORY", "0");
-    for name in [
-        "GROK_CLAUDE_AGENTS_ENABLED",
-        "GROK_CLAUDE_HOOKS_ENABLED",
-        "GROK_CLAUDE_MCPS_ENABLED",
-        "GROK_CLAUDE_RULES_ENABLED",
-        "GROK_CLAUDE_SKILLS_ENABLED",
-        "GROK_CURSOR_AGENTS_ENABLED",
-        "GROK_CURSOR_HOOKS_ENABLED",
-        "GROK_CURSOR_MCPS_ENABLED",
-        "GROK_CURSOR_RULES_ENABLED",
-        "GROK_CURSOR_SKILLS_ENABLED",
-    ] {
+    for name in GROK_COMPAT_OFF
+        .into_iter()
+        .chain(["GROK_CLAUDE_HOOKS_ENABLED", "GROK_CURSOR_HOOKS_ENABLED"])
+    {
         command.env(name, "false");
     }
 }
@@ -1027,6 +1058,8 @@ mod tests {
                     "bypassPermissions",
                     "--output-format",
                     "json",
+                    "--strict-mcp-config",
+                    "--disable-slash-commands",
                 ],
             ),
             (
@@ -1046,6 +1079,8 @@ mod tests {
                     "exec",
                     "--dangerously-bypass-approvals-and-sandbox",
                     "--skip-git-repo-check",
+                    "--disable",
+                    "apps",
                     "-C",
                     "/f",
                     "P",
@@ -1068,8 +1103,14 @@ mod tests {
                 .get_envs()
                 .any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT");
             assert!(!config, "{kind}: no sweep permissions on a fix");
-            // A fix keeps the inherited environment, apart from Homebrew's and `PATH`.
-            assert_eq!(command.get_envs().count(), 3, "{kind}");
+            // A fix keeps the inherited environment, apart from Homebrew's, `PATH` and the
+            // switches that leave out what a fix does not need.
+            let lean = match kind {
+                AgentKind::Claude => 2,
+                AgentKind::Grok => 1 + GROK_COMPAT_OFF.len(),
+                AgentKind::Codex | AgentKind::Gemini | AgentKind::Opencode => 0,
+            };
+            assert_eq!(command.get_envs().count(), 3 + lean, "{kind}");
             assert_eq!(var(&command, "PATH"), Var::Set(OsStr::new("/usr/bin:/bin")));
             assert_eq!(
                 var(&command, "HOMEBREW_FORBID_PACKAGES_FROM_PATHS"),
@@ -1079,6 +1120,32 @@ mod tests {
                 var(&command, "HOMEBREW_INTERNAL_ALLOW_PACKAGES_FROM_PATHS"),
                 Var::Removed
             );
+        }
+    }
+
+    /// A fix leaves out the user's MCP servers, connectors, skills and instruction files, but
+    /// keeps their settings and hooks, which guard a full-access run.
+    #[test]
+    fn fixes_load_no_mcp_servers_or_instruction_files() {
+        let at = Located::at(Path::new("/bin/x"));
+        let claude = AgentKind::Claude.fix_command(&at, Path::new("/f"), "P");
+        assert_eq!(
+            var(&claude, "CLAUDE_CODE_DISABLE_CLAUDE_MDS"),
+            Var::Set(OsStr::new("1"))
+        );
+        assert_eq!(
+            var(&claude, "ENABLE_CLAUDEAI_MCP_SERVERS"),
+            Var::Set(OsStr::new("false"))
+        );
+        let args = words(&claude);
+        assert!(!args.iter().any(|a| a == "--setting-sources"), "{args:?}");
+        let grok = AgentKind::Grok.fix_command(&at, Path::new("/f"), "P");
+        assert_eq!(var(&grok, "GROK_MEMORY"), Var::Set(OsStr::new("0")));
+        for name in GROK_COMPAT_OFF {
+            assert_eq!(var(&grok, name), Var::Set(OsStr::new("false")), "{name}");
+        }
+        for name in ["GROK_CLAUDE_HOOKS_ENABLED", "GROK_CURSOR_HOOKS_ENABLED"] {
+            assert_eq!(var(&grok, name), Var::Inherited, "{name}: hooks stay");
         }
     }
 
@@ -1211,7 +1278,10 @@ mod tests {
         }
         let grok = AgentKind::Grok.sweep_command(&at, bundle, "P").unwrap();
         assert_eq!(var(&grok, "GROK_MEMORY"), Var::Set(OsStr::new("0")));
-        for name in ["GROK_CLAUDE_HOOKS_ENABLED", "GROK_CURSOR_MCPS_ENABLED"] {
+        for name in GROK_COMPAT_OFF
+            .into_iter()
+            .chain(["GROK_CLAUDE_HOOKS_ENABLED", "GROK_CURSOR_HOOKS_ENABLED"])
+        {
             assert_eq!(var(&grok, name), Var::Set(OsStr::new("false")), "{name}");
         }
     }
