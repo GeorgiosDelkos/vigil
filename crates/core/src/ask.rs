@@ -29,9 +29,6 @@ pub(crate) struct AnswerFile {
     /// The most characters of each problem a retry prompt lists: a problem can quote the
     /// agent's text.
     pub(crate) problem_chars: usize,
-    /// Whether a retry prompt says that a file that could not be read was missing or set aside,
-    /// rather than that it was rejected.
-    pub(crate) says_unread: bool,
 }
 
 /// Where and as what the agent runs.
@@ -116,17 +113,15 @@ impl AnswerFile {
     }
 
     /// What happened to the first attempt's file, for the retry prompt: rejected, or, when
-    /// `findings::read` refused it with `unread` and [`Self::says_unread`], missing or set aside
-    /// (a link, a FIFO, a file too large).
+    /// `findings::read` refused it with `unread`, missing or set aside (a link, a FIFO, a file
+    /// too large).
     pub(crate) fn previous(&self, unread: Option<&io::Error>) -> String {
         match unread {
-            Some(e) if self.says_unread && e.kind() == io::ErrorKind::NotFound => {
-                "is missing".to_owned()
-            }
-            Some(_) if self.says_unread => {
+            Some(e) if e.kind() == io::ErrorKind::NotFound => "is missing".to_owned(),
+            Some(_) => {
                 format!("could not be read and was moved to {}", self.rejected)
             }
-            _ => format!("was rejected and moved to {}", self.rejected),
+            None => format!("was rejected and moved to {}", self.rejected),
         }
     }
 

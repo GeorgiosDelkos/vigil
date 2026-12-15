@@ -1179,7 +1179,6 @@ const FINDINGS: AnswerFile = AnswerFile {
     rejected: "findings.rejected.json",
     problems: RETRY_PROBLEMS,
     problem_chars: RETRY_PROBLEM_CHARS,
-    says_unread: true,
 };
 
 /// The key of each finding, given as its primary advisory and component: the target, the

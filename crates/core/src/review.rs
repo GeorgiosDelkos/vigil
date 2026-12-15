@@ -77,7 +77,6 @@ const DECISIONS_FILE: AnswerFile = AnswerFile {
     rejected: "decisions.rejected.json",
     problems: 20,
     problem_chars: 300,
-    says_unread: false,
 };
 
 /// What to do with an item.
@@ -1125,8 +1124,8 @@ mod tests {
         assert!(
             DECISIONS_FILE
                 .retry_prompt(Some(&missing), &[])
-                .contains("Your decisions.json was rejected and moved to decisions.rejected.json;"),
-            "a review's retry calls a missing file rejected"
+                .contains("Your decisions.json is missing;"),
+            "a review's retry says a file was missing, as a sweep's does"
         );
     }
 }
