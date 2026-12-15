@@ -468,6 +468,7 @@ impl Runner {
         Ok(ready)
     }
 
+    #[cfg(test)]
     fn set(&self, status: Status) {
         self.lock().status = status;
     }
@@ -477,6 +478,39 @@ impl Runner {
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Claims the runner as `status` and runs `job` on its own thread with the run's cancel
+/// request; the popover is told once it is claimed. When `job` returns, or panics and leaves
+/// `panicked` instead, `end` sets the status it ended in, under the lock, and the popover is
+/// told again. A panic must still end there: the status would otherwise stay running for good,
+/// and every later start would be refused. `end` returns whether a review of what is open
+/// follows, which only a scheduled sweep asks for.
+///
+/// # Errors
+///
+/// Fails when the runner cannot be claimed ([`Runner::claim`]).
+fn spawn_job<T: Send + 'static>(
+    app: &AppHandle,
+    status: Status,
+    job: impl FnOnce(&AppHandle, &Cancel) -> T + Send + 'static,
+    panicked: T,
+    end: impl FnOnce(&mut Shared, T) -> bool + Send + 'static,
+) -> Result<(), &'static str> {
+    let cancel = app.state::<Runner>().claim(status)?;
+    changed(app);
+    let app = app.clone();
+    thread::spawn(move || {
+        let done = panic::catch_unwind(AssertUnwindSafe(|| job(&app, &cancel))).unwrap_or(panicked);
+        let review = end(&mut app.state::<Runner>().lock(), done);
+        changed(&app);
+        if review {
+            // Refused only when something started meanwhile; the next scheduled sweep tries
+            // again.
+            start_review(&app).ok();
+        }
+    });
+    Ok(())
 }
 
 /// Starts a sweep of every target on its own thread.
@@ -504,28 +538,25 @@ fn start_sweep(
         Some(targets) => targets.clone(),
         None => config.as_ref().map(target_names).unwrap_or_default(),
     };
-    let cancel = runner.claim(sweeping(pending, Timestamp::now()))?;
-    changed(app);
-    let app = app.clone();
-    thread::spawn(move || {
-        // A panic in the sweep would otherwise leave the status at sweeping for good, and
-        // every later start would be refused.
-        let status = panic::catch_unwind(AssertUnwindSafe(|| {
-            run(&app, config, only.as_deref(), &cancel)
-        }))
-        .unwrap_or_else(|_| Status::Failed {
-            error: "Last sweep: the sweep stopped unexpectedly".to_owned(),
-        });
-        let review = then_review && matches!(status, Status::Idle) && !cancel.is_cancelled();
-        app.state::<Runner>().set(status);
-        changed(&app);
-        if review {
-            // Refused only when something started meanwhile; the next scheduled sweep tries
-            // again.
-            start_review(&app).ok();
-        }
-    });
-    Ok(())
+    spawn_job(
+        app,
+        sweeping(pending, Timestamp::now()),
+        move |app, cancel| {
+            let status = run(app, config, only.as_deref(), cancel);
+            let review = then_review && matches!(status, Status::Idle) && !cancel.is_cancelled();
+            (status, review)
+        },
+        (
+            Status::Failed {
+                error: "Last sweep: the sweep stopped unexpectedly".to_owned(),
+            },
+            false,
+        ),
+        |shared, (status, review)| {
+            shared.status = status;
+            review
+        },
+    )
 }
 
 /// Starts a review of every open item on its own thread (`vigil_core::review`). It reads only,
@@ -539,18 +570,17 @@ pub(crate) fn start_review(app: &AppHandle) -> Result<(), &'static str> {
     let runner = app.state::<Runner>();
     let config = runner.config();
     let expected = vigil_core::expected_review_duration(runner.data_dir());
-    let cancel = runner.claim(reviewing(Timestamp::now(), expected))?;
-    changed(app);
-    let app = app.clone();
-    thread::spawn(move || {
-        let status = panic::catch_unwind(AssertUnwindSafe(|| {
+    spawn_job(
+        app,
+        reviewing(Timestamp::now(), expected),
+        move |app, cancel| {
             let runner = app.state::<Runner>();
             let config = config?;
             let mut progress = |p: ReviewProgress| {
                 advance_review(&mut runner.lock().status, p);
-                changed(&app);
+                changed(app);
             };
-            match review(runner.data_dir(), &config, &mut progress, &cancel) {
+            match review(runner.data_dir(), &config, &mut progress, cancel) {
                 Ok(Some(plan)) => {
                     let fix = plan.with(Decision::Fix).count();
                     let dismiss = plan.with(Decision::Dismiss).count();
@@ -569,15 +599,15 @@ pub(crate) fn start_review(app: &AppHandle) -> Result<(), &'static str> {
                 Ok(None) | Err(ReviewError::Cancelled) => Ok(Status::Idle),
                 Err(e) => Err(error_chain(&e)),
             }
-        }))
-        .unwrap_or_else(|_| Err("the review stopped unexpectedly".to_owned()));
-        let status = status.unwrap_or_else(|error| Status::Failed {
-            error: format!("Last review: {error}"),
-        });
-        app.state::<Runner>().set(status);
-        changed(&app);
-    });
-    Ok(())
+        },
+        Err("the review stopped unexpectedly".to_owned()),
+        |shared, done| {
+            shared.status = done.unwrap_or_else(|error| Status::Failed {
+                error: format!("Last review: {error}"),
+            });
+            false
+        },
+    )
 }
 
 /// The status of a review that starts at `now` and is `expected` to take that long.
@@ -787,33 +817,27 @@ pub(crate) fn start_fix(app: &AppHandle, preview: u64) -> Result<(), String> {
     let plan = runner.lock().previews.take(preview)?;
     match plan {
         Previewed::One(plan) => {
-            let cancel = runner.claim(fixing(
+            let status = fixing(
                 plan.fix().summary.clone(),
                 target_label(plan.target()),
                 FixProgress::labels(plan.agent()),
-            ))?;
-            changed(app);
-            fix_thread(app, move |data_dir, progress| {
-                let (record, log) = run_fix(data_dir, &plan, Confirmed::Asked, progress, &cancel)
+            );
+            spawn_fix(app, status, move |data_dir, progress, cancel| {
+                let (record, log) = run_fix(data_dir, &plan, Confirmed::Asked, progress, cancel)
                     .map_err(|e| error_chain(&e))?;
                 Ok(FixRun::single(record, log))
-            });
+            })?;
         }
         Previewed::All(plan) => {
             // One agent at a time (the owner's rule, 2026-11-11): claimed like any fix, so
             // Sweep now, the schedule, Fix and another Fix all are refused until it ends.
-            let cancel = runner.claim(fixing(
-                plan.title(),
-                target_label(plan.target()),
-                plan.labels(),
-            ))?;
-            changed(app);
-            fix_thread(app, move |data_dir, progress| {
+            let status = fixing(plan.title(), target_label(plan.target()), plan.labels());
+            spawn_fix(app, status, move |data_dir, progress, cancel| {
                 let (records, log) =
-                    run_fix_all(data_dir, &plan, Confirmed::Asked, progress, &cancel)
+                    run_fix_all(data_dir, &plan, Confirmed::Asked, progress, cancel)
                         .map_err(|e| error_chain(&e))?;
                 Ok(FixRun::all(&plan, records, log))
-            });
+            })?;
         }
         Previewed::Apply(plan) => start_apply(app, plan)?,
     }
@@ -825,44 +849,39 @@ pub(crate) fn start_fix(app: &AppHandle, preview: u64) -> Result<(), String> {
 /// them sweeps the targets it fixed ([`close_fix`]). A plan that only dismissed goes back to
 /// idle, its items gone from the lists.
 fn start_apply(app: &AppHandle, plan: ApplyPlan) -> Result<(), &'static str> {
-    let runner = app.state::<Runner>();
     let now = Timestamp::now();
-    let cancel = runner.claim(Status::Applying {
+    let status = Status::Applying {
         labels: plan.labels(),
         at: 0,
         activity: None,
         started: now,
         step_started: now,
-    })?;
-    changed(app);
-    let app = app.clone();
-    thread::spawn(move || {
+    };
+    let fixes = plan.fixes();
+    let job = move |app: &AppHandle, cancel: &Cancel| {
         let runner = app.state::<Runner>();
-        let done = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut progress = |p: ApplyProgress| {
-                advance_apply(&mut runner.lock().status, &plan, &p);
-                changed(&app);
-            };
-            run_apply(
-                runner.data_dir(),
-                &plan,
-                Confirmed::Asked,
-                &mut progress,
-                &cancel,
-            )
-        }))
-        .unwrap_or_else(|_| {
-            Err(ApplyError::Stale {
-                why: "applying stopped unexpectedly".to_owned(),
-            })
-        });
-        let mut shared = runner.lock();
+        let mut progress = |p: ApplyProgress| {
+            advance_apply(&mut runner.lock().status, &plan, &p);
+            changed(app);
+        };
+        run_apply(
+            runner.data_dir(),
+            &plan,
+            Confirmed::Asked,
+            &mut progress,
+            cancel,
+        )
+    };
+    let panicked = Err(ApplyError::Stale {
+        why: "applying stopped unexpectedly".to_owned(),
+    });
+    spawn_job(app, status, job, panicked, move |shared, done| {
         shared.status = match done {
             Ok((applied, Some(run))) => {
                 shared.follow_up = applied.runs.iter().map(|r| r.target.clone()).collect();
                 shared.follow_up.dedup();
                 Status::Fixed {
-                    title: applied_title(applied.dismissed.len(), plan.fixes()),
+                    title: applied_title(applied.dismissed.len(), fixes),
                     place: places(
                         &applied
                             .runs
@@ -879,10 +898,8 @@ fn start_apply(app: &AppHandle, plan: ApplyPlan) -> Result<(), &'static str> {
                 error: format!("Last plan: {}", error_chain(&e)),
             },
         };
-        drop(shared);
-        changed(&app);
-    });
-    Ok(())
+        false
+    })
 }
 
 /// The results' title of a plan that dismissed `dismissed` findings and ran `fixes` fixes.
@@ -956,31 +973,32 @@ fn advance_fix(status: &mut Status, progress: FixProgress) {
     }
 }
 
-/// Runs a claimed fix or Fix all on its own thread with `run`, which reports its progress and
-/// returns how each item ended. Its results then show as [`Status::Fixed`]; a run that ends
-/// without them leaves [`Status::Failed`] with why.
-fn fix_thread<F>(app: &AppHandle, run: F)
+/// Claims the runner for a fix or Fix all as `status` and runs it on its own thread with `run`,
+/// which reports its progress and returns how each item ended. Its results then show as
+/// [`Status::Fixed`]; a run that ends without them leaves [`Status::Failed`] with why.
+fn spawn_fix<F>(app: &AppHandle, status: Status, run: F) -> Result<(), &'static str>
 where
-    F: FnOnce(&DataDir, &mut dyn FnMut(FixProgress)) -> Result<FixRun, String> + Send + 'static,
+    F: FnOnce(&DataDir, &mut dyn FnMut(FixProgress), &Cancel) -> Result<FixRun, String>
+        + Send
+        + 'static,
 {
-    let app = app.clone();
-    thread::spawn(move || {
-        let done = panic::catch_unwind(AssertUnwindSafe(|| {
+    spawn_job(
+        app,
+        status,
+        move |app, cancel| {
             let runner = app.state::<Runner>();
             let mut progress = |p: FixProgress| {
                 advance_fix(&mut runner.lock().status, p);
-                changed(&app);
+                changed(app);
             };
-            run(runner.data_dir(), &mut progress)
-        }))
-        .unwrap_or_else(|_| Err("the fix stopped unexpectedly".to_owned()));
-        let runner = app.state::<Runner>();
-        {
-            let mut shared = runner.lock();
+            run(runner.data_dir(), &mut progress, cancel)
+        },
+        Err("the fix stopped unexpectedly".to_owned()),
+        |shared, done| {
             shared.status = finished(&shared.status, done);
-        }
-        changed(&app);
-    });
+            false
+        },
+    )
 }
 
 /// The status a fix leaves when it ends with `done`: its results, under the title and place
