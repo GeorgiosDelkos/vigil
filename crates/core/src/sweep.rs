@@ -25,6 +25,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::age::MAX_REUSE_AGE;
+use crate::age::within;
 use crate::agent::AgentError;
 use crate::agent::AgentKind;
 use crate::agent::GEMINI_POLICY;
@@ -845,13 +847,15 @@ impl Shared<'_> {
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> (Result<Verdict, String>, Option<String>) {
         let dir = sweep_dir.join(dir_name);
-        let (judged, reused) = match self.reuse(&dir, dir_name, known) {
-            Some((verdict, judged_in)) => (Ok(verdict), Some(judged_in)),
-            None => (self.judge(&dir, target, known, progress), None),
-        };
         let this_sweep = sweep_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
+        let now = this_sweep.as_deref().and_then(lifecycle::folder_time);
+        let reusable = now.and_then(|now| self.reuse(&dir, dir_name, known, now));
+        let (judged, reused) = match reusable {
+            Some((verdict, judged_in)) => (Ok(verdict), Some(judged_in)),
+            None => (self.judge(&dir, target, known, progress), None),
+        };
         if judged.is_ok()
             && let Some(sweep) = reused.clone().or(this_sweep)
         {
@@ -874,17 +878,28 @@ impl Shared<'_> {
     }
 
     /// The verdict of the target's last sweep with one, and the sweep folder where the agent
-    /// gave it, when that bundle is this one byte for byte and the same agent and model judged
-    /// it: the agent would read exactly what it read then. `None` whenever anything differs or
-    /// cannot be read, and then the agent runs. The verdict is validated again, as an agent's
+    /// gave it, when that bundle is this one byte for byte, the same agent and model judged
+    /// it, and the agent gave it within [`MAX_REUSE_AGE`] of `now`, this sweep's start: the
+    /// agent would read exactly what it read then. `None` whenever anything differs, is too old
+    /// or cannot be read, and then the agent runs. The verdict is validated again, as an agent's
     /// would be, and written into this bundle, so the next unchanged sweep finds it here.
-    fn reuse(&self, dir: &Path, dir_name: &str, known: &Known) -> Option<(Verdict, String)> {
+    fn reuse(
+        &self,
+        dir: &Path,
+        dir_name: &str,
+        known: &Known,
+        now: Timestamp,
+    ) -> Option<(Verdict, String)> {
         let sweeps = self.data_dir.sweeps_dir();
         let (report, _) = lifecycle::newest_verdict(&sweeps, dir_name).ok()??;
         let last = report.parent()?;
         let judged_by: JudgedBy =
             serde_json::from_slice(&paths::read_capped(&last.join(JUDGED_BY), 4096).ok()?).ok()?;
+        // The sweep where the agent gave the verdict is carried through every reuse, so this is
+        // the age of the agent's judgement, not of the last copy.
+        let judged = lifecycle::folder_time(&judged_by.sweep)?;
         if judged_by != self.judged_by(judged_by.sweep.clone())
+            || !within(judged, now, MAX_REUSE_AGE)
             || !same_bundle(&last.join("bundle"), &dir.join("bundle"))
         {
             return None;
@@ -1116,6 +1131,7 @@ struct JudgedBy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
     /// The sweep folder where the agent gave the verdict, carried by every sweep that reuses it.
+    /// Its name, the sweep's start, dates the verdict for [`MAX_REUSE_AGE`].
     sweep: String,
 }
 
@@ -2308,11 +2324,15 @@ mod tests {
             "{notes:?}"
         );
 
-        // A year-old cache, and CISA down.
+        // A six-day-old cache, and CISA down.
         let path = tmp.path().join("kev/catalog.json");
-        let mut cached: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        cached["checked"] = json!("2025-01-01T00:00:00Z");
-        fs::write(&path, cached.to_string()).unwrap();
+        let age = |checked: Timestamp| {
+            let mut cached: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            cached["checked"] = json!(checked.to_string());
+            fs::write(&path, cached.to_string()).unwrap();
+        };
+        age(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 6));
         *answer.lock().unwrap() = (503, "down".to_owned());
         let (found, notes) = notes_of(&fresh);
         assert!(found, "the cache stands in");
@@ -2321,6 +2341,21 @@ mod tests {
             notes[0].contains("so the cached copy was used"),
             "{notes:?}"
         );
+
+        // A year-old one does not: the catalog is not checked.
+        age("2025-01-01T00:00:00Z".parse().unwrap());
+        let (found, notes) = notes_of(&fresh);
+        assert!(!found, "too old to stand in");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "CISA KEV catalog, so known_exploited is unknown and crowded OS packages keep \
+                 every advisory: the cached copy from 2025-01-01 is more than a week old and was \
+                 not used: "
+            ),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains("503"), "the CISA error too: {notes:?}");
 
         let (found, notes) = notes_of(&feeds(&tmp.path().join("empty")));
         assert!(!found, "nothing cached");
@@ -3379,6 +3414,108 @@ mod tests {
             again[0].carried_from, previous.started,
             "from the last check"
         );
+    }
+
+    /// Sweeps of one unchanged Mac: a verdict is reused only within a week of the sweep where
+    /// the agent gave it, however many sweeps reused it since.
+    #[test]
+    fn a_verdict_is_reused_for_a_week_from_when_the_agent_gave_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path().join("data"));
+        let server = feeds_server();
+        let endpoints = Endpoints {
+            osv: server.url.clone(),
+            nvd: server.url.clone(),
+            kev: server.url.clone(),
+        };
+        let feeds = Feeds::with_endpoints(data_dir.feeds_dir(), NvdAccess::Anonymous, endpoints);
+        let runs = tmp.path().join("runs");
+        let agent = tmp.path().join("agent");
+        let script = format!(
+            "#!/bin/sh\necho run >> '{}'\necho '{{\"findings\": [], \"issues\": []}}' > findings.json\n",
+            runs.display()
+        );
+        fs::write(&agent, script).unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        let located = Located::at(&agent);
+        let kev = Kev::from_ids(&[]);
+        let cancel = Cancel::new();
+        let dismissals = Dismissals::default();
+        let shared = Shared {
+            data_dir: &data_dir,
+            dismissals: &dismissals,
+            sources: Sources {
+                feeds: &feeds,
+                history: Config::default_for_tests().history,
+                kev: Some(&kev),
+                cancel: &cancel,
+            },
+            agent: AgentKind::Claude,
+            located: &located,
+            notes: &[],
+        };
+        let sweep = |stamp: &str| {
+            let collected = Collected {
+                target: "mac".to_owned(),
+                dir_name: "mac".to_owned(),
+                title: "this Mac".to_owned(),
+                prompt: Prompt::Mac,
+                components: Vec::new(),
+                files: Vec::new(),
+                settings: Vec::new(),
+                items: BTreeMap::new(),
+                keyboard: BTreeMap::new(),
+                scope: IssueScope::Host,
+                problems: Vec::new(),
+                failed: BTreeSet::new(),
+            };
+            let dir = data_dir.sweeps_dir().join(stamp);
+            fs::create_dir_all(&dir).unwrap();
+            let report = shared.sweep_target(&dir, collected, &mut |_| {}).unwrap();
+            assert!(report.failure.is_none(), "{:?}", report.failure);
+            report.reused
+        };
+        let agent_runs = || {
+            fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        assert_eq!(sweep("20261105T100000Z"), None);
+        assert_eq!(agent_runs(), 1);
+        // Reused, and reused again, each copy dated by the sweep where the agent judged.
+        assert_eq!(
+            sweep("20261108T100000Z").as_deref(),
+            Some("20261105T100000Z")
+        );
+        assert_eq!(
+            sweep("20261112T095959Z").as_deref(),
+            Some("20261105T100000Z")
+        );
+        assert_eq!(agent_runs(), 1);
+        // A week after the agent judged, it judges again, though the last copy is a second old.
+        assert_eq!(sweep("20261112T100000Z"), None);
+        assert_eq!(agent_runs(), 2);
+        assert_eq!(
+            sweep("20261112T100001Z").as_deref(),
+            Some("20261112T100000Z")
+        );
+        assert_eq!(agent_runs(), 2);
+
+        // A record whose sweep is no sweep folder's name dates nothing: the agent runs.
+        let judged = data_dir
+            .sweeps_dir()
+            .join("20261112T100001Z/mac")
+            .join(JUDGED_BY);
+        let text = fs::read_to_string(&judged).unwrap();
+        fs::write(&judged, text.replace("20261112T100000Z", "elsewhere")).unwrap();
+        assert_eq!(sweep("20261112T100002Z"), None);
+        assert_eq!(agent_runs(), 3);
+
+        // Nor does a sweep folder of its own that is not named by its time.
+        assert_eq!(sweep("unnamed"), None);
+        assert_eq!(agent_runs(), 4);
     }
 
     #[test]

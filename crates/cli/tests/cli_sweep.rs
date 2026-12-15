@@ -2174,6 +2174,22 @@ fn an_unchanged_bundle_reuses_the_last_verdict_without_the_agent() {
     assert_eq!(third["reused"], first_sweep.to_str().unwrap(), "{third}");
     assert_eq!(third["issues"][0]["key"], key.as_str(), "{third}");
 
+    // A verdict the agent gave over a week ago is not reused, however recent its last copy.
+    let judged = sandbox
+        .newest_report_path("github-o--r")
+        .parent()
+        .unwrap()
+        .join("judged-by.json");
+    let record = fs::read_to_string(&judged).unwrap();
+    let first_sweep = first_sweep.to_str().unwrap();
+    assert!(record.contains(first_sweep), "{record}");
+    fs::write(&judged, record.replace(first_sweep, "20201105T100000Z")).unwrap();
+    let out = sweep("issue");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let judged_again = sandbox.newest_report("github-o--r");
+    assert!(judged_again.get("reused").is_none(), "{judged_again}");
+    assert_eq!(judged_again["issues"][0]["key"], key.as_str());
+
     // Another model is another judge.
     let config = fs::read_to_string(sandbox.path().join("data/config.toml")).unwrap();
     fs::write(

@@ -14,6 +14,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::age::WEEK;
+use crate::age::within;
 use crate::feeds::FeedError;
 use crate::feeds::Feeds;
 use crate::feeds::KevCatalog;
@@ -53,6 +55,12 @@ const MIN_ENTRIES: usize = 1000;
 /// sweep run again within the hour sends no request.
 const FRESH: SignedDuration = SignedDuration::from_hours(1);
 
+/// How long after CISA last served or confirmed the catalog it may stand in when CISA cannot be
+/// asked or its catalog is refused. Past this the catalog counts as not checked, as when nothing
+/// is cached, so a sweep is never all clear on a catalog weeks out of date; as for NVD's
+/// stand-in cache.
+const STALE_LIMIT: SignedDuration = WEEK;
+
 /// The cache file: `<feeds dir>/kev/catalog.json`.
 const KIND: &str = "kev";
 const KEY: &str = "catalog";
@@ -82,7 +90,8 @@ impl Cached {
 
 /// Returns the catalog, from the cache while it is fresh, else asking CISA whether it changed
 /// since it was cached. When asking fails, or CISA serves a catalog that fails the checks of
-/// [`parse`], a cached catalog of any age is returned with the error as `stale`.
+/// [`parse`], a cached catalog checked within [`STALE_LIMIT`] is returned with the error as
+/// `stale`; an older one is not used, and the error is returned as [`FeedError::TooOld`].
 ///
 /// The cache only saves requests, so it never costs the catalog: a cache that cannot be read is
 /// treated as absent, and one that cannot be written leaves the catalog CISA sent returned, with
@@ -125,7 +134,15 @@ pub(super) fn fetch(feeds: &Feeds) -> Result<KevCatalog, FeedError> {
                 what: "the catalog was not modified, though none was asked about",
             });
         }
-        (Err(error), Some(cached)) => return Ok(cached.catalog(Some(error), None)),
+        (Err(error), Some(cached)) if within(cached.checked, now, STALE_LIMIT) => {
+            return Ok(cached.catalog(Some(error), None));
+        }
+        (Err(error), Some(cached)) => {
+            return Err(FeedError::TooOld {
+                checked: cached.checked,
+                source: Box::new(error),
+            });
+        }
         (Err(error), None) => return Err(error),
     };
     let write_error = feeds.cache.write(KIND, KEY, &current).err();
@@ -135,8 +152,7 @@ pub(super) fn fetch(feeds: &Feeds) -> Result<KevCatalog, FeedError> {
 /// Whether a catalog checked at `checked` is fresh at `now`. One checked in the future (the
 /// clock moved back) is not.
 fn is_fresh(checked: Timestamp, now: Timestamp) -> bool {
-    let age = now.duration_since(checked);
-    age >= SignedDuration::ZERO && age < FRESH
+    within(checked, now, FRESH)
 }
 
 /// Parses and checks a catalog served from `url`: it must name its version, list at least
@@ -361,13 +377,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_uses_a_cache_of_any_age() {
+    fn a_failure_uses_a_cache_under_a_week_old() {
         let answer = Arc::new(Mutex::new(served(&["CVE-2024-0001"])));
         let server = scripted(&answer);
         let tmp = tempfile::tempdir().unwrap();
         let feeds = feeds(&server, tmp.path());
         feeds.kev().unwrap();
-        age_cache(tmp.path(), SignedDuration::from_hours(24 * 365));
+        age_cache(tmp.path(), STALE_LIMIT - SignedDuration::from_mins(1));
 
         *answer.lock().unwrap() = (503, None, "down".to_owned());
         let down = feeds.kev().unwrap();
@@ -401,6 +417,48 @@ mod tests {
             Some("\"v1\""),
             "failures leave the cache as it was, so CISA is asked again"
         );
+    }
+
+    #[test]
+    fn a_cache_a_week_old_does_not_stand_in() {
+        let answer = Arc::new(Mutex::new(served(&["CVE-2024-0001"])));
+        let server = scripted(&answer);
+        let tmp = tempfile::tempdir().unwrap();
+        let feeds = feeds(&server, tmp.path());
+        feeds.kev().unwrap();
+        age_cache(tmp.path(), STALE_LIMIT);
+
+        *answer.lock().unwrap() = (503, None, "down".to_owned());
+        assert!(
+            matches!(
+                feeds.kev(),
+                Err(FeedError::TooOld { source, .. })
+                    if matches!(*source, FeedError::Status { status: 503, .. })
+            ),
+            "a week-old catalog counts as not checked"
+        );
+
+        *answer.lock().unwrap() = (
+            200,
+            Some("\"v2\""),
+            json!({"catalogVersion": "1", "vulnerabilities": []}).to_string(),
+        );
+        assert!(
+            matches!(
+                feeds.kev(),
+                Err(FeedError::TooOld { source, .. })
+                    if matches!(*source, FeedError::Unexpected { .. })
+            ),
+            "nor when the catalog is refused"
+        );
+
+        *answer.lock().unwrap() = (304, None, String::new());
+        let confirmed = feeds.kev().unwrap();
+        assert!(
+            confirmed.kev.contains("CVE-2024-0001"),
+            "the old cache still answers a 304: CISA confirmed it"
+        );
+        assert!(confirmed.stale.is_none());
     }
 
     #[test]
