@@ -62,7 +62,10 @@ impl AnswerFile {
     ///
     /// A file that passes counts even when the agent then exits non-zero: the answer is in the
     /// file. An agent that cannot start, or exits non-zero without a file, is not retried, since
-    /// the same command would fail the same way.
+    /// the same command would fail the same way; one that wrote a file that cannot be read (a
+    /// link, a FIFO, a file too large) is, as for a rejected file. The second attempt's rejected
+    /// file stays where it is: moving it would replace the first one's, and a failed move would
+    /// hide that the answer was rejected.
     pub(crate) fn ask<T>(
         &self,
         run: &Run<'_>,
@@ -89,7 +92,7 @@ impl AnswerFile {
                     Ok(valid) => return Ok(valid),
                     Err(problems) => (problems, None),
                 },
-                Err(_) if !status.success() => {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !status.success() => {
                     return Err(Unanswered::Unwritten(format!(
                         "{agent} exited with {status} without writing {file}; see {} (is it \
                          logged in?)",
@@ -98,6 +101,10 @@ impl AnswerFile {
                 }
                 Err(e) => (vec![format!("{file} could not be read: {e}")], Some(e)),
             };
+            if attempt == 2 {
+                last = problems;
+                break;
+            }
             if let Err(source) = fs::rename(&path, &rejected)
                 && source.kind() != io::ErrorKind::NotFound
             {
@@ -107,7 +114,6 @@ impl AnswerFile {
                 });
             }
             prompt = self.retry_prompt(unread.as_ref(), &problems);
-            last = problems;
         }
         Err(Unanswered::Rejected(last))
     }
