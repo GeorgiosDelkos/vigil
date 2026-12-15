@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -63,7 +62,13 @@ impl ReuseMiss {
     /// The miss of a bundle `new` that differs from `last`: [`MissReason::PromptChanged`] when
     /// an instruction file differs, else [`MissReason::BundleChanged`] with what differs.
     pub(super) fn compare(last: &Path, new: &Path) -> Self {
-        let Some(changed) = changed_files(last, new) else {
+        let Some((changed, lengths)) = changed_files(last, new) else {
+            if INSTRUCTIONS
+                .iter()
+                .any(|f| instruction_differs(last, new, f))
+            {
+                return Self::new(MissReason::PromptChanged);
+            }
             return Self::changed(None, Groups::Unknown(Unknown::Unknown));
         };
         if INSTRUCTIONS.iter().any(|f| changed.contains(Path::new(f))) {
@@ -82,8 +87,8 @@ impl ReuseMiss {
             context_changed_count: context.len(),
             inventory_changed: changed.contains(Path::new("inventory.jsonl")),
         };
-        let groups =
-            group_counts(last, new).map_or(Groups::Unknown(Unknown::Unknown), Groups::Counted);
+        let groups = group_counts((last, &lengths.0), (new, &lengths.1))
+            .map_or(Groups::Unknown(Unknown::Unknown), Groups::Counted);
         Self::changed(Some(files), groups)
     }
 
@@ -206,9 +211,23 @@ struct GroupCounts {
     advisories_changed: usize,
 }
 
-/// The files of `last` and `new` that are in one only or differ, without [`AGENT_FILES`];
-/// `None` when either cannot be read.
-fn changed_files(last: &Path, new: &Path) -> Option<BTreeSet<PathBuf>> {
+/// The most bytes of an instruction file read when a bundle cannot be listed. Arbitrary: far
+/// above the prompt's ~29 KB.
+const INSTRUCTION_CAP: u64 = 4 << 20;
+
+/// Whether the instruction file `name` reads differently in `last` and `new`; false when
+/// either cannot be read.
+fn instruction_differs(last: &Path, new: &Path, name: &str) -> bool {
+    let read = |root: &Path| paths::read_capped(&root.join(name), INSTRUCTION_CAP).ok();
+    matches!((read(last), read(new)), (Some(a), Some(b)) if a != b)
+}
+
+/// Each file of a bundle by path in it, with its length ([`bundle_files`]).
+type Lengths = BTreeMap<PathBuf, u64>;
+
+/// The files of `last` and `new` that are in one only or differ, without [`AGENT_FILES`],
+/// and the files of each; `None` when either cannot be read.
+fn changed_files(last: &Path, new: &Path) -> Option<(BTreeSet<PathBuf>, (Lengths, Lengths))> {
     let (mut last_files, mut new_files) = (bundle_files(last)?, bundle_files(new)?);
     for name in AGENT_FILES {
         last_files.remove(Path::new(name));
@@ -221,24 +240,24 @@ fn changed_files(last: &Path, new: &Path) -> Option<BTreeSet<PathBuf>> {
         }
         let differs = match (last_files.get(file), new_files.get(file)) {
             // Lengths first: only files of one length are read.
-            (Some(a), Some(b)) => a != b || read(&last.join(file))? != read(&new.join(file))?,
+            (Some(a), Some(b)) => {
+                a != b || read(last, &last_files, file)? != read(new, &new_files, file)?
+            }
             _ => true,
         };
         if differs {
             changed.insert(file.clone());
         }
     }
-    Some(changed)
+    Some((changed, (last_files, new_files)))
 }
 
-/// The bytes of a regular file, not following a link.
-fn read(path: &Path) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    paths::open_regular(path)
-        .ok()?
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
+/// The bytes of the file `file` of the bundle `root`, a regular file not followed through a
+/// link, read up to one byte past the length `lengths` lists for it, as [`super::same_bundle`]
+/// does; `None` when it is not listed or cannot be read.
+fn read(root: &Path, lengths: &Lengths, file: &Path) -> Option<Vec<u8>> {
+    let len = lengths.get(file)?;
+    paths::read_capped(&root.join(file), len + 1).ok()
 }
 
 /// An advisory by source and id.
@@ -249,17 +268,19 @@ type AdvisoryKey = (String, String);
 struct Side {
     /// By lookup: the sorted identities of its components, and its advisories.
     groups: BTreeMap<String, (Vec<String>, BTreeSet<AdvisoryKey>)>,
-    /// Each advisory's index line and record, and its groups.
+    /// Each advisory's index line, its record by path in the bundle, and its groups.
     advisories: BTreeMap<AdvisoryKey, (String, PathBuf, BTreeSet<String>)>,
 }
 
 impl Side {
-    /// Reads the bundle in `dir`; `None` when anything is missing or malformed.
-    fn read(dir: &Path) -> Option<Self> {
+    /// Reads the bundle in `dir`, whose files are `lengths`; `None` when anything is missing
+    /// or malformed.
+    fn read(dir: &Path, lengths: &Lengths) -> Option<Self> {
         let mut side = Self::default();
         // A component's identity is its line without the positional `id`.
         let mut by_id: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let inventory = String::from_utf8(read(&dir.join("inventory.jsonl"))?).ok()?;
+        let inventory =
+            String::from_utf8(read(dir, lengths, Path::new("inventory.jsonl"))?).ok()?;
         for line in inventory.lines() {
             let mut value: Value = serde_json::from_str(line).ok()?;
             let object = value.as_object_mut()?;
@@ -275,7 +296,7 @@ impl Side {
         for (components, _) in side.groups.values_mut() {
             components.sort();
         }
-        let index = String::from_utf8(read(&dir.join("advisories.jsonl"))?).ok()?;
+        let index = String::from_utf8(read(dir, lengths, Path::new("advisories.jsonl"))?).ok()?;
         for line in index.lines() {
             let mut value: Value = serde_json::from_str(line).ok()?;
             let key = (
@@ -286,14 +307,17 @@ impl Side {
             if name.contains('/') || name.starts_with('.') {
                 return None;
             }
-            let record = dir.join("records").join(name);
+            let record = Path::new("records").join(name);
             let mut groups = BTreeSet::new();
-            for component in value.get_mut("components")?.as_array_mut()? {
+            let components = value.get_mut("components")?.as_array_mut()?;
+            for component in components.iter_mut() {
                 let component = component.as_object_mut()?;
                 let (identity, lookup) = by_id.get(component.get("component")?.as_str()?)?;
                 component.insert("component".to_owned(), Value::String(identity.clone()));
                 groups.insert(lookup.clone());
             }
+            // In identity order, so renumbering alone moves nothing.
+            components.sort_by_cached_key(Value::to_string);
             for lookup in &groups {
                 side.groups.get_mut(lookup)?.1.insert(key.clone());
             }
@@ -306,9 +330,16 @@ impl Side {
     }
 }
 
-/// The advisory group figures of `new` against `last`; `None` when either cannot be read.
-fn group_counts(last: &Path, new: &Path) -> Option<GroupCounts> {
-    let (old, new) = (Side::read(last)?, Side::read(new)?);
+/// The advisory group figures of the bundle `new` against `last`, each with its files;
+/// `None` when either cannot be read.
+fn group_counts(
+    (last_dir, last_files): (&Path, &Lengths),
+    (new_dir, new_files): (&Path, &Lengths),
+) -> Option<GroupCounts> {
+    let (old, new) = (
+        Side::read(last_dir, last_files)?,
+        Side::read(new_dir, new_files)?,
+    );
     // Whether each advisory in both is the same line and record, read once.
     let mut same: BTreeMap<&AdvisoryKey, bool> = BTreeMap::new();
     let lookups: BTreeSet<&String> = old.groups.keys().chain(new.groups.keys()).collect();
@@ -322,7 +353,8 @@ fn group_counts(last: &Path, new: &Path) -> Option<GroupCounts> {
                         equal
                     } else {
                         let (a, b) = (&old.advisories[key], &new.advisories[key]);
-                        let equal = a.0 == b.0 && read(&a.1)? == read(&b.1)?;
+                        let equal = a.0 == b.0
+                            && read(last_dir, last_files, &a.1)? == read(new_dir, new_files, &b.1)?;
                         same.insert(key, equal);
                         equal
                     };
@@ -499,6 +531,10 @@ mod tests {
             "x",
         );
         assert_eq!(counts(&ReuseMiss::compare(&last, &new)).changed, 1);
+        // Its components listed in another order: no change.
+        let reordered = [advisory("A-1", &["c1"]), advisory("B-1", &["c3", "c2"])];
+        bundle(&new, &inventory, &reordered, "x");
+        assert_eq!(counts(&ReuseMiss::compare(&last, &new)).changed, 0);
         // A group in the old bundle only.
         bundle(&new, &inventory[..1], &index[..1], "x");
         assert_eq!(
@@ -559,6 +595,12 @@ mod tests {
         assert_eq!(
             ReuseMiss::compare(&last, &new).markdown(),
             "The last verdict was not reused: the bundle changed; advisory groups unknown.\n\n"
+        );
+        // Instructions are still compared.
+        fs::write(new.join("PROMPT.md"), "q").unwrap();
+        assert_eq!(
+            ReuseMiss::compare(&last, &new).reason,
+            MissReason::PromptChanged
         );
     }
 

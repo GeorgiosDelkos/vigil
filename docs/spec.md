@@ -1023,11 +1023,13 @@ first 20 differing context files, by path in the bundle: every file but `invento
 `changed`, `advisories` (in the new bundle) and `advisories_changed` (those in a changed
 group). A group is one lookup with all its components and every index line that lists one of
 them; components are compared by their inventory line without the positional `id`, which
-replaces each `c<n>` in the index lines. A group is unchanged when its sorted component lines,
+replaces each `c<n>` in the index lines, whose components are then sorted by it. A group is unchanged when its sorted component lines,
 its index lines (by source and id) and their records' bytes are the same. When a bundle holds a
-link or cannot be read, only `groups` is given, as `"unknown"`; when the inventory or index
+link or cannot be read, only `groups` is given, as `"unknown"` (or the reason is
+`prompt_changed` when the instructions still read differently); when the inventory or index
 cannot be parsed, `groups` is `"unknown"`. It is worked out only after reuse failed, from the
-two bundles on disk, and never fails the sweep. `report.md` (and so `vigil sweep`) says it in
+two bundles on disk, each file read up to the length the listing gave it, and never fails
+the sweep. `report.md` (and so `vigil sweep`) says it in
 one line: "The last verdict was not reused: the bundle changed; 2 of 40 advisory groups
 changed, with 5 of 120 advisories; inventory unchanged; 1 context file changed:
 mac/settings.json."
