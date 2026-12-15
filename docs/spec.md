@@ -1009,6 +1009,29 @@ bundle, or reduced to what does not change, so an unchanged target compares equa
   fields alike. The feed cache keeps it, and the report's `modified`, which dismissals hold
   to, comes from the cache, not from the bundle. OSV records are copied as served.
 
+Why reuse missed (decided 2026-12-15, to measure before reusing verdicts per advisory group):
+when the target has a newest report with a verdict and the agent runs anyway, the report's
+`reuse_miss` (left out otherwise, and when the sweep folder's name dates nothing) gives the
+first check that failed, in the order above: `reason` is `no_earlier_verdict` (no readable
+`judged-by.json`, or its `sweep` dates nothing), `different_agent_or_model_or_effort`,
+`too_old`, `prompt_changed` (`PROMPT.md` or `findings.schema.json` differs),
+`bundle_changed`, or `earlier_verdict_unusable` (bundles equal, but the old `findings.json`
+could not be read, validated or copied). For `bundle_changed` it adds `context_changed` (the
+first 20 differing context files, by path in the bundle: every file but `inventory.jsonl`,
+`advisories.jsonl`, `records/`, the instructions and what the agent writes),
+`context_changed_count`, `inventory_changed`, and `groups`: `total` (lookups in either bundle),
+`changed`, `advisories` (in the new bundle) and `advisories_changed` (those in a changed
+group). A group is one lookup with all its components and every index line that lists one of
+them; components are compared by their inventory line without the positional `id`, which
+replaces each `c<n>` in the index lines. A group is unchanged when its sorted component lines,
+its index lines (by source and id) and their records' bytes are the same. When a bundle holds a
+link or cannot be read, only `groups` is given, as `"unknown"`; when the inventory or index
+cannot be parsed, `groups` is `"unknown"`. It is worked out only after reuse failed, from the
+two bundles on disk, and never fails the sweep. `report.md` (and so `vigil sweep`) says it in
+one line: "The last verdict was not reused: the bundle changed; 2 of 40 advisory groups
+changed, with 5 of 120 advisories; inventory unchanged; 1 context file changed:
+mac/settings.json."
+
 ### Fix flow
 
 Fix click (or `vigil fix <key>`) -> the finding's fix (steps + exact commands)
