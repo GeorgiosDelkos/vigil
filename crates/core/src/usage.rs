@@ -63,6 +63,23 @@ pub(crate) struct Ledger<'a> {
     pub(crate) job: Job,
     /// `mac`, `github:owner/name`, `server:name`, or `all` for a review.
     pub(crate) target: &'a str,
+    /// For a run that resumes a Claude Code session, the session's totals so far
+    /// ([`Session::usage`]): a resumed run reports the totals of the whole session, so only what
+    /// it adds to these is its own.
+    pub(crate) counted: Option<&'a Models>,
+}
+
+/// Usage by model id.
+pub(crate) type Models = BTreeMap<String, ModelUsage>;
+
+/// A Claude Code session a later run can continue (`--resume`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Session {
+    /// Its id, as [`session_id`] accepts it.
+    pub(crate) id: String,
+    /// Its usage up to the end of the run that reported it, by model: the totals of the whole
+    /// session, which a resumed run's result reports, not of that run alone.
+    pub(crate) usage: Models,
 }
 
 /// Tokens and cost of one model in one run.
@@ -81,6 +98,18 @@ pub struct ModelUsage {
 }
 
 impl ModelUsage {
+    /// What `self`, a session's totals, adds to `earlier`, the same session's totals before:
+    /// field by field, none below zero.
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+            cost_usd: (self.cost_usd - earlier.cost_usd).max(0.0),
+        }
+    }
+
     fn add(&mut self, other: &Self) {
         self.input += other.input;
         self.output += other.output;
@@ -132,6 +161,9 @@ struct ClaudeResult {
     duration_ms: u64,
     #[serde(default, rename = "modelUsage")]
     model_usage: BTreeMap<String, ClaudeModelUsage>,
+    /// The session, which a retry continues (`--resume`); not recorded.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,32 +182,30 @@ struct ClaudeModelUsage {
 }
 
 /// After a Claude Code run: finds its JSON result in `log`, puts the final message back in its
-/// place so the log reads as in text mode, and records the usage in `ledger`. Best effort: a
-/// log without a result (the run was stopped, or a stand-in agent wrote text) stays as it is,
-/// and a ledger that cannot be written loses that run's line, not the run.
-pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
-    let Ok(bytes) = paths::read_capped(log, LOG_LIMIT + 1) else {
-        return;
-    };
+/// place so the log reads as in text mode, and records the usage in `ledger`: for a resumed run,
+/// what it adds to [`Ledger::counted`]. Returns the run's session, when the result names one
+/// that [`session_id`] accepts. Best effort: a log without a result (the run was stopped, or a
+/// stand-in agent wrote text) stays as it is and gives no session, and a ledger that cannot be
+/// written loses that run's line, not the run.
+pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) -> Option<Session> {
+    let bytes = paths::read_capped(log, LOG_LIMIT + 1).ok()?;
     if bytes.len() as u64 > LOG_LIMIT {
-        return;
+        return None;
     }
     let mut start = 0;
-    let Some((line, result)) = bytes.split(|b| *b == b'\n').find_map(|line| {
+    let (line, result) = bytes.split(|b| *b == b'\n').find_map(|line| {
         let at = start;
         start += line.len() + 1;
         let result: ClaudeResult = serde_json::from_slice(line).ok()?;
         (result.kind == "result").then_some((at..at + line.len(), result))
-    }) else {
-        return;
-    };
+    })?;
     // Only the result's line changes; whatever else the log holds stays byte for byte.
     let mut readable = bytes[..line.start].to_vec();
     readable.extend_from_slice(message(&result).as_bytes());
     readable.extend_from_slice(&bytes[line.end..]);
     drop(paths::overwrite_regular(log, &readable));
 
-    let models = result
+    let totals: Models = result
         .model_usage
         .into_iter()
         .map(|(model, u)| {
@@ -189,6 +219,14 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
             (model, usage)
         })
         .collect();
+    let models = totals
+        .iter()
+        .map(|(model, total)| {
+            let earlier = ledger.counted.and_then(|counted| counted.get(model));
+            let usage = earlier.map_or_else(|| total.clone(), |earlier| total.since(earlier));
+            (model.clone(), usage)
+        })
+        .collect();
     let entry = Entry {
         at: Timestamp::now(),
         job: ledger.job,
@@ -200,6 +238,18 @@ pub(crate) fn take_claude_result(log: &Path, ledger: &Ledger<'_>) {
         models,
     };
     drop(append(ledger.data_dir, &entry));
+    let id = session_id(result.session_id.as_deref()?)?;
+    Some(Session { id, usage: totals })
+}
+
+/// `id` as a session id to pass to `--resume`: Claude Code's are UUIDs. Anything else is refused
+/// rather than passed on as an argument: 1 to 64 ASCII letters, digits and hyphens, starting
+/// with a letter or digit, so it cannot read as a flag.
+fn session_id(id: &str) -> Option<String> {
+    let plain = id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    plain.then(|| id.to_owned())
 }
 
 /// What a text-mode run would have printed: the final message, or for an error result without
@@ -305,6 +355,7 @@ mod tests {
             data_dir,
             job: Job::Sweep,
             target: "mac",
+            counted: None,
         }
     }
 
@@ -313,6 +364,7 @@ mod tests {
             "type": "result", "subtype": "success", "is_error": false, "num_turns": 7,
             "duration_ms": 1200, "result": message, "total_cost_usd": 0.5,
             "credential_expires_at": "2026-12-26T20:37:42.539Z",
+            "session_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
             "modelUsage": {"claude-opus-5-5": {
                 "inputTokens": 10, "outputTokens": 200, "cacheReadInputTokens": 3000,
                 "cacheCreationInputTokens": 400, "costUSD": 0.5, "contextWindow": 1_000_000
@@ -333,15 +385,20 @@ mod tests {
         )
         .unwrap();
 
-        take_claude_result(&log, &ledger(&data_dir));
+        let session = take_claude_result(&log, &ledger(&data_dir)).unwrap();
 
+        assert_eq!(session.id, "0f8fad5b-d9cb-469f-a165-70867728950e");
+        assert_eq!(
+            session.usage["claude-opus-5-5"].output, 200,
+            "the session's totals"
+        );
         assert_eq!(
             fs::read_to_string(&log).unwrap(),
             format!("{stderr}\nWrote findings.json.\nDone.\n")
         );
         let ledger = fs::read_to_string(data_dir.state_dir().join(LEDGER)).unwrap();
         assert!(
-            !ledger.contains("credential"),
+            !ledger.contains("credential") && !ledger.contains("0f8fad5b"),
             "only the usage is kept: {ledger}"
         );
         let entry: Entry = serde_json::from_str(ledger.trim()).unwrap();
@@ -361,6 +418,99 @@ mod tests {
                 cost_usd: 0.5,
             }
         );
+    }
+
+    #[test]
+    fn a_resumed_run_records_what_it_added_to_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let log = tmp.path().join("agent-2.log");
+        fs::write(&log, format!("{}\n", result("Fixed."))).unwrap();
+        let earlier = ModelUsage {
+            input: 4,
+            output: 50,
+            cache_read: 3000,
+            cache_write: 500,
+            cost_usd: 0.2,
+        };
+        let counted = Models::from([
+            ("claude-opus-5-5".to_owned(), earlier),
+            ("other".to_owned(), ModelUsage::default()),
+        ]);
+        let resumed = Ledger {
+            counted: Some(&counted),
+            ..ledger(&data_dir)
+        };
+
+        let session = take_claude_result(&log, &resumed).unwrap();
+
+        assert_eq!(
+            session.usage["claude-opus-5-5"].output, 200,
+            "the next run is counted from the session's totals"
+        );
+        let ledger = fs::read_to_string(data_dir.state_dir().join(LEDGER)).unwrap();
+        let entry: Entry = serde_json::from_str(ledger.trim()).unwrap();
+        let added = &entry.models["claude-opus-5-5"];
+        assert_eq!(
+            (
+                added.input,
+                added.output,
+                added.cache_read,
+                added.cache_write
+            ),
+            (6, 150, 0, 0),
+            "per field, none below zero"
+        );
+        assert!((added.cost_usd - 0.3).abs() < 1e-9, "{}", added.cost_usd);
+        assert_eq!(entry.models.len(), 1, "only the models in the result");
+    }
+
+    #[test]
+    fn the_since_of_usage_never_goes_below_zero() {
+        let less = ModelUsage {
+            input: 1,
+            output: 1,
+            cache_read: 1,
+            cache_write: 1,
+            cost_usd: 0.1,
+        };
+        let more = ModelUsage {
+            input: 3,
+            output: 5,
+            cache_read: 7,
+            cache_write: 9,
+            cost_usd: 0.5,
+        };
+        assert_eq!(less.since(&more), ModelUsage::default());
+        let added = more.since(&less);
+        assert_eq!(
+            (
+                added.input,
+                added.output,
+                added.cache_read,
+                added.cache_write
+            ),
+            (2, 4, 6, 8)
+        );
+        assert!((added.cost_usd - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_a_plain_session_id_is_passed_on() {
+        for id in ["0f8fad5b-d9cb-469f-a165-70867728950e", "a", &"a".repeat(64)] {
+            assert_eq!(session_id(id).as_deref(), Some(id), "{id}");
+        }
+        for id in [
+            "",
+            "-x",
+            "--fork-session",
+            "a b",
+            "a/b",
+            "é",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(session_id(id), None, "{id}");
+        }
     }
 
     #[test]
