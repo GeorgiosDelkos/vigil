@@ -483,9 +483,10 @@ impl Runner {
 /// Claims the runner as `status` and runs `job` on its own thread with the run's cancel
 /// request; the popover is told once it is claimed. When `job` returns, or panics and leaves
 /// `panicked` instead, `end` sets the status it ended in, under the lock, and the popover is
-/// told again. A panic must still end there: the status would otherwise stay running for good,
-/// and every later start would be refused. `end` returns whether a review of what is open
-/// follows, which only a scheduled sweep asks for.
+/// told again. A panic in `job` must still end there: the status would otherwise stay running
+/// for good, and every later start would be refused. `end` itself runs outside that catch, so
+/// it must not panic: it only turns the result into a status. `end` returns whether a review of
+/// what is open follows, which only a scheduled sweep asks for.
 ///
 /// # Errors
 ///
