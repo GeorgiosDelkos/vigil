@@ -1043,7 +1043,7 @@ pub fn last_sweep_started(data_dir: &DataDir) -> Result<Option<Timestamp>, State
             let name = path.file_name()?.to_str()?;
             let civil = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", name.get(..15)?).ok()?;
             civil
-                .to_zoned(jiff::tz::TimeZone::UTC)
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .ok()
                 .map(|z| z.timestamp())
         }))
