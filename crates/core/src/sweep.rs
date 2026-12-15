@@ -36,6 +36,7 @@ use crate::bundle;
 use crate::bundle::BundleError;
 use crate::cancel;
 use crate::cancel::Cancel;
+use crate::config::AgentJob;
 use crate::config::Config;
 use crate::config::History;
 use crate::config::RepoSlug;
@@ -371,7 +372,7 @@ pub fn sweep(
         Targets::All => true,
         Targets::Only(only) => only == target,
     };
-    let (agent, located) = locate_configured(config)?;
+    let (agent, located) = locate_configured(config, AgentJob::Sweep)?;
     // Before anything is written or deleted: the inventory and agent logs are private, and
     // the folder is checked before the sweep deletes older sweeps in it.
     data_dir.ensure_private()?;
@@ -867,6 +868,7 @@ impl Shared<'_> {
         JudgedBy {
             agent: self.agent.name().to_owned(),
             model: self.located.model().map(|m| m.as_str().to_owned()),
+            effort: self.located.effort().map(|e| e.as_str().to_owned()),
             sweep,
         }
     }
@@ -1109,6 +1111,10 @@ struct JudgedBy {
     agent: String,
     /// `None` when the config names none, so the CLI's default ran.
     model: Option<String>,
+    /// The effort level, left out when the CLI's default ran (and in records from before it
+    /// was kept, which ran the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     /// The sweep folder where the agent gave the verdict, carried by every sweep that reuses it.
     sweep: String,
 }
@@ -1563,19 +1569,23 @@ impl<'a> NvdGaps<'a> {
     }
 }
 
-/// The agent the config names, found on the login shell's `PATH`, set to run the model the
-/// config gives it. Sweeps and fixes both start their agent through this, so neither can
-/// forget the model.
+/// The agent the config names, found on the login shell's `PATH`, set to run the model and
+/// effort level the config gives it for `job` (see [`Config::model_for`]). Sweeps, reviews
+/// and fixes all start their agent through this, so none can forget the model.
 ///
 /// # Errors
 ///
 /// [`SweepError::NoAgent`] when none is chosen, [`SweepError::AgentNotFound`] when the login
 /// shell does not find it, and the error from running the shell.
-pub(crate) fn locate_configured(config: &Config) -> Result<(AgentKind, Located), SweepError> {
+pub(crate) fn locate_configured(
+    config: &Config,
+    job: AgentJob,
+) -> Result<(AgentKind, Located), SweepError> {
     let agent = config.agent.ok_or(SweepError::NoAgent)?;
     let located = agent
-        .locate(config.models.get(&agent))?
-        .ok_or(SweepError::AgentNotFound { agent })?;
+        .locate(config.model_for(agent, job))?
+        .ok_or(SweepError::AgentNotFound { agent })?
+        .with_effort(config.effort_for(agent, job).cloned());
     Ok((agent, located))
 }
 
@@ -2066,6 +2076,32 @@ mod tests {
     use crate::inventory::ELECTRON;
     use crate::inventory::VersionManager;
 
+    /// A record from before effort levels names none, which is what a run without one
+    /// writes, so its verdict is still reused; one with an effort differs.
+    #[test]
+    fn a_judged_by_record_without_an_effort_is_one_that_ran_the_default() {
+        let old = r#"{"agent":"Claude Code","model":"opus","sweep":"s"}"#;
+        let read: JudgedBy = serde_json::from_str(old).unwrap();
+        let now = JudgedBy {
+            agent: "Claude Code".to_owned(),
+            model: Some("opus".to_owned()),
+            effort: None,
+            sweep: "s".to_owned(),
+        };
+        assert_eq!(read, now);
+        assert_eq!(serde_json::to_string(&now).unwrap(), old);
+        let high = JudgedBy {
+            effort: Some("high".to_owned()),
+            ..now
+        };
+        assert_ne!(read, high);
+        assert!(
+            serde_json::to_string(&high)
+                .unwrap()
+                .contains(r#""effort":"high""#)
+        );
+    }
+
     #[test]
     fn an_apps_electron_is_headed_by_its_product_not_the_app() {
         let component = |product: &str| Component {
@@ -2124,7 +2160,7 @@ mod tests {
 
     #[test]
     fn no_agent_is_found_until_one_is_chosen() {
-        let err = locate_configured(&Config::default_for_tests()).unwrap_err();
+        let err = locate_configured(&Config::default_for_tests(), AgentJob::Sweep).unwrap_err();
         assert!(matches!(err, SweepError::NoAgent), "{err}");
     }
 

@@ -56,6 +56,7 @@ use crate::agent::AgentKind;
 use crate::agent::Located;
 use crate::agent::PROMPT_LINE;
 use crate::cancel::Cancel;
+use crate::config::AgentJob;
 use crate::config::Config;
 use crate::findings;
 use crate::findings::Fix;
@@ -155,7 +156,8 @@ impl FixPlan {
     }
 
     /// The agent and the model it runs with, as the user should read it before confirming:
-    /// "claude" with the agent's own default model, "claude with the model opus" otherwise.
+    /// "claude" with the agent's own default model, "claude with the model opus" otherwise,
+    /// and "... at high effort" when an effort level is set.
     pub fn agent_and_model(&self) -> String {
         self.setup.agent_and_model()
     }
@@ -201,10 +203,14 @@ struct Setup {
 impl Setup {
     /// See [`FixPlan::agent_and_model`].
     fn agent_and_model(&self) -> String {
-        match self.located.model() {
+        let mut said = match self.located.model() {
             Some(model) => format!("{} with the model {model}", self.agent),
             None => self.agent.to_string(),
+        };
+        if let Some(effort) = self.located.effort() {
+            said.push_str(&format!(" at {effort} effort"));
         }
+        said
     }
 
     /// See [`FixPlan::notes`].
@@ -307,7 +313,7 @@ fn setup(
     kind: Prompt,
 ) -> Result<Setup, FixError> {
     let (destination, place) = place(config, target)?;
-    let (agent, located) = sweep::locate_configured(config)?;
+    let (agent, located) = sweep::locate_configured(config, AgentJob::Fix)?;
     let template = prompts::load(data_dir, kind)?;
     if !template.text().contains("{{access}}") {
         return Err(FixError::NoAccess {
@@ -2391,6 +2397,9 @@ mod tests {
         setup.located =
             Located::at(Path::new("/no/such/agent")).with_model("opus".parse().unwrap());
         assert_eq!(setup.agent_and_model(), "claude with the model opus");
+        setup.located =
+            Located::at(Path::new("/no/such/agent")).with_effort(Some("high".parse().unwrap()));
+        assert_eq!(setup.agent_and_model(), "claude at high effort");
         setup.template = Template::Edited("{{access}}".to_owned());
         assert_eq!(setup.notes(), ["Uses your edited prompt, prompts/fix.md."]);
         setup.kind = Prompt::FixAll;
