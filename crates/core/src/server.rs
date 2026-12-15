@@ -468,8 +468,9 @@ fn listening_sockets(text: &str) -> String {
     let mut sockets = Vec::new();
     for line in text.lines() {
         let mut words: Vec<&str> = line.split_whitespace().collect();
+        // Both queues at `at`, and the local and peer addresses after them.
         let queues = |at: usize| {
-            words.len() > at + 2
+            words.len() >= at + 4
                 && [words[at], words[at + 1]]
                     .iter()
                     .all(|w| w.bytes().all(|b| b.is_ascii_digit()))
@@ -477,9 +478,9 @@ fn listening_sockets(text: &str) -> String {
         // ss: `Netid State Recv-Q Send-Q Local Peer [Process]`; netstat: `Proto Recv-Q Send-Q
         // Local Foreign [State] [PID/Program name]`. A state is never a number, and an address
         // never only digits, so neither layout is taken for the other.
-        let at = if queues(2) && words.len() >= 6 {
+        let at = if queues(2) {
             2
-        } else if queues(1) && words.len() >= 5 {
+        } else if queues(1) {
             1
         } else {
             words.retain(|w| !matches!(*w, "Recv-Q" | "Send-Q"));
