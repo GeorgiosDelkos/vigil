@@ -220,7 +220,8 @@ fn changed_files(last: &Path, new: &Path) -> Option<BTreeSet<PathBuf>> {
             continue;
         }
         let differs = match (last_files.get(file), new_files.get(file)) {
-            (Some(a), Some(b)) if a == b => read(&last.join(file))? != read(&new.join(file))?,
+            // Lengths first: only files of one length are read.
+            (Some(a), Some(b)) => a != b || read(&last.join(file))? != read(&new.join(file))?,
             _ => true,
         };
         if differs {
@@ -526,6 +527,15 @@ mod tests {
             json!({"reason": "prompt_changed"})
         );
         fs::write(new.join("findings.schema.json"), "s").unwrap();
+
+        // A record name that could leave the records folder, though the file is there.
+        let mut hidden = advisory("A-1", &["c1"]);
+        hidden["record"] = json!("records/.hidden.json");
+        fs::write(new.join("records/.hidden.json"), "{}").unwrap();
+        fs::write(new.join("advisories.jsonl"), format!("{hidden}\n")).unwrap();
+        let json = serde_json::to_value(ReuseMiss::compare(&last, &new)).unwrap();
+        assert_eq!(json["groups"], "unknown");
+        fs::remove_file(new.join("records/.hidden.json")).unwrap();
 
         // An index naming no component of the inventory.
         fs::write(
