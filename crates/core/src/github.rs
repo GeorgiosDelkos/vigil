@@ -177,12 +177,14 @@ impl Repo {
         json!(NOT_COLLECTED)
     }
 
-    /// Adds `github/<name>-alerts.json`, every secret value removed.
+    /// Adds `github/<name>-alerts.json`, every secret value removed, as [`remove_volatile`]
+    /// leaves each alert.
     fn alert_file(&mut self, name: &str, mut alerts: Vec<Value>) {
         for alert in &mut alerts {
             // The request asks GitHub to leave the secret out; this is the second guard, so a
             // secret never reaches the bundle or the agent's context.
             remove_secrets(alert);
+            remove_volatile(alert);
         }
         self.files
             .push((alerts_file(name), pretty(&Value::Array(alerts))));
@@ -468,6 +470,8 @@ pub(crate) fn collect(gh: &str, repo: &RepoSlug) -> Result<Repo, GitHubError> {
 }
 
 /// The parts of `repos/{repo}` that matter to a security review, without the dozens of URLs.
+/// Not `pushed_at`: any push changes it, Vigil's own `vigil/fix-*` branch among them, and a
+/// sweep reuses its last verdict only on an unchanged bundle.
 fn repository_summary(meta: &Value) -> Value {
     let mut kept = serde_json::Map::new();
     for key in [
@@ -477,7 +481,6 @@ fn repository_summary(meta: &Value) -> Value {
         "archived",
         "fork",
         "default_branch",
-        "pushed_at",
         "allow_forking",
         "has_issues",
         "has_wiki",
@@ -489,6 +492,19 @@ fn repository_summary(meta: &Value) -> Value {
     }
     kept.insert("owner_type".to_owned(), meta["owner"]["type"].clone());
     Value::Object(kept)
+}
+
+/// Removes what changes while an alert stays the same, since a sweep reuses its last verdict
+/// only on a bundle unchanged byte for byte: `updated_at`, and the commit a code scanning alert
+/// was last seen at (`most_recent_instance.commit_sha`), which is each newly analysed one. Its
+/// state, severity, rule, location and created, fixed and dismissed fields stay.
+fn remove_volatile(alert: &mut Value) {
+    if let Value::Object(object) = alert {
+        object.remove("updated_at");
+        if let Some(Value::Object(instance)) = object.get_mut("most_recent_instance") {
+            instance.remove("commit_sha");
+        }
+    }
 }
 
 /// Removes every `secret` key, at any depth.
@@ -1527,6 +1543,44 @@ esac
         assert_eq!(kind_of(&json!("s")), "a string");
         assert_eq!(kind_of(&json!([])), "a list");
         assert_eq!(kind_of(&json!({})), "an object");
+    }
+
+    #[test]
+    fn what_changes_on_every_push_or_analysis_is_left_out_and_the_rest_kept() {
+        let meta = |pushed: &str| {
+            json!({"full_name": "o/r", "private": true, "default_branch": "main",
+                "pushed_at": pushed, "owner": {"type": "User"}})
+        };
+        let summary = pretty(&repository_summary(&meta("2026-12-01T00:00:00Z")));
+        assert_eq!(
+            summary,
+            pretty(&repository_summary(&meta("2026-12-15T09:00:00Z")))
+        );
+        assert!(!summary.contains("pushed_at"), "{summary}");
+        assert!(summary.contains("\"default_branch\""), "{summary}");
+
+        let alert = |updated: &str, sha: &str| {
+            json!({"number": 3, "state": "open", "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": updated, "fixed_at": null, "dismissed_at": null,
+                "rule": {"id": "js/xss", "severity": "error"},
+                "most_recent_instance": {"ref": "refs/heads/main", "commit_sha": sha,
+                    "state": "open", "location": {"path": "a.js", "start_line": 4}}})
+        };
+        let written = |updated: &str, sha: &str| {
+            let mut alerts = vec![alert(updated, sha), json!("not an object")];
+            alerts.iter_mut().for_each(remove_volatile);
+            pretty(&Value::Array(alerts))
+        };
+        let first = written("2026-12-01T00:00:00Z", "aaaa");
+        assert_eq!(first, written("2026-12-15T00:00:00Z", "bbbb"));
+        let kept: Value = serde_json::from_str(&first).unwrap();
+        let mut expected = alert("", "");
+        expected.as_object_mut().unwrap().remove("updated_at");
+        expected["most_recent_instance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("commit_sha");
+        assert_eq!(kept, json!([expected, "not an object"]));
     }
 }
 

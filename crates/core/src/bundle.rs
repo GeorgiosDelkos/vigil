@@ -5,6 +5,7 @@
 //! full record as the source served it, for when the agent needs detail. Layout: spec, "Bundle
 //! and findings".
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -123,7 +124,8 @@ pub(crate) fn write(
             .to_owned();
         let record_name = format!("records/{}-{id}.json", advisory.source.name());
         let record_path = dir.join(&record_name);
-        fs::write(&record_path, advisory.record.get()).map_err(io_err(&record_path))?;
+        fs::write(&record_path, bundled_record(advisory).as_bytes())
+            .map_err(io_err(&record_path))?;
 
         let exploited = kev.map(|kev| advisory.is_known_exploited(kev));
         if exploited == Some(true)
@@ -186,6 +188,25 @@ pub(crate) fn write(
     known.items = items.clone();
     known.keyboard = keyboard.clone();
     Ok(known)
+}
+
+/// An advisory's record as the bundle holds it: as served, but an NVD record without
+/// `lastModified`, which NVD bumps on edits that leave every other field as it was, and a sweep
+/// reuses its last verdict only on an unchanged bundle. Nothing the agent is asked to judge
+/// reads it, and the cache and the report's `modified` keep it. A record that does not read as
+/// an object stays as served.
+fn bundled_record(advisory: &Advisory) -> Cow<'_, str> {
+    let served = advisory.record.get();
+    if !matches!(advisory.source, Source::Nvd) {
+        return Cow::Borrowed(served);
+    }
+    let Ok(mut record) = serde_json::from_str::<serde_json::Map<String, Value>>(served) else {
+        return Cow::Borrowed(served);
+    };
+    match record.remove("lastModified") {
+        Some(_) => Cow::Owned(Value::Object(record).to_string()),
+        None => Cow::Borrowed(served),
+    }
 }
 
 /// Writes each target file at its path in `dir`, after checking the path: under
@@ -1049,5 +1070,35 @@ mod tests {
             err.to_string().contains("cannot write the agent bundle"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn an_nvd_record_is_bundled_without_its_last_modified_time() {
+        let mut record = nvd_record();
+        record["vulnStatus"] = json!("Modified");
+        let bundled = |modified: &str| {
+            let mut record = record.clone();
+            record["lastModified"] = json!(modified);
+            bundled_record(&advisory(Source::Nvd, "CVE-2", &[], &record)).into_owned()
+        };
+        let first = bundled("2026-12-01T10:00:00.000");
+        assert_eq!(first, bundled("2026-12-15T10:00:00.000"));
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), record);
+
+        // Without the field, not an object, or from OSV: as served, byte for byte.
+        for (source, served) in [
+            (Source::Nvd, "{ \"id\": \"CVE-3\" }"),
+            (Source::Nvd, "[1]"),
+            (Source::Osv, "{ \"id\": \"A-1\", \"lastModified\": \"x\" }"),
+        ] {
+            let advisory = Advisory {
+                source,
+                id: "x".to_owned(),
+                aliases: Vec::new(),
+                modified: None,
+                record: RawValue::from_string(served.to_owned()).unwrap(),
+            };
+            assert_eq!(bundled_record(&advisory), served);
+        }
     }
 }

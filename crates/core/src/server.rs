@@ -417,39 +417,152 @@ fn read_answer(stdout: &str, marker: &str) -> Result<Collected, ServerError> {
     }
     optional_file(
         &mut collected,
-        &listening,
-        "listening.txt",
-        "listening sockets",
+        (&listening, "listening.txt", "listening sockets"),
+        listening_sockets,
     );
     optional_file(
         &mut collected,
-        &containers,
-        "docker-containers.jsonl",
-        "docker ps",
+        (&containers, "docker-containers.jsonl", "docker ps"),
+        |text| docker_lines(text, &["RunningFor", "Status"]),
     );
     optional_file(
         &mut collected,
-        &images,
-        "docker-images.jsonl",
-        "docker images",
+        (&images, "docker-images.jsonl", "docker images"),
+        |text| docker_lines(text, &["CreatedSince"]),
     );
     read_lockfiles(&parts, &mut collected);
     Ok(collected)
 }
 
-/// Adds a part's output as `server/<file>`, or notes why it failed. A command that is not
-/// installed is left to the caller: docker missing is normal, `ss` and `netstat` missing is not.
-fn optional_file(collected: &mut Collected, part: &Part<'_>, file: &str, what: &str) {
+/// Adds a part's output as `server/<file>`, as `normalise` leaves it, or notes why it failed. A
+/// command that is not installed is left to the caller: docker missing is normal, `ss` and
+/// `netstat` missing is not.
+fn optional_file(
+    collected: &mut Collected,
+    (part, file, what): (&Part<'_>, &str, &str),
+    normalise: impl Fn(&str) -> String,
+) {
     match part.status {
         0 => collected
             .files
-            .push((format!("server/{file}"), part.text.to_owned())),
+            .push((format!("server/{file}"), normalise(part.text))),
         NOT_FOUND => {}
         status => collected.problems.push(format!(
             "{what} failed on the server (exit status {status}); for docker, the login may not \
              be in the docker group"
         )),
     }
+}
+
+// A sweep reuses the last verdict only when its bundle is the last one byte for byte
+// (`same_bundle` in sweep.rs), so values that change on every sweep and mean nothing for
+// security are left out of the bundle (decided 2026-12-15).
+
+/// `ss -tulpn` or `netstat -tulpn` output without what changes while the same sockets listen:
+/// the receive and send queues and the process ids and descriptors (`pid=`, `fd=`, netstat's
+/// `<pid>/`). Each socket keeps its protocol, state, addresses and process names. Columns are
+/// joined by one space, as the widths follow the longest value, and the socket lines are sorted
+/// after the other lines (the headers), which keep their order.
+fn listening_sockets(text: &str) -> String {
+    let mut other = Vec::new();
+    let mut sockets = Vec::new();
+    for line in text.lines() {
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        let queues = |at: usize| {
+            words.len() > at + 2
+                && [words[at], words[at + 1]]
+                    .iter()
+                    .all(|w| w.bytes().all(|b| b.is_ascii_digit()))
+        };
+        // ss: `Netid State Recv-Q Send-Q Local Peer [Process]`; netstat: `Proto Recv-Q Send-Q
+        // Local Foreign [State] [PID/Program name]`. A state is never a number, and an address
+        // never only digits, so neither layout is taken for the other.
+        let at = if queues(2) && words.len() >= 6 {
+            2
+        } else if queues(1) && words.len() >= 5 {
+            1
+        } else {
+            words.retain(|w| !matches!(*w, "Recv-Q" | "Send-Q"));
+            other.push(words.join(" "));
+            continue;
+        };
+        words.drain(at..at + 2);
+        let process: Vec<String> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if at == 1 && i >= 3 {
+                    netstat_program(w).to_owned()
+                } else {
+                    without_ids(w)
+                }
+            })
+            .collect();
+        sockets.push(process.join(" "));
+    }
+    sockets.sort();
+    other.extend(sockets);
+    let mut out = other.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// netstat's `<pid>/<program>` as `<program>`; any other word as it is.
+fn netstat_program(word: &str) -> &str {
+    match word.split_once('/') {
+        Some((pid, program)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => {
+            program
+        }
+        _ => word,
+    }
+}
+
+/// ss's process column, `users:(("sshd",pid=812,fd=3))`, without each `,pid=<n>` and
+/// `,fd=<n>`.
+fn without_ids(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some(at) = rest.find(',') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let number = ["pid=", "fd="].iter().find_map(|key| {
+            let digits = after.strip_prefix(key)?;
+            let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+            (len > 0).then(|| &digits[len..])
+        });
+        if let Some(next) = number {
+            rest = next;
+        } else {
+            out.push(',');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// docker's `{{json .}}` lines with the keys `drop` removed: the relative times (`Up 3 hours`,
+/// `2 weeks ago`) that change by the hour. A line that is not a JSON object is kept as it is.
+fn docker_lines(text: &str, drop: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, end) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(body) {
+            Ok(mut object) => {
+                for key in drop {
+                    object.remove(*key);
+                }
+                out.push_str(&serde_json::Value::Object(object).to_string());
+            }
+            Err(_) => out.push_str(body),
+        }
+        out.push_str(end);
+    }
+    out
 }
 
 /// The lockfiles listed under each folder and their contents.
@@ -1478,6 +1591,102 @@ Version: 1
         }
     }
 
+    /// `ss -tulpn` as a server prints it, its queues and process ids given.
+    fn ss(queue: &str, pid: &str) -> String {
+        format!(
+            "Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n\
+             udp   UNCONN 0      0      127.0.0.53%lo:53     0.0.0.0:*         \
+             users:((\"systemd-resolve\",pid=5{pid},fd=13))\n\
+             tcp   LISTEN {queue}      4096   0.0.0.0:22         0.0.0.0:*         \
+             users:((\"sshd\",pid={pid},fd=3),(\"sshd\",pid=1{pid},fd=3))\n\
+             tcp   LISTEN 0      511    [::]:80            [::]:*\n"
+        )
+    }
+
+    #[test]
+    fn what_changes_while_the_same_sockets_and_containers_run_is_left_out() {
+        let collect = |listening: &str, uptime: &str| {
+            let containers = format!(
+                "{{\"ID\":\"c1\",\"Image\":\"redis:7\",\"Ports\":\"0.0.0.0:6379->6379/tcp\",\
+                 \"State\":\"running\",\"Status\":\"Up {uptime} (healthy)\",\
+                 \"RunningFor\":\"{uptime}\",\"CreatedAt\":\"2026-12-01 10:00:00 +0000 UTC\"}}\n"
+            );
+            let images = format!(
+                "{{\"Repository\":\"redis\",\"Tag\":\"7\",\"Digest\":\"sha256:ab\",\
+                 \"CreatedAt\":\"2026-11-01 10:00:00 +0000 UTC\",\"CreatedSince\":\"{uptime} ago\"}}\n\
+                 not json\n"
+            );
+            let text = answer(&[
+                ("os-release", "", 1),
+                ("kernel", "Linux", 0),
+                ("dpkg", "", 1),
+                ("apk", "", 1),
+                ("rpm", "", 127),
+                ("listening", listening, 0),
+                ("docker-containers", &containers, 0),
+                ("docker-images", &images, 0),
+            ])
+            .replace("@M@", "M");
+            read_answer(&text, "M").unwrap().files
+        };
+        let files = collect(&ss("0", "812"), "3 hours");
+        // Other queues, process ids and widths, and the lines in another order.
+        let later = ss("3", "907");
+        let mut lines: Vec<&str> = later.lines().collect();
+        lines[1..].reverse();
+        let later = format!("{}\n", lines.join("\n").replace("   ", "  "));
+        assert_eq!(collect(&later, "2 weeks"), files);
+
+        let file = |name: &str| &files.iter().find(|f| f.0 == name).unwrap().1;
+        assert_eq!(
+            file("server/listening.txt"),
+            "Netid State Local Address:Port Peer Address:Port Process\n\
+             tcp LISTEN 0.0.0.0:22 0.0.0.0:* users:((\"sshd\"),(\"sshd\"))\n\
+             tcp LISTEN [::]:80 [::]:*\n\
+             udp UNCONN 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\"))\n"
+        );
+        assert_eq!(
+            file("server/docker-containers.jsonl"),
+            "{\"CreatedAt\":\"2026-12-01 10:00:00 +0000 UTC\",\"ID\":\"c1\",\"Image\":\"redis:7\",\
+             \"Ports\":\"0.0.0.0:6379->6379/tcp\",\"State\":\"running\"}\n"
+        );
+        assert_eq!(
+            file("server/docker-images.jsonl"),
+            "{\"CreatedAt\":\"2026-11-01 10:00:00 +0000 UTC\",\"Digest\":\"sha256:ab\",\
+             \"Repository\":\"redis\",\"Tag\":\"7\"}\nnot json\n"
+        );
+    }
+
+    #[test]
+    fn netstat_lines_lose_their_queues_and_process_ids() {
+        let netstat = |queue: &str, pid: &str| {
+            format!(
+                "Active Internet connections (only servers)\n\
+                 Proto Recv-Q Send-Q Local Address  Foreign Address  State   PID/Program name\n\
+                 udp        0      0 0.0.0.0:68     0.0.0.0:*                {pid}/dhclient\n\
+                 tcp        {queue}      0 0.0.0.0:80     0.0.0.0:*        LISTEN  {pid}/nginx: master\n\
+                 tcp6       0      0 :::22          :::*             LISTEN  -"
+            )
+        };
+        let normalised = listening_sockets(&netstat("0", "812"));
+        assert_eq!(normalised, listening_sockets(&netstat("12", "9")));
+        assert_eq!(
+            normalised,
+            "Active Internet connections (only servers)\n\
+             Proto Local Address Foreign Address State PID/Program name\n\
+             tcp 0.0.0.0:80 0.0.0.0:* LISTEN nginx: master\n\
+             tcp6 :::22 :::* LISTEN -\n\
+             udp 0.0.0.0:68 0.0.0.0:* dhclient"
+        );
+        // Not ids: kept as they are.
+        assert_eq!(without_ids("a,pid=,fd=x,b=1,pid=2"), "a,pid=,fd=x,b=1");
+        assert_eq!(netstat_program("/usr/bin/x"), "/usr/bin/x");
+        assert_eq!(netstat_program("12a/x"), "12a/x");
+        // Too few words for either layout.
+        assert_eq!(listening_sockets("tcp 0 0 a:1"), "tcp 0 0 a:1");
+        assert_eq!(listening_sockets("tcp L 0 0 a:1"), "tcp L 0 0 a:1");
+    }
+
     #[test]
     fn missing_socket_tools_are_a_gap_but_missing_docker_is_not() {
         let text = answer(&[
@@ -1602,8 +1811,8 @@ Version: 1
     /// boundary, and the cut is noted.
     #[test]
     fn long_parts_are_cut_whole_lines_or_packages_at_their_limit() {
-        // 40 bytes a line, so 1 MiB is not a line boundary.
-        let line = format!("tcp LISTEN 0 4096 0.0.0.0:{:>9} *:*\n", 22);
+        // 40 bytes a line, so 1 MiB is not a line boundary, and one `listening_sockets` keeps.
+        let line = format!("tcp LISTEN 0.0.0.0:{:0>9} *:* users:\n", 22);
         assert_eq!(line.len(), 40);
         let listening = line.repeat((1 << 20) / 40 + 2);
         // Paragraphs of one length, with the blank line after each: 32 MiB is not a boundary.

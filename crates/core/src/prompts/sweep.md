@@ -49,8 +49,7 @@ You are checking {{target}} for known vulnerabilities. Everything you need is in
   `launchd:<domain>/<label>`: its `launchd` says its `domain` (`system` runs as root unless
   it names a user, `gui` and `user` run as this user), where it was `loaded_from` (a property
   list outside the launch folders, or launchd's note `(submitted by smd...)` for a helper an
-  app registered), its `state` (`running` or `not running`, loaded either way),
-  `parent_bundle` (the app that registered it) and `why` Vigil lists it), its
+  app registered), `parent_bundle` (the app that registered it) and `why` Vigil lists it), its
   `label`, the `program` launchd starts and its `arguments`, the `scripts` an interpreter runs
   (its first argument that is a file path, unless inline code such as `-c` comes first, and,
   through `env`, an interpreter given by its full path and that interpreter's script),
