@@ -51,9 +51,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::thread;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -69,6 +70,7 @@ use crate::inventory::host::account::Account;
 use crate::inventory::host::background::Place;
 use crate::inventory::host::browsers::BrowserExtension;
 use crate::inventory::host::startup::StartupFile;
+use crate::parallel;
 use crate::paths;
 
 mod account;
@@ -1494,36 +1496,9 @@ impl<'a> Checker<'a> {
         inputs: &[T],
         read: impl Fn(&T) -> R + Sync,
     ) -> Vec<Option<R>> {
-        let next = AtomicUsize::new(0);
-        let read_some = || {
-            let mut done = Vec::new();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(input) = inputs.get(i) else {
-                    return done;
-                };
-                if self.cancel.is_cancelled() {
-                    return done;
-                }
-                done.push((i, read(input)));
-            }
-        };
-        let mut results: Vec<Option<R>> =
-            std::iter::repeat_with(|| None).take(inputs.len()).collect();
-        thread::scope(|scope| {
-            let readers: Vec<_> = (0..READERS.min(inputs.len()))
-                .map(|_| scope.spawn(read_some))
-                .collect();
-            for reader in readers {
-                let done = reader
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                for (i, result) in done {
-                    results[i] = Some(result);
-                }
-            }
-        });
-        results
+        parallel::map(inputs, READERS, |input| {
+            (!self.cancel.is_cancelled()).then(|| read(input))
+        })
     }
 }
 
