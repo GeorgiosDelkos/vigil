@@ -17,6 +17,7 @@
 //! - A plan is applied once: `applied.json` in its review folder is written before anything
 //!   changes, and records what each run came to when it ends.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
@@ -143,11 +144,11 @@ impl Applied {
 /// after each scheduled sweep; the user was told of it once. Reasons and summaries are not
 /// compared: the agent words them anew each time.
 pub fn worth_notifying(previous: Option<&SavedPlan>, plan: &Plan) -> bool {
-    let proposed = |plan: &Plan| -> BTreeSet<(FindingKey, bool)> {
+    let proposed = |plan: &Plan| -> BTreeMap<FindingKey, Decision> {
         plan.items
             .iter()
             .filter(|i| i.decision != Decision::Leave)
-            .map(|i| (i.key, i.decision == Decision::Fix))
+            .map(|i| (i.key, i.decision))
             .collect()
     };
     let now = proposed(plan);
