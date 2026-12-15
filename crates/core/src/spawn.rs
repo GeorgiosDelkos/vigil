@@ -9,9 +9,15 @@
 //! makes the pipes inside `spawn`, while the children themselves still run side by side.
 //!
 //! Every child the core starts outside tests goes through [`spawn_locked`]: the inventory
-//! sources, OSV and GitHub downloads, host checks and agents run on several threads, and the
+//! sources, GitHub's `gh` calls, host checks and agents run on several threads, and the
 //! menu-bar app runs a sweep while other commands start their own children. The app starts
 //! its own children through it too.
+//!
+//! Known limits. TCP sockets are also made in two steps on macOS (`socket()`, then
+//! close-on-exec), so a socket a feed thread opens at the moment a child starts can leak into
+//! that child. Nothing hangs from it, since nothing waits for EOF on a socket; closing that gap
+//! too would need `POSIX_SPAWN_CLOEXEC_DEFAULT`, which std does not use. Children started
+//! inside dependencies (the Tauri updater's restart) cannot take the lock.
 
 use std::io;
 use std::process::Child;
@@ -37,8 +43,8 @@ pub fn spawn_locked(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
-/// Runs `command` as [`Command::output`] does, stdin closed and stdout and stderr captured,
-/// started through [`spawn_locked`].
+/// Runs `command` as [`Command::output`] does, started through [`spawn_locked`]. It always
+/// sets stdin to null and stdout and stderr to piped, replacing any stdio the caller set.
 pub(crate) fn output_locked(command: &mut Command) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
