@@ -41,11 +41,11 @@ grep -o 'vigil/fix-[0-9a-f]*-[0-9T.]*Z' PROMPT.md | head -n 1 > "$CLAUDE_FAKE_CO
 report() {
   printf '{"key": "%s", "outcome": "%s", "summary": "%s"}\n' "$1" "$2" "$3" >> results.jsonl
 }
-# One issue about `{"$1": "$2"}`, of severity $3.
+# One issue about `{"$1": "$2"}`, of severity $3, naming its fix as the prompts ask.
 issue() {
-  printf '{"findings": [], "issues": [{"subject": {"%s": "%s"}, "severity": "%s",
-    "evidence": "e", "explanation": "x",
-    "fix": {"summary": "s", "steps": [], "commands": []}}]}\n' "$1" "$2" "$3" > findings.json
+  printf '{"fixes": {"f": {"summary": "s", "steps": [], "commands": []}},
+    "findings": [], "issues": [{"subject": {"%s": "%s"}, "severity": "%s",
+    "evidence": "e", "explanation": "x", "fix": "f"}]}\n' "$1" "$2" "$3" > findings.json
 }
 # The first "path" in the JSON lines file $1 that ends with $2.
 path() { grep -o '"path":"[^"]*'"$2"'"' "$1" | head -n 1 | cut -d'"' -f4; }

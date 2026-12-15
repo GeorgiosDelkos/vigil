@@ -194,7 +194,12 @@ Write `findings.json` in this folder, following `findings.schema.json`:
   different severity than the source's, say why in `evidence`.
 - `confidence` is `confirmed` when the installed version is in the affected range or you
   verified the issue, `likely` when you believe it is affected but cannot be certain.
-- The `fix` names the safest change that removes the issue, with exact commands. They are
+- Write each fix once in `fixes`, under an id you choose (`"openssl"`, at most 64
+  characters), and set each finding's and issue's `fix` to that id: the findings of one
+  component that one upgrade fixes all name the same fix. Entries that need different fixes
+  (one with no fixed release) name different ones. Every fix in `fixes` is named at least
+  once. An issue's fix has no commands, so an issue never names a fix that has them.
+- Each fix names the safest change that removes the issue, with exact commands. They are
   shown to the user, never run now. Each command is one line of printable ASCII with single
   spaces, at most 300 characters, and one command: no `;`, `|`, `&`, `<`, `>`, backticks, `$`
   or `\`, except the nvm form below. Describe a path with other characters in `steps` instead.
