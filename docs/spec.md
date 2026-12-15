@@ -1368,6 +1368,23 @@ models` is experimental and Gemini CLI lists none). The provider is fixed by the
 (Anthropic, xAI, OpenAI, Google) except for opencode, whose `provider/model` names group its
 models by provider.
 
+Per-job model and effort (2026-12-15): `[jobs.<job>.<agent>]` with `<job>` one of `sweep`,
+`review` and `fix` (a Fix all is a `fix`) sets `model`, which replaces the agent's `[models]`
+entry for that job only, and `effort`, a reasoning-effort level; either can be left out. A
+config without `[jobs]` runs every job exactly as before, and no default model changed. The
+effort flag goes right after the model, only to a CLI that has one, checked on 2026-12-15:
+`claude --effort` (2.1.347: low, medium, high, xhigh, max), `grok --reasoning-effort` (1.0.106
+and its headless-mode guide: none, minimal, low, medium, high, xhigh, max), `opencode run
+--variant` (1.19.6, the provider's variant). Gemini CLI has no such flag, and codex sets it only
+through `-c model_reasoning_effort=...`, unverified here as codex is not installed; for both,
+an `effort` is accepted and ignored (`vigil config` says so, and the settings show no effort
+field for them). An effort level is 1-32 ASCII letters, digits, `-` and `_`, never starting
+with `-`; which levels a model takes is the CLI's to check. The effort a sweep or review ran
+with is part of the record compared before its verdict or decisions are reused
+(`judged-by.json`, `decided.json`), left out when none was set so earlier records still match;
+a fix's question says it ("claude with the model opus at high effort"). In the settings the
+three jobs' fields are folded under the model, open once one is set, and saved per job.
+
 The prompt argument is one line pointing at `PROMPT.md` in the bundle, so the real prompt is a
 file the user can read and edit (`prompts/sweep.md` in the data dir, copied from the built-in
 default on first use). The agent's stdout and stderr go to `agent-<attempt>.log` beside the

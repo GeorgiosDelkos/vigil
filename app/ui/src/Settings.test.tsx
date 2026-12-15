@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-lib
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Settings } from "./Settings.tsx";
-import { settingsView } from "./fixtures.ts";
+import { JOBS, settingsView } from "./fixtures.ts";
 import type { UpdateView } from "./overview.ts";
 import type { Section, SettingsView } from "./settings.ts";
 
@@ -492,6 +492,8 @@ describe("the model", () => {
       default: false,
       listed: true,
       hint: "Another model",
+      jobs: JOBS,
+      efforts: null,
       providers: [
         {
           name: "opencode",
@@ -719,6 +721,8 @@ describe("the model", () => {
         listed: false,
         hint: "Model name, as --model takes it",
         providers: [],
+        jobs: JOBS,
+        efforts: null,
       },
     });
     answer({ settings_data: () => gemini });
@@ -740,6 +744,88 @@ describe("the model", () => {
     open("agent");
     expect((await menu("model")).value).toBe("ollama/gemma4:e4b");
     expect(document.getElementById("provider")).toBeNull();
+  });
+});
+
+/** Claude Code chosen, with `jobs` as Rust sends them. */
+const claude = (jobs = JOBS) =>
+  settingsView({
+    model: {
+      agent: "claude",
+      default: true,
+      listed: true,
+      hint: "Another model",
+      providers: [],
+      jobs,
+      efforts: "low, medium, high, xhigh or max",
+    },
+  });
+
+describe("per-job models", () => {
+  it("are folded away until one is set, and save a job's model and effort together", async () => {
+    const set = JOBS.map((j) => (j.job === "fix" ? { ...j, model: "haiku", effort: "high" } : j));
+    answer({ settings_data: () => claude(), save: () => claude(set) });
+    open("agent");
+    const sweeps = (await screen.findByLabelText("Model for sweeps")) as HTMLInputElement;
+    const details = sweeps.closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(within(details).getByText("Per-job models")).toBeTruthy();
+    expect(sweeps.placeholder).toBe("Same as default");
+    expect(described(sweeps)).toMatch(
+      /Blank runs the model above.*low, medium, high, xhigh or max/,
+    );
+    expect(screen.getByLabelText("Model for reviews")).toBeTruthy();
+
+    const fixes = screen.getByLabelText("Model for fixes") as HTMLInputElement;
+    const effort = screen.getByLabelText("Effort for fixes") as HTMLInputElement;
+    const save = within(fixes.form as HTMLFormElement).getByText("Save") as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.input(fixes, { target: { value: "haiku" } });
+    fireEvent.input(effort, { target: { value: "high" } });
+    expect(save.disabled).toBe(false);
+    fireEvent.submit(fixes.form as HTMLFormElement);
+    await screen.findByText("Saved");
+    expect(invoke).toHaveBeenCalledWith("save", {
+      setting: { kind: "job", job: "fix", agent: "claude", model: "haiku", effort: "high" },
+    });
+    expect(screen.getByText("Per-job models (1 set)")).toBeTruthy();
+    expect((screen.getByLabelText("Model for fixes") as HTMLInputElement).value).toBe("haiku");
+    expect((screen.getByLabelText("Effort for fixes") as HTMLInputElement).value).toBe("high");
+  });
+
+  it("are open when one is set, and clearing one saves it blank", async () => {
+    const set = JOBS.map((j) => (j.job === "sweep" ? { ...j, model: "sonnet" } : j));
+    answer({ settings_data: () => claude(set), save: () => Promise.reject("refused") });
+    open("agent");
+    const sweeps = (await screen.findByLabelText("Model for sweeps")) as HTMLInputElement;
+    expect((sweeps.closest("details") as HTMLDetailsElement).open).toBe(true);
+    expect(sweeps.value).toBe("sonnet");
+    fireEvent.input(sweeps, { target: { value: "" } });
+    fireEvent.submit(sweeps.form as HTMLFormElement);
+    await screen.findByText(/refused/);
+    expect(invoke).toHaveBeenCalledWith("save", {
+      setting: { kind: "job", job: "sweep", agent: "claude", model: "", effort: "" },
+    });
+    expect(sweeps.value, "a refused save keeps what was typed").toBe("");
+  });
+
+  it("show no effort field for an agent that takes none", async () => {
+    const codex = settingsView({
+      model: {
+        agent: "codex",
+        default: true,
+        listed: false,
+        hint: "Model name, as --model takes it",
+        providers: [],
+        jobs: JOBS,
+        efforts: null,
+      },
+    });
+    answer({ settings_data: () => codex });
+    open("agent");
+    const sweeps = await screen.findByLabelText("Model for sweeps");
+    expect(screen.queryByLabelText("Effort for sweeps")).toBeNull();
+    expect(described(sweeps)).toMatch(/takes no effort level/);
   });
 });
 
