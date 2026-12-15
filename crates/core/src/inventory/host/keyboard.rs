@@ -51,10 +51,10 @@ use crate::inventory::InventoryError;
 use crate::inventory::InventorySource;
 use crate::inventory::command;
 use crate::inventory::host::Bundled;
+use crate::inventory::host::Checker;
 use crate::inventory::host::PLIST_LIMIT;
 use crate::inventory::host::Signature;
 use crate::inventory::host::bundle_executable;
-use crate::inventory::host::checked;
 use crate::inventory::host::satisfies;
 use crate::inventory::host::text;
 use crate::paths;
@@ -494,7 +494,7 @@ fn signature(inventory: &mut Inventory, file: PathBuf, cancel: &Cancel) -> Signa
         Some(Ok(Bundled::Codeless(_)) | Err(_)) | None => file,
     };
     let mut failures = Vec::new();
-    let checked = checked(program, cancel, &mut failures);
+    let checked = Checker::new(cancel).check(program, &mut failures);
     for e in failures {
         inventory.fail(InventorySource::KeyboardAccess, e);
     }

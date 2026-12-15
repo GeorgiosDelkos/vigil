@@ -476,6 +476,10 @@ the app reads code signatures itself (`inventory/host.rs`) and writes four bundl
   tests' Mac sweeps then ran past the mutation job's time limit on a GitHub runner. KnockKnock
   validates the same way, with `kSecCSDoNotValidateResources`
   ([Results/File.m](https://github.com/objective-see/KnockKnock/blob/914f2c0c2d3f058f40b6d98ed303e8a1a6715eb3/Results/File.m#L44)).
+- A file several items run (a helper that many jobs start) is checked once per sweep, and
+  up to six items are read at a time, most of which is waiting on `codesign`. The bundle
+  lists them in the same order either way. A check that could not run is not kept: the next
+  item that runs the file checks it again.
 - An item's key is its path plus what it runs: the program's and script's paths and
   identities, the arguments, the environment, the user and run-at-load. A file's identity is
   its team for a Developer ID or App Store certificate, otherwise its content (CDHash or
