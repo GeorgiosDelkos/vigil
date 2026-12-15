@@ -104,6 +104,48 @@ fn default_config_summary() {
 }
 
 #[test]
+fn config_prints_the_chosen_agent_s_models_and_effort_levels() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("config.toml"),
+        r#"
+        agent = "codex"
+        models.codex = "gpt-6"
+        models.claude = "opus"
+        [jobs.sweep.codex]
+        model = "gpt-6-mini"
+        [jobs.fix.codex]
+        effort = "high"
+        [jobs.review.claude]
+        model = "haiku"
+        "#,
+    )
+    .unwrap();
+    let out = run(tmp.path(), &["config"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "agent: codex\n\
+         model: gpt-6\n\
+         sweep model: gpt-6-mini\n\
+         fix effort: high (ignored: codex takes no effort level)\n\
+         schedule: manual\n\
+         history: all\n"
+    );
+
+    fs::write(
+        tmp.path().join("config.toml"),
+        "agent = \"claude\"\n[jobs.review.claude]\neffort = \"max\"\n",
+    )
+    .unwrap();
+    let out = run(tmp.path(), &["config"]);
+    assert_eq!(
+        text(&out.stdout),
+        "agent: claude\nreview effort: max\nschedule: manual\nhistory: all\n"
+    );
+}
+
+#[test]
 fn invalid_config_lists_every_problem() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(

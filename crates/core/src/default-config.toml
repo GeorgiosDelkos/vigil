@@ -7,6 +7,14 @@
 # its own default. opencode names the provider too: opencode = "ollama/gemma4:e4b".
 [models]
 
+# A sweep, review or fix can run another model than the one above, and an effort level where
+# the CLI takes one (claude, grok, opencode; codex and gemini ignore it). Either left out
+# falls back: the model to the one above, the effort to the CLI's own default.
+#
+# [jobs.sweep.claude]
+# model = "sonnet"
+# effort = "low"
+
 # Sweep automatically every N hours (every_hours = 24). Leave it unset to sweep only on
 # demand. After each scheduled sweep the agent reviews what is open and plans what to fix,
 # dismiss or leave, for you to approve; review = false turns that off.

@@ -41,6 +41,16 @@ export type SettingsView = {
     }[];
     readonly listed: boolean;
     readonly hint: string;
+    /** Each job's own model and effort level; blank when unset. */
+    readonly jobs: readonly {
+      readonly job: "sweep" | "review" | "fix";
+      readonly label: string;
+      readonly effort_label: string;
+      readonly model: string;
+      readonly effort: string;
+    }[];
+    /** The effort levels to suggest, or null when the agent's CLI takes none. */
+    readonly efforts: string | null;
   } | null;
   readonly schedule: {
     readonly automatic: boolean;
@@ -87,4 +97,11 @@ export type Setting =
   | { readonly kind: "remove_repo"; readonly repo: string }
   | { readonly kind: "add_server"; readonly ssh: string }
   | { readonly kind: "remove_server"; readonly name: string }
-  | { readonly kind: "model"; readonly agent: string; readonly model: string | null };
+  | { readonly kind: "model"; readonly agent: string; readonly model: string | null }
+  | {
+      readonly kind: "job";
+      readonly job: "sweep" | "review" | "fix";
+      readonly agent: string;
+      readonly model: string | null;
+      readonly effort: string | null;
+    };

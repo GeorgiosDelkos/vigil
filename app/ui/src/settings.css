@@ -595,6 +595,33 @@ button.srow:active:not(:disabled) {
   display: flex;
   gap: var(--space-8);
 }
+/* Per-job models, folded under the model until opened or set. */
+.fld-more {
+  padding: var(--space-12);
+  border-top: 0.5px solid var(--hair);
+}
+.fld-more[open] > * + * {
+  margin-top: var(--space-8);
+}
+.fld-more summary {
+  cursor: default;
+  font: 500 var(--text-13) / var(--leading-13) var(--ui);
+  color: var(--l1);
+}
+.fld-more .job {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.fld-more .job label {
+  font-size: var(--text-11);
+  line-height: var(--leading-11);
+  color: var(--l2);
+}
+.fld-custom .field.effort {
+  width: calc(3 * var(--space-24));
+  flex: none;
+}
 .menu-pick {
   position: relative;
   display: flex;
