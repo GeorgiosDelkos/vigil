@@ -977,12 +977,15 @@ Values that change on almost every sweep and say nothing about security are left
 bundle, or reduced to what does not change, so an unchanged target compares equal (decided
 2026-12-15). Each is read by no check, prompt, schema, report or app view:
 
-- Servers: `docker ps`'s `Status` (`Up 3 hours (healthy)`) and `RunningFor`, and `docker
-  images`' `CreatedSince` (`2 weeks ago`); `State`, `CreatedAt`, image, digest, ports and
-  the rest stay, each line re-written as compact JSON with its keys sorted. In `ss -tulpn` or
-  `netstat -tulpn`, the `Recv-Q` and `Send-Q` columns and the process ids and descriptors
-  (`pid=`, `fd=`, netstat's `<pid>/`); protocol, state, addresses, ports and process names
-  stay. Columns are joined by one space and the socket lines sorted, after the header lines.
+- Servers: `docker ps`'s `RunningFor` and `docker images`' `CreatedSince` (`2 weeks ago`)
+  are left out, and `Status` keeps what it says without its time: `Up (unhealthy)` for `Up 3
+  hours (unhealthy)`, `Restarting (137)` for `Restarting (137) 5 seconds ago`, `Exited (1)`,
+  `Up (Paused)`. The comma-joined `Networks` and `Labels`, which docker lists from a map in no
+  fixed order, are sorted. `State`, `CreatedAt`, image, digest, ports and the rest stay, each
+  line re-written as compact JSON with its keys sorted. In `ss -tulpn` or `netstat -tulpn`,
+  the `Recv-Q` and `Send-Q` columns and the process ids and descriptors (`pid=`, `fd=`,
+  netstat's `<pid>/`) are left out; protocol, state, addresses, ports and process names stay.
+  Columns are joined by one space and the socket lines sorted, after the header lines.
 - GitHub: the repository's `pushed_at`, which every push changes, Vigil's own fix branches
   among them; each alert's `updated_at` and a code scanning alert's
   `most_recent_instance.commit_sha`, the newest commit analysed. State, severity, rule,

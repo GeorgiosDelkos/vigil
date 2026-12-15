@@ -423,7 +423,7 @@ fn read_answer(stdout: &str, marker: &str) -> Result<Collected, ServerError> {
     optional_file(
         &mut collected,
         (&containers, "docker-containers.jsonl", "docker ps"),
-        |text| docker_lines(text, &["RunningFor", "Status"]),
+        |text| docker_lines(text, &["RunningFor"]),
     );
     optional_file(
         &mut collected,
@@ -544,26 +544,80 @@ fn without_ids(word: &str) -> String {
     out
 }
 
-/// docker's `{{json .}}` lines with the keys `drop` removed: the relative times (`Up 3 hours`,
-/// `2 weeks ago`) that change by the hour. A line that is not a JSON object is kept as it is.
+/// docker's `{{json .}}` lines with the keys `drop` removed (the relative times `RunningFor`
+/// and `CreatedSince`, which change by the hour), `Status` without its time ([`stable_status`]),
+/// and the comma-joined `Networks` and `Labels` sorted, which docker lists in no fixed order. A
+/// line that is not a JSON object is kept as it is.
 fn docker_lines(text: &str, drop: &[&str]) -> String {
+    use serde_json::Value;
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (body, end) = line
             .strip_suffix('\n')
             .map_or((line, ""), |body| (body, "\n"));
-        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(body) {
+        match serde_json::from_str::<serde_json::Map<String, Value>>(body) {
             Ok(mut object) => {
                 for key in drop {
                     object.remove(*key);
                 }
-                out.push_str(&serde_json::Value::Object(object).to_string());
+                for (key, value) in &mut object {
+                    let Value::String(text) = value else {
+                        continue;
+                    };
+                    *text = match key.as_str() {
+                        "Status" => stable_status(text),
+                        "Networks" => sorted_list(text, |_| true),
+                        // A label's value may hold a comma: a piece without `=` goes on with
+                        // the label before it.
+                        "Labels" => sorted_list(text, |piece| piece.contains('=')),
+                        _ => continue,
+                    };
+                }
+                out.push_str(&Value::Object(object).to_string());
             }
             Err(_) => out.push_str(body),
         }
         out.push_str(end);
     }
     out
+}
+
+/// A container's `Status` without its time, which changes by the minute, keeping what it says:
+/// `Up (unhealthy)` for `Up 3 hours (unhealthy)`, `Restarting (137)` for `Restarting (137) 5
+/// seconds ago`, `Exited (1)` for `Exited (1) 2 days ago`. A status with no time (`Created`,
+/// `Removal In Progress`) stays as it is.
+fn stable_status(status: &str) -> String {
+    if !status.starts_with("Up ") && !status.ends_with(" ago") {
+        return status.to_owned();
+    }
+    let mut out = status.split(' ').next().unwrap_or(status).to_owned();
+    let mut rest = status;
+    while let Some(open) = rest.find('(') {
+        let Some(close) = rest[open..].find(')') else {
+            break;
+        };
+        out.push(' ');
+        out.push_str(&rest[open..=open + close]);
+        rest = &rest[open + close + 1..];
+    }
+    out
+}
+
+/// A comma-joined list sorted, its items starting at each piece `starts` accepts (and at the
+/// first piece).
+fn sorted_list(text: &str, starts: impl Fn(&str) -> bool) -> String {
+    let mut items: Vec<String> = Vec::new();
+    for piece in text.split(',') {
+        match items.last_mut() {
+            Some(item) if !starts(piece) => {
+                item.push(',');
+                item.push_str(piece);
+            }
+            _ => items.push(piece.to_owned()),
+        }
+    }
+    items.sort();
+    items.join(",")
 }
 
 /// The lockfiles listed under each folder and their contents.
@@ -1606,10 +1660,11 @@ Version: 1
 
     #[test]
     fn what_changes_while_the_same_sockets_and_containers_run_is_left_out() {
-        let collect = |listening: &str, uptime: &str| {
+        let collect = |listening: &str, uptime: &str, networks: &str, labels: &str| {
             let containers = format!(
                 "{{\"ID\":\"c1\",\"Image\":\"redis:7\",\"Ports\":\"0.0.0.0:6379->6379/tcp\",\
                  \"State\":\"running\",\"Status\":\"Up {uptime} (healthy)\",\
+                 \"Networks\":\"{networks}\",\"Labels\":\"{labels}\",\
                  \"RunningFor\":\"{uptime}\",\"CreatedAt\":\"2026-12-01 10:00:00 +0000 UTC\"}}\n"
             );
             let images = format!(
@@ -1630,13 +1685,14 @@ Version: 1
             .replace("@M@", "M");
             read_answer(&text, "M").unwrap().files
         };
-        let files = collect(&ss("0", "812"), "3 hours");
+        let files = collect(&ss("0", "812"), "3 hours", "front,back", "b=2,a=x,y");
         // Other queues, process ids and widths, and the lines in another order.
         let later = ss("3", "907");
         let mut lines: Vec<&str> = later.lines().collect();
         lines[1..].reverse();
         let later = format!("{}\n", lines.join("\n").replace("   ", "  "));
-        assert_eq!(collect(&later, "2 weeks"), files);
+        // And the networks and labels in another order, as docker lists them from a map.
+        assert_eq!(collect(&later, "2 weeks", "back,front", "a=x,y,b=2"), files);
 
         let file = |name: &str| &files.iter().find(|f| f.0 == name).unwrap().1;
         assert_eq!(
@@ -1649,12 +1705,59 @@ Version: 1
         assert_eq!(
             file("server/docker-containers.jsonl"),
             "{\"CreatedAt\":\"2026-12-01 10:00:00 +0000 UTC\",\"ID\":\"c1\",\"Image\":\"redis:7\",\
-             \"Ports\":\"0.0.0.0:6379->6379/tcp\",\"State\":\"running\"}\n"
+             \"Labels\":\"a=x,y,b=2\",\"Networks\":\"back,front\",\
+             \"Ports\":\"0.0.0.0:6379->6379/tcp\",\"State\":\"running\",\
+             \"Status\":\"Up (healthy)\"}\n"
         );
         assert_eq!(
             file("server/docker-images.jsonl"),
             "{\"CreatedAt\":\"2026-11-01 10:00:00 +0000 UTC\",\"Digest\":\"sha256:ab\",\
              \"Repository\":\"redis\",\"Tag\":\"7\"}\nnot json\n"
+        );
+    }
+
+    #[test]
+    fn a_container_status_keeps_its_state_health_and_exit_code_without_its_time() {
+        for (status, stable) in [
+            ("Up 3 hours (unhealthy)", "Up (unhealthy)"),
+            ("Up 2s (health: starting)", "Up (health: starting)"),
+            ("Up About a minute (healthy)", "Up (healthy)"),
+            ("Up Less than a second", "Up"),
+            ("Up 5 minutes (Paused)", "Up (Paused)"),
+            ("Restarting (137) 5 seconds ago", "Restarting (137)"),
+            ("Exited (1) 2 days ago", "Exited (1)"),
+            ("Created", "Created"),
+            ("Removal In Progress", "Removal In Progress"),
+            ("Up 1 hour (unclosed", "Up"),
+        ] {
+            assert_eq!(stable_status(status), stable, "{status}");
+            let line = |status: &str| format!("{{\"Status\":\"{status}\",\"Size\":3}}\n");
+            assert_eq!(
+                docker_lines(&line(status), &[]),
+                format!("{{\"Size\":3,\"Status\":\"{stable}\"}}\n")
+            );
+        }
+        assert_eq!(sorted_list("c,a,b", |_| true), "a,b,c");
+        assert_eq!(sorted_list("z=1,a=1,2", |p| p.contains('=')), "a=1,2,z=1");
+        assert_eq!(sorted_list("", |_| true), "");
+    }
+
+    #[test]
+    fn ss_lines_without_a_process_column_lose_their_queues() {
+        let ss = |queue: &str| {
+            format!(
+                "Netid  State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port\n\
+                 tcp    LISTEN  {queue}       128     0.0.0.0:22          0.0.0.0:*\n\
+                 tcp    LISTEN  0       4096    127.0.0.1:631       0.0.0.0:*\n"
+            )
+        };
+        let normalised = listening_sockets(&ss("0"));
+        assert_eq!(normalised, listening_sockets(&ss("5")));
+        assert_eq!(
+            normalised,
+            "Netid State Local Address:Port Peer Address:Port\n\
+             tcp LISTEN 0.0.0.0:22 0.0.0.0:*\n\
+             tcp LISTEN 127.0.0.1:631 0.0.0.0:*\n"
         );
     }
 

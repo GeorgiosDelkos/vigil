@@ -905,7 +905,7 @@ fn servers_are_swept_after_the_repositories() {
     let containers = fs::read_to_string(dir.join("bundle/server/docker-containers.jsonl")).unwrap();
     assert_eq!(
         containers,
-        "{\"Image\":\"redis:7\",\"State\":\"running\"}\n"
+        "{\"Image\":\"redis:7\",\"State\":\"running\",\"Status\":\"Up\"}\n"
     );
     let system = fs::read_to_string(dir.join("bundle/server/system.json")).unwrap();
     assert!(system.contains("\"Debian:12\""), "{system}");
