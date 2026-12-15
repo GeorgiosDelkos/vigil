@@ -23,9 +23,12 @@ use crate::feeds::OsvAdvisory;
 use crate::feeds::OsvQuery;
 use crate::feeds::RecordFailure;
 use crate::feeds::Source;
+use crate::feeds::cache::Cache;
 use crate::feeds::cache_key;
+use crate::feeds::http::Http;
 use crate::feeds::http::decode;
 use crate::feeds::in_window;
+use crate::parallel;
 
 /// OSV's documented maximum number of queries in one `querybatch` request.
 const BATCH: usize = 1000;
@@ -56,17 +59,27 @@ pub(super) fn fetch(
     // Without the catalog nothing is known to be exploited, so thinning would keep nothing of a
     // crowded query: every advisory stays instead, and the sweep notes the missing catalog.
     let crowded = kev.map_or_else(Vec::new, |kev| thin_crowded(&mut ids, kev));
+    let ids: Vec<(String, Queried)> = ids.into_iter().collect();
+    let records = Records {
+        http: &feeds.http,
+        cache: &feeds.cache,
+        base: &feeds.endpoints.osv,
+    };
+    // Each record is its own request, so several go at once; results keep id order.
+    let fetched = parallel::map(&ids, parallel::DOWNLOADS, |(id, queried)| {
+        records.record(id, queried.modified)
+    });
     let mut advisories = Vec::with_capacity(ids.len());
     let mut failures = Vec::new();
     let mut stale = Vec::new();
-    for (id, queried) in ids {
+    for ((id, queried), fetched) in ids.into_iter().zip(fetched) {
         let packages = || queried.queries.iter().map(|q| q.package.clone()).collect();
         // One bad record must not hide the others: keep going and report it.
         let Record {
             header,
             raw,
             stale: why,
-        } = match record(feeds, &id, queried.modified) {
+        } = match fetched {
             Ok(fetched) => fetched,
             Err(error) => {
                 failures.push(RecordFailure {
@@ -232,51 +245,59 @@ struct Record {
     stale: Option<FeedError>,
 }
 
-/// Returns the record for `id`, from the cache unless OSV says it changed since. When asking
-/// fails, a cached copy is returned with the error as `stale`: an older record is closer to the
-/// truth than none, and dropping it would hide the advisory for that sweep.
-fn record(feeds: &Feeds, id: &str, modified: Option<Timestamp>) -> Result<Record, FeedError> {
-    let key = cache_key(id)?;
-    let cached: Option<Box<RawValue>> = feeds.cache.read("osv", key)?;
-    let cached = cached.and_then(|raw| {
-        let header = serde_json::from_str::<Header>(raw.get()).ok()?;
-        (header.id == id).then_some((header, raw))
-    });
-    let (header, raw, stale) = match cached {
-        Some((header, raw)) if modified.is_some_and(|m| header.modified >= m) => {
-            (header, raw, None)
-        }
-        cached => {
-            let url = format!("{}/v1/vulns/{key}", feeds.endpoints.osv);
-            match (request_record(feeds, &url, id), cached) {
-                (Ok((header, raw)), _) => {
-                    feeds.cache.write("osv", key, &raw)?;
-                    (header, raw, None)
-                }
-                (Err(error), Some((header, raw))) => (header, raw, Some(error)),
-                (Err(error), None) => return Err(error),
-            }
-        }
-    };
-    Ok(Record { header, raw, stale })
+/// What fetching a record needs, without the rest of [`Feeds`]: its NVD pacing cells cannot be
+/// shared between the threads that fetch records side by side.
+#[derive(Debug)]
+struct Records<'a> {
+    http: &'a Http,
+    cache: &'a Cache,
+    /// OSV's base URL.
+    base: &'a str,
 }
 
-/// GETs the record for `id` from `url` and checks that it is that record.
-fn request_record(
-    feeds: &Feeds,
-    url: &str,
-    id: &str,
-) -> Result<(Header, Box<RawValue>), FeedError> {
-    let text = feeds.http.get(url, &[], &[])?;
-    let raw: Box<RawValue> = decode(url, &text)?;
-    let header: Header = decode(url, raw.get())?;
-    if header.id != id {
-        return Err(FeedError::Unexpected {
-            url: url.to_owned(),
-            what: "the record's id differs from the id requested",
+impl Records<'_> {
+    /// Returns the record for `id`, from the cache unless OSV says it changed since. When
+    /// asking fails, a cached copy is returned with the error as `stale`: an older record is
+    /// closer to the truth than none, and dropping it would hide the advisory for that sweep.
+    fn record(&self, id: &str, modified: Option<Timestamp>) -> Result<Record, FeedError> {
+        let key = cache_key(id)?;
+        let cached: Option<Box<RawValue>> = self.cache.read("osv", key)?;
+        let cached = cached.and_then(|raw| {
+            let header = serde_json::from_str::<Header>(raw.get()).ok()?;
+            (header.id == id).then_some((header, raw))
         });
+        let (header, raw, stale) = match cached {
+            Some((header, raw)) if modified.is_some_and(|m| header.modified >= m) => {
+                (header, raw, None)
+            }
+            cached => {
+                let url = format!("{}/v1/vulns/{key}", self.base);
+                match (self.request(&url, id), cached) {
+                    (Ok((header, raw)), _) => {
+                        self.cache.write("osv", key, &raw)?;
+                        (header, raw, None)
+                    }
+                    (Err(error), Some((header, raw))) => (header, raw, Some(error)),
+                    (Err(error), None) => return Err(error),
+                }
+            }
+        };
+        Ok(Record { header, raw, stale })
     }
-    Ok((header, raw))
+
+    /// GETs the record for `id` from `url` and checks that it is that record.
+    fn request(&self, url: &str, id: &str) -> Result<(Header, Box<RawValue>), FeedError> {
+        let text = self.http.get(url, &[], &[])?;
+        let raw: Box<RawValue> = decode(url, &text)?;
+        let header: Header = decode(url, raw.get())?;
+        if header.id != id {
+            return Err(FeedError::Unexpected {
+                url: url.to_owned(),
+                what: "the record's id differs from the id requested",
+            });
+        }
+        Ok((header, raw))
+    }
 }
 
 #[derive(Debug, Serialize)]
