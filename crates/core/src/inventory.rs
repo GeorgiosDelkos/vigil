@@ -64,14 +64,16 @@ impl Inventory {
     /// Collects this Mac's inventory: macOS, Homebrew, toolchains, the apps in `/Applications`
     /// and `~/Applications`, and lockfiles under `project_dirs`.
     ///
-    /// Runs read-only listing commands (`sw_vers`, `brew`, `rustup`, `cargo`, `npm`, `node`,
-    /// `python3`, `uv`, `pipx`) found on `PATH`, each from `/` with a one-minute limit, lists
-    /// the folders where version managers (nvm, fnm, volta, asdf, pyenv) keep Node.js and
-    /// Python versions, reads each app's `Contents/Info.plist`, and walks `project_dirs`.
+    /// In this order, which is the order of the result: runs `sw_vers` and `brew`, reads each
+    /// app's `Contents/Info.plist`, runs `rustup`, `cargo`, `node`, `npm`, `python3`, `uv` and
+    /// `pipx`, lists the folders where version managers (nvm, fnm, volta, asdf, pyenv) keep
+    /// Node.js and Python versions, and walks `project_dirs`. Each command is found on `PATH`
+    /// and run from `/` with a one-minute limit.
+    ///
     /// The sources are read side by side, one thread each (the apps after Homebrew, whose casks
-    /// they are matched to), and blocks until all of them finish, so it takes as long as the
-    /// slowest: `brew info` alone can take several seconds, and the walk is limited to ten
-    /// minutes. The result is the same as reading them one after another, in the order above.
+    /// they are matched to), and this blocks until all of them finish, so it takes as long as
+    /// the slowest: `brew info` alone can take several seconds, and the walk is limited to ten
+    /// minutes. The result is the same as reading them one after another.
     ///
     /// Once `cancel` is set, the running commands and walk stop and nothing more is started:
     /// the result is then incomplete, with [`InventoryError::Cancelled`] in its problems.
@@ -99,14 +101,12 @@ impl Inventory {
         let mut sources: Vec<&Source<'_>> = vec![&toolchains::macos, &homebrew_and_apps];
         sources.extend(toolchains::SOURCES.iter().map(|s| s as &Source<'_>));
         sources.extend([&version_managers as &Source<'_>, &lockfiles]);
-        let mut parts = gather(&sources, cancel);
-        let walked = parts.pop().expect("one part per source");
         let mut inventory = Self::default();
-        for part in parts {
+        for part in gather(&sources, cancel) {
             inventory.merge(part);
         }
+        // Lockfiles hold packages, never products, so this leaves their components alone.
         drop_path_duplicates(&mut inventory.components);
-        inventory.merge(walked);
         inventory
     }
 
@@ -1795,7 +1795,12 @@ mod tests {
             move |part: &mut Inventory, _: &Cancel| {
                 let later = 3 - i;
                 let guard = finished.lock().unwrap();
-                let mut guard = changed.wait_while(guard, |n| *n < later).unwrap();
+                // A generous limit, so a `gather` that runs sources in turn fails, not hangs.
+                let limit = std::time::Duration::from_secs(30);
+                let (mut guard, waited) = changed
+                    .wait_timeout_while(guard, limit, |n| *n < later)
+                    .unwrap();
+                assert!(!waited.timed_out(), "source {i} waited for later sources");
                 found_by(i, part);
                 *guard += 1;
                 changed.notify_all();

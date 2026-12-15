@@ -114,9 +114,7 @@ fn add_walks(
 ) {
     let unfinished = &roots[walked.len()..];
     for found in walked {
-        inventory.components.extend(found.components);
-        inventory.problems.extend(found.problems);
-        inventory.failed.extend(found.failed);
+        inventory.merge(found);
     }
     if let Some(stopped) = stopped {
         let sources = unfinished
