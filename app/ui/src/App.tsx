@@ -705,16 +705,7 @@ function TargetFindings(props: {
       .then(setAsked)
       .catch((e: unknown) => props.onError(String(e)));
   };
-  // The preview's number runs exactly the plan shown, which Rust kept. The button stays off
-  // once clicked, so a second click cannot ask again before the sweep state says busy.
-  const [running, setRunning] = createSignal(false);
-  const runFixAll = (shown: FixAllPreview) => {
-    setRunning(true);
-    invoke("fix", { preview: shown.preview }).catch((e: unknown) => {
-      setRunning(false);
-      props.onError(String(e));
-    });
-  };
+  const [running, runPreview] = useRunPreview(props);
   return (
     <>
       <section class="summary">
@@ -757,13 +748,29 @@ function TargetFindings(props: {
           <FixAllConfirm
             shown={shown()}
             busy={props.overview.busy || running()}
-            onRun={() => runFixAll(shown())}
+            onRun={() => runPreview(shown().preview)}
             onCancel={() => setAsked(null)}
           />
         )}
       </Show>
     </>
   );
+}
+
+/** Runs the plan a confirmation showed, by the preview number Rust kept it under, so exactly
+ * the plan shown runs. `running` turns on at the click and stays on, so a second click cannot
+ * ask again before the sweep state says busy; it turns off again when Rust refuses, and
+ * `onError` says why. */
+function useRunPreview(props: { onError: (error: string) => void }) {
+  const [running, setRunning] = createSignal(false);
+  const run = (preview: number) => {
+    setRunning(true);
+    invoke("fix", { preview }).catch((e: unknown) => {
+      setRunning(false);
+      props.onError(String(e));
+    });
+  };
+  return [running, run] as const;
 }
 
 /** One question for a whole Fix all: where and with what it runs, then each item's fix as the
@@ -875,17 +882,8 @@ function Detail(props: {
       .then((shown) => setPreview({ key, shown }))
       .catch((e: unknown) => props.onError(String(e)));
   };
-  // The preview's number runs exactly the plan shown, which Rust kept; Rust refuses it if a
-  // sweep or dismissal changed the finding since. The button stays off once clicked, so a
-  // second click cannot ask again before the sweep state says busy.
-  const [running, setRunning] = createSignal(false);
-  const runFix = (asked: { key: string; shown: FixPreview }) => {
-    setRunning(true);
-    invoke("fix", { preview: asked.shown.preview }).catch((e: unknown) => {
-      setRunning(false);
-      props.onError(String(e));
-    });
-  };
+  // Rust refuses the preview if a sweep or dismissal changed the finding since.
+  const [running, runPreview] = useRunPreview(props);
   // Dismissing one of a component's advisories keeps the detail open on the rest; Rust's next
   // overview leaves the dismissed one out. The last one gone, the item is gone, so back.
   const dismiss = (key: string, reason: string) => {
@@ -978,7 +976,7 @@ function Detail(props: {
                     type="button"
                     class="btn primary"
                     disabled={props.busy || running()}
-                    onClick={() => runFix(p())}
+                    onClick={() => runPreview(p().shown.preview)}
                   >
                     Run fix
                   </button>
@@ -1539,7 +1537,7 @@ function PlanScreen(props: {
   const [skip, setSkip] = createSignal<readonly string[]>([]);
   const [shown, setShown] = createSignal<ApplyPreview | null>(null);
   const [problem, setProblem] = createSignal<string | null>(null);
-  const [applying, setApplying] = createSignal(false);
+  const [applying, runPreview] = useRunPreview(props);
   // Asked again whenever the items change or the plan is replaced; an older answer that
   // arrives late is dropped, so the button never runs a plan other than the one shown.
   let asked = 0;
@@ -1558,13 +1556,6 @@ function PlanScreen(props: {
   );
   const toggle = (key: string) =>
     setSkip(skip().includes(key) ? skip().filter((k) => k !== key) : [...skip(), key]);
-  const apply = (preview: ApplyPreview) => {
-    setApplying(true);
-    invoke("fix", { preview: preview.preview }).catch((e: unknown) => {
-      setApplying(false);
-      props.onError(String(e));
-    });
-  };
   const group = (decision: Decision) => props.plan.items.filter((i) => i.decision === decision);
   return (
     <>
@@ -1693,7 +1684,7 @@ function PlanScreen(props: {
                 type="button"
                 class="btn primary"
                 disabled={props.busy || applying()}
-                onClick={() => apply(preview())}
+                onClick={() => runPreview(preview().preview)}
               >
                 {preview().confirm}
               </button>
