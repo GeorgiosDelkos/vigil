@@ -529,12 +529,12 @@ fn loaded_jobs(
             }
             _ => "loaded with no property list or app that Vigil reads",
         };
+        let loaded_from = job.loaded_from();
         item.label = Some(job.label.clone());
         item.arguments = job.arguments;
         item.launchd = Some(LaunchdRecord {
             domain: job.domain,
-            loaded_from: job.path,
-            state: job.state,
+            loaded_from,
             parent_bundle: job.parent_bundle,
             why,
         });
@@ -855,10 +855,10 @@ struct LaunchdRecord {
     /// `system` (runs as root unless its property list names a user), `gui` or `user`.
     domain: String,
     /// The property list it was loaded from, or launchd's note in its place, `(submitted by
-    /// smd.444)` for a helper an app registered.
+    /// smd)` for a helper an app registered, without smd's process id
+    /// ([`launchd::Job::loaded_from`]). Not whether it is running: loaded either way, launchd
+    /// starts it when asked to, and a sweep reuses its last verdict only on an unchanged bundle.
     loaded_from: Option<String>,
-    /// `running` or `not running`: loaded either way, so launchd starts it when asked to.
-    state: Option<String>,
     /// The app that registered it, by bundle identifier.
     parent_bundle: Option<String>,
     /// Why no other source accounts for it, one line.
@@ -965,7 +965,6 @@ impl Item {
         if let Some(record) = &self.system_extension {
             identity["system_extension"] = json!(record);
         }
-        // Not its state: running or not, it is the same job, and a dismissal should hold.
         if let Some(loaded) = &self.launchd {
             identity["launchd"] = json!([loaded.domain, loaded.loaded_from, loaded.parent_bundle]);
         }
@@ -2612,7 +2611,7 @@ TeamIdentifier=not set
         assert_eq!(rex["program"]["signature"]["status"], "missing");
         assert_eq!(rex["arguments"][1], "serve");
         assert_eq!(rex["launchd"]["domain"], "gui");
-        assert_eq!(rex["launchd"]["state"], "running");
+        assert!(rex["launchd"].get("state").is_none(), "{rex}");
         assert_eq!(
             rex["launchd"]["why"],
             "loaded from a property list outside the launch folders"
@@ -2620,7 +2619,7 @@ TeamIdentifier=not set
         let spotify = serde_json::to_value(&items[1]).unwrap();
         assert!(spotify["program"].is_null(), "{spotify}");
         assert_eq!(spotify["launchd"]["parent_bundle"], "com.spotify.client");
-        assert_eq!(spotify["launchd"]["loaded_from"], "(submitted by smd.444)");
+        assert_eq!(spotify["launchd"]["loaded_from"], "(submitted by smd)");
 
         // With its app installed, Spotify's helper is a login item the records hold.
         let installed = loaded_jobs(
@@ -2633,17 +2632,26 @@ TeamIdentifier=not set
         assert_eq!(installed.len(), 1, "only Rex's job is left");
         assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
 
-        // Its state does not key it: running or not, a dismissal holds.
-        let mut stopped = loaded_jobs(
+        // Stopped, and registered again by a restarted smd: the same bundle lines, so a
+        // sweep's verdict is reused, and the same keys, so a dismissal holds.
+        let restarted = launchd::tests::DUMP
+            .replace("state = running", "state = not running")
+            .replace("smd.444", "smd.9");
+        assert_ne!(restarted, launchd::tests::DUMP);
+        fs::write(&dump, restarted).unwrap();
+        let again = loaded_jobs(
             &mut inventory,
             tmp.path(),
             Some(501),
             &accounted(&[]),
             &Checker::new(&Cancel::new()),
         );
-        let before = items[0].identity();
-        stopped[0].launchd.as_mut().unwrap().state = Some("not running".to_owned());
-        assert_eq!(stopped[0].identity(), before);
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            serde_json::to_string(&items).unwrap()
+        );
+        let keys = |items: &[Item]| items.iter().map(Item::identity).collect::<Vec<_>>();
+        assert_eq!(keys(&again), keys(&items));
 
         // No launchctl lists none; one that fails is a failure of its own source.
         assert!(
