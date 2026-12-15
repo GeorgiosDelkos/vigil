@@ -22,7 +22,6 @@ use vigil_core::Decision;
 use vigil_core::FindingKey;
 use vigil_core::FixKind;
 use vigil_core::Latest;
-use vigil_core::ParseFindingKeyError;
 use vigil_core::Severity;
 use vigil_core::error_chain;
 use vigil_core::latest_plan;
@@ -153,13 +152,8 @@ struct RunItemView {
 #[tauri::command(async)]
 pub(crate) fn plan_preview(
     runner: State<'_, Runner>,
-    skip: Vec<String>,
+    skip: BTreeSet<FindingKey>,
 ) -> Result<ApplyPreview, String> {
-    let skip = skip
-        .iter()
-        .map(|k| k.parse())
-        .collect::<Result<BTreeSet<FindingKey>, ParseFindingKeyError>>()
-        .map_err(|e| e.to_string())?;
     let config = runner.config()?;
     let saved = latest_plan(runner.data_dir())
         .map_err(|e| error_chain(&e))?

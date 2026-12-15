@@ -16,7 +16,6 @@ use tauri::State;
 use vigil_core::AgentKind;
 use vigil_core::FindingKey;
 use vigil_core::LogTail;
-use vigil_core::ParseFindingKeyError;
 use vigil_core::error_chain;
 use vigil_core::latest;
 use vigil_core::plan_fix;
@@ -148,10 +147,10 @@ pub(crate) struct FixPreview {
 /// not dismissed, its fix is well formed, the target is configured and the agent installed.
 /// Keeps the plan, which [`fix`] then runs.
 #[tauri::command(async)]
-pub(crate) fn fix_preview(runner: State<'_, Runner>, key: String) -> Result<FixPreview, String> {
-    let key: FindingKey = key
-        .parse()
-        .map_err(|e: ParseFindingKeyError| e.to_string())?;
+pub(crate) fn fix_preview(
+    runner: State<'_, Runner>,
+    key: FindingKey,
+) -> Result<FixPreview, String> {
     let plan = plan_fix(runner.data_dir(), &runner.config()?, key).map_err(|e| error_chain(&e))?;
     let mut shown = FixPreview {
         preview: 0,
@@ -245,10 +244,7 @@ pub(crate) fn fix_log(app: AppHandle) -> Result<LogTail, String> {
 
 /// Dismisses `key` for `reason`; it shows again when its advisory changes.
 #[tauri::command(async)]
-pub(crate) fn dismiss(app: AppHandle, key: String, reason: String) -> Result<(), String> {
-    let key: FindingKey = key
-        .parse()
-        .map_err(|e: ParseFindingKeyError| e.to_string())?;
+pub(crate) fn dismiss(app: AppHandle, key: FindingKey, reason: String) -> Result<(), String> {
     let runner = app.state::<Runner>();
     vigil_core::dismiss(runner.data_dir(), key, &reason).map_err(|e| error_chain(&e))?;
     runner::changed(&app);
@@ -258,13 +254,32 @@ pub(crate) fn dismiss(app: AppHandle, key: String, reason: String) -> Result<(),
 /// Marks the open item that holds `key` fixed by the user, every finding of it, with what they
 /// did in `note` (`vigil_core::mark_fixed`); the next sweep confirms it.
 #[tauri::command(async)]
-pub(crate) fn mark_fixed(app: AppHandle, key: String, note: String) -> Result<(), String> {
-    let key: FindingKey = key
-        .parse()
-        .map_err(|e: ParseFindingKeyError| e.to_string())?;
+pub(crate) fn mark_fixed(app: AppHandle, key: FindingKey, note: String) -> Result<(), String> {
     let runner = app.state::<Runner>();
     let config = runner.config()?;
     vigil_core::mark_fixed(runner.data_dir(), &config, key, &note).map_err(|e| error_chain(&e))?;
     runner::changed(&app);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// The popover sends keys as the overview showed them, 16 hex digits, and Tauri reads them
+    /// as a [`FindingKey`] before the command runs.
+    #[test]
+    fn a_key_arrives_as_its_string_and_a_bad_one_says_why() {
+        let key: FindingKey = serde_json::from_str(r#""00000000000000b2""#).unwrap();
+        assert_eq!(key.to_string(), "00000000000000b2");
+        let skip: BTreeSet<FindingKey> = serde_json::from_str(r#"["00000000000000b2"]"#).unwrap();
+        assert_eq!(skip, BTreeSet::from([key]));
+        let error = serde_json::from_str::<FindingKey>(r#""b2""#).unwrap_err();
+        assert!(
+            error.to_string().contains("\"b2\" is not a finding key"),
+            "{error}"
+        );
+    }
 }
