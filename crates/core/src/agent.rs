@@ -49,6 +49,7 @@ use crate::login_shell;
 use crate::login_shell::END_MARK;
 use crate::login_shell::PATH_MARK;
 use crate::paths;
+use crate::spawn::spawn_locked;
 use crate::usage;
 use crate::usage::Ledger;
 use crate::usage::Session;
@@ -577,15 +578,16 @@ impl AgentKind {
         };
         let out = fs::File::create(log).map_err(log_err)?;
         let err = out.try_clone().map_err(log_err)?;
-        let child = cancel::supervised(command)
-            .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .map_err(|source| AgentError::Start {
-                agent: self,
-                source,
-            })?;
+        let child = spawn_locked(
+            cancel::supervised(command)
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err),
+        )
+        .map_err(|source| AgentError::Start {
+            agent: self,
+            source,
+        })?;
         match cancel::watch(child, cancel) {
             Ok(Ended::Exited(status)) => {
                 if let Some(reason) = cancel::not_run(status, &log_head(log)) {

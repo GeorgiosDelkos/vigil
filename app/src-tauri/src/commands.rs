@@ -77,9 +77,9 @@ pub(crate) fn open_full_disk_access() -> Result<(), String> {
 
 /// Runs `/usr/bin/open` with `args`, and waits for it.
 fn open(args: &[&OsStr]) -> Result<(), String> {
-    let status = Command::new("/usr/bin/open")
-        .args(args)
-        .status()
+    // Through core's lock, as a sweep may be starting children on other threads.
+    let status = vigil_core::spawn_locked(Command::new("/usr/bin/open").args(args))
+        .and_then(|mut open| open.wait())
         .map_err(|e| format!("cannot run open: {e}"))?;
     if status.success() {
         Ok(())

@@ -47,6 +47,8 @@ use crate::feeds::cpe;
 use crate::feeds::http::decode;
 use crate::feeds::in_window;
 use crate::paths::BUNDLE_ID;
+use crate::spawn::output_locked;
+use crate::spawn::spawn_locked;
 
 /// NVD's maximum `lastModStartDate`..`lastModEndDate` range, in days.
 const WINDOW_DAYS: i64 = 120;
@@ -112,22 +114,24 @@ impl NvdAccess {
     ///
     /// Fails when `security` cannot run or exits with an error other than "not found".
     pub fn from_keychain() -> Result<Self, KeychainError> {
-        let output = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
-            .args(["-a", KEYCHAIN_ACCOUNT, "-w"])
-            .output()
-            .map_err(KeychainError::Run)?;
+        let output = output_locked(
+            Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
+                .args(["-a", KEYCHAIN_ACCOUNT, "-w"]),
+        )
+        .map_err(KeychainError::Run)?;
         from_security_output(output.status.code(), &output.stdout)
     }
 
     /// Whether an API key is stored in the Keychain. Asks without `-w`, so the key itself is
     /// never read; any failure counts as no key.
     pub(crate) fn has_keychain_key() -> bool {
-        Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
-            .args(["-a", KEYCHAIN_ACCOUNT])
-            .output()
-            .is_ok_and(|o| o.status.success())
+        output_locked(
+            Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
+                .args(["-a", KEYCHAIN_ACCOUNT]),
+        )
+        .is_ok_and(|o| o.status.success())
     }
 
     /// Stores `key` as the NVD API key in the login Keychain, replacing any earlier one.
@@ -143,13 +147,14 @@ impl NvdAccess {
     /// refuses it.
     pub fn save_to_keychain(key: &str) -> Result<(), KeychainError> {
         let script = keychain_script(key).ok_or(KeychainError::NotAKey)?;
-        let mut child = Command::new("/usr/bin/security")
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(KeychainError::Run)?;
+        let mut child = spawn_locked(
+            Command::new("/usr/bin/security")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(KeychainError::Run)?;
         child
             .stdin
             .take()

@@ -24,6 +24,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::spawn::spawn_locked;
+
 /// diskutil's absolute path: the app runs with launchd's minimal environment.
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 
@@ -97,12 +99,13 @@ pub fn startup_disk() -> Option<Disk> {
 /// Past the timeout the command is killed and the answer is `None`; a process it started that
 /// still holds its output open is left to end on its own, with the thread reading from it.
 fn stdout_within(command: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = spawn_locked(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     // Read on its own thread, so output larger than the pipe's buffer cannot stall the command
     // while this side waits, and so the wait can have a deadline. Capacity 1: the one result
     // is sent without blocking, even after this side stopped listening.
