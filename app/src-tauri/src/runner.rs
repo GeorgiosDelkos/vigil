@@ -45,27 +45,26 @@ use vigil_core::Cancel;
 use vigil_core::Config;
 use vigil_core::Confirmed;
 use vigil_core::DataDir;
-use vigil_core::Decision;
 use vigil_core::Disk;
 use vigil_core::FixAllPlan;
 use vigil_core::FixPlan;
 use vigil_core::FixProgress;
 use vigil_core::FixRun;
 use vigil_core::LogTail;
-use vigil_core::Plan;
 use vigil_core::Progress;
 use vigil_core::Report;
 use vigil_core::ReviewError;
 use vigil_core::ReviewProgress;
-use vigil_core::SavedPlan;
-use vigil_core::Schedule;
 use vigil_core::SweepError;
 use vigil_core::Targets;
+use vigil_core::alert_notification;
 use vigil_core::alerts;
 use vigil_core::clean_up_interrupted;
+use vigil_core::due_targets;
 use vigil_core::error_chain;
 use vigil_core::last_swept;
 use vigil_core::latest_plan;
+use vigil_core::plan_notification;
 use vigil_core::plural;
 use vigil_core::review;
 use vigil_core::run_apply;
@@ -74,7 +73,6 @@ use vigil_core::run_fix_all;
 use vigil_core::sweep;
 use vigil_core::target_label;
 use vigil_core::target_names;
-use vigil_core::worth_notifying;
 
 use crate::tray;
 use crate::update::Ready;
@@ -89,10 +87,6 @@ const SCHEDULE_CHECK: Duration = Duration::from_secs(60);
 /// and quits anyway when something is slow to return (a feed request): the watchdog then stops
 /// what still runs, and the next start removes the unfinished folder.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
-
-/// How many alert lines a notification lists before "and N more". Arbitrary: what fits in a
-/// macOS notification without being cut.
-const ALERT_LINES: usize = 3;
 
 /// The app's state: where the data is, and what the sweep is doing.
 #[derive(Debug)]
@@ -755,7 +749,7 @@ fn run(
     match swept {
         Ok(None) => Status::Idle,
         Ok(Some(reports)) => {
-            if let Some((title, body)) = notification(&alerts(&reports)) {
+            if let Some((title, body)) = alert_notification(&alerts(&reports)) {
                 // Best effort: a notification the user turned off is not an error to show.
                 drop(app.notification().builder().title(title).body(body).show());
             }
@@ -902,21 +896,6 @@ fn end_apply(
             error: format!("Last plan: {}", error_chain(&e)),
         },
     };
-}
-
-/// The title and body of the notification for `plan`, which a review just wrote after
-/// `previous`; `None` when it is not news ([`worth_notifying`]): nothing to fix or dismiss, or
-/// the same fixes and dismissals as the plan still waiting.
-fn plan_notification(previous: Option<&SavedPlan>, plan: &Plan) -> Option<(String, String)> {
-    if !worth_notifying(previous, plan) {
-        return None;
-    }
-    let fix = plan.with(Decision::Fix).count();
-    let dismiss = plan.with(Decision::Dismiss).count();
-    Some((
-        format!("A plan is ready: fix {fix}, dismiss {dismiss}"),
-        plan.summary.clone(),
-    ))
 }
 
 /// The results' title of a plan that dismissed `dismissed` findings and ran `fixes` fixes.
@@ -1081,26 +1060,6 @@ fn schedule_failed(status: &mut Status, error: String) {
     }
 }
 
-/// The targets a scheduled sweep takes at `now` ([`Schedule::due_targets`]), each dated by its
-/// own last sweep, on disk (`on_disk`, [`last_swept`]) or started by the app (`started`),
-/// whichever is later, in sweep order. A target swept on its own (`vigil sweep --target`, the
-/// sweep after an applied plan) moves only its own next sweep.
-fn due(
-    schedule: &Schedule,
-    on_disk: Vec<(String, Option<Timestamp>)>,
-    started: &BTreeMap<String, Timestamp>,
-    now: Timestamp,
-) -> Vec<String> {
-    let last: Vec<_> = on_disk
-        .into_iter()
-        .map(|(target, swept)| {
-            let last = swept.max(started.get(&target).copied());
-            (target, last)
-        })
-        .collect();
-    schedule.due_targets(&last, now)
-}
-
 /// `only`, less the targets `config` no longer has, so removing one while its sweep waits
 /// (the sweep after a plan) does not refuse the sweep of the others; `None` (every target)
 /// as it is. A config that cannot be read leaves it as it is: the sweep then says why.
@@ -1115,20 +1074,6 @@ fn still_configured(
         }
         (only, _) => only,
     }
-}
-
-/// The title and body of the notification for `alerts`, or `None` when there are none.
-fn notification(alerts: &[String]) -> Option<(String, String)> {
-    let title = match alerts.len() {
-        0 => return None,
-        1 => "1 new critical or high finding".to_owned(),
-        n => format!("{n} new critical or high findings"),
-    };
-    let mut body = alerts[..alerts.len().min(ALERT_LINES)].join("\n");
-    if alerts.len() > ALERT_LINES {
-        body.push_str(&format!("\nand {} more", alerts.len() - ALERT_LINES));
-    }
-    Some((title, body))
 }
 
 /// Tells the popover to ask again, and updates the tray icon.
@@ -1165,7 +1110,7 @@ pub(crate) fn schedule(app: AppHandle) {
                     continue;
                 }
             };
-            let due = due(
+            let due = due_targets(
                 &config.schedule,
                 on_disk,
                 &runner.lock().started,
@@ -1480,94 +1425,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_is_notified_once_while_it_waits() {
-        let plan = |decision: &str| {
-            serde_json::json!({
-                "reviewed": "2026-12-15T10:00:00Z",
-                "agent": "claude",
-                "model": null,
-                "summary": "fix sqlite",
-                "targets": [],
-                "items": [{
-                    "key": "00000000000000c1",
-                    "findings": ["00000000000000c1"],
-                    "target": "mac",
-                    "name": "sqlite 3.45",
-                    "severity": "high",
-                    "known_exploited": false,
-                    "fix": "upgrade",
-                    "fix_kind": "run",
-                    "decision": decision,
-                    "reason": "r",
-                }],
-            })
-        };
-        let new: Plan = serde_json::from_value(plan("fix")).unwrap();
-        assert_eq!(
-            plan_notification(None, &new),
-            Some((
-                "A plan is ready: fix 1, dismiss 0".to_owned(),
-                "fix sqlite".to_owned()
-            ))
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = DataDir::new(tmp.path());
-        let dir = tmp.path().join("reviews/20261215T100000Z");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plan.json"), plan("fix").to_string()).unwrap();
-        let waiting = latest_plan(&data_dir).unwrap().unwrap();
-        assert_eq!(
-            plan_notification(Some(&waiting), &new),
-            None,
-            "the same plan"
-        );
-        std::fs::write(dir.join("plan.json"), plan("dismiss").to_string()).unwrap();
-        let other = latest_plan(&data_dir).unwrap().unwrap();
-        assert!(
-            plan_notification(Some(&other), &new).is_some(),
-            "a new decision"
-        );
-    }
-
-    #[test]
-    fn each_target_is_due_by_its_own_last_sweep() {
-        let at = |s: &str| s.parse::<Timestamp>().unwrap();
-        let every = Schedule::EveryHours(6.try_into().unwrap());
-        let on_disk = vec![
-            ("mac".to_owned(), Some(at("2026-12-15T11:00:00Z"))),
-            ("github:o/r".to_owned(), Some(at("2026-12-15T05:00:00Z"))),
-            ("server:web".to_owned(), None),
-            ("server:db".to_owned(), Some(at("2026-12-15T05:00:00Z"))),
-        ];
-        // The app started a sweep of the database server that wrote no folder for it.
-        let started = BTreeMap::from([
-            ("server:db".to_owned(), at("2026-12-15T10:00:00Z")),
-            ("mac".to_owned(), at("2026-12-15T01:00:00Z")),
-        ]);
-        let now = at("2026-12-15T12:00:00Z");
-        assert_eq!(
-            due(&every, on_disk.clone(), &started, now),
-            ["github:o/r", "server:web"],
-            "the database server, started 2 hours ago by the app, waits"
-        );
-        // Half an interval after their last sweeps, the Mac and the database server go with
-        // the others.
-        assert_eq!(
-            due(
-                &every,
-                on_disk.clone(),
-                &started,
-                at("2026-12-15T14:00:00Z")
-            ),
-            ["mac", "github:o/r", "server:web", "server:db"]
-        );
-        assert_eq!(
-            due(&Schedule::Manual, on_disk, &started, now),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
     fn a_waiting_sweep_drops_the_targets_no_longer_configured() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
@@ -1838,24 +1695,5 @@ mod tests {
         runner.lock().quit = Quit::Waiting;
         let refused = runner.claim(fixing());
         assert_eq!(refused.unwrap_err(), "the app is quitting");
-    }
-
-    #[test]
-    fn a_notification_names_up_to_three_alerts() {
-        assert_eq!(notification(&[]), None);
-        let one = vec!["mac: CVE-1".to_owned()];
-        assert_eq!(
-            notification(&one),
-            Some((
-                "1 new critical or high finding".to_owned(),
-                "mac: CVE-1".to_owned()
-            ))
-        );
-        let five: Vec<String> = (1..=5).map(|n| format!("mac: CVE-{n}")).collect();
-        let (title, body) = notification(&five).unwrap();
-        assert_eq!(title, "5 new critical or high findings");
-        assert_eq!(body, "mac: CVE-1\nmac: CVE-2\nmac: CVE-3\nand 2 more");
-        let (_, body) = notification(&five[..3]).unwrap();
-        assert!(!body.contains("more"), "{body}");
     }
 }
