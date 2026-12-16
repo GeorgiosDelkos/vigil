@@ -279,5 +279,6 @@ fn usage_sums_the_ledger_by_job_and_model() {
 
     let out = run(tmp.path(), &["usage", "--json"]);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["jobs"]["review"]["runs"], 1);
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["usage"]["jobs"]["review"]["runs"], 1);
 }

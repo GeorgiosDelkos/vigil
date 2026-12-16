@@ -3,7 +3,6 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -16,6 +15,7 @@ use std::time::Instant;
 use common::text;
 use sandbox::FAKE_AGENT;
 use sandbox::Sandbox;
+use sandbox::findings;
 use sandbox::json_file;
 use sandbox::jsonl;
 
@@ -1038,7 +1038,7 @@ fn an_item_marked_fixed_by_hand_waits_for_the_next_sweep_to_confirm_it() {
     // The next sweep still finds it: the fix did not hold, and it is open again.
     assert!(sandbox.sweep("issue").status.success());
     let json = text(&sandbox.run(&["findings", "--json"]).stdout);
-    let open = &jsonl(&json)[1]["open"];
+    let open = &findings(&json)[1]["open"];
     assert_eq!(open[0]["key"], key.as_str(), "{json}");
     assert_eq!(open[0]["fix_state"]["state"], "not_held", "{json}");
 
@@ -1049,7 +1049,7 @@ fn an_item_marked_fixed_by_hand_waits_for_the_next_sweep_to_confirm_it() {
     forget_who_judged(&sandbox);
     assert!(sandbox.sweep("ok").status.success());
     let json = text(&sandbox.run(&["findings", "--json"]).stdout);
-    assert_eq!(jsonl(&json)[1]["open"], serde_json::json!([]), "{json}");
+    assert_eq!(findings(&json)[1]["open"], serde_json::json!([]), "{json}");
     assert!(
         json.contains("you marked it fixed"),
         "listed as a confirmed fix: {json}"
@@ -1078,7 +1078,8 @@ fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
     let key = sandbox.issue_key("github-o--r");
     let runs = sandbox.runs();
 
-    for answer in ["n\n", ""] {
+    // Ctrl-D: the end of the answer, with nothing typed.
+    for answer in ["n\n", "\u{4}"] {
         let declined = sandbox.fix(&[&key], answer);
         assert!(!declined.status.success(), "{answer:?} is not a yes");
         let stdout = text(&declined.stdout);
@@ -1581,7 +1582,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
             .success()
     );
     let json = text(&sandbox.run(&["findings", "--json"]).stdout);
-    let lines = jsonl(&json);
+    let lines = findings(&json);
     assert_eq!(lines.len(), 2, "{json}");
     assert_eq!(lines[0]["target"], "mac");
     assert!(lines[0]["swept"].is_null());
@@ -1590,7 +1591,7 @@ fn findings_list_what_is_open_and_one_target_can_be_swept() {
 
     assert!(sandbox.run(&["undismiss", &key]).status.success());
     let json = text(&sandbox.run(&["findings", "--json"]).stdout);
-    let repo: serde_json::Value = serde_json::from_str(json.lines().nth(1).unwrap()).unwrap();
+    let repo = findings(&json)[1].clone();
     let open = &repo["open"][0];
     assert_eq!(repo["open"].as_array().map(Vec::len), Some(1), "{repo}");
     for (field, value) in [
@@ -1915,7 +1916,7 @@ fn a_review_asks_only_about_items_that_changed_since_the_last() {
     let out = sandbox.cli("crash", &["review", "--json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(sandbox.runs().trim().parse::<u32>().unwrap(), before);
-    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let printed = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["plan"].clone();
     assert_eq!(
         printed["summary"],
         "Nothing changed since the last review: all 2 items keep its decisions."
@@ -1946,7 +1947,7 @@ fn a_review_asks_only_about_items_that_changed_since_the_last() {
     let asked = json_file(&review_dirs(&sandbox)[0].join("bundle/items.json"));
     assert_eq!(asked.as_array().unwrap().len(), 1, "{asked}");
     assert_eq!(asked[0]["key"], keys[0].as_str());
-    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let printed = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["plan"].clone();
     assert!(
         printed["summary"]
             .as_str()
@@ -2027,22 +2028,9 @@ fn a_review_that_writes_no_plan_fails_and_keeps_its_log() {
 
 /// Runs `vigil apply` with `args`, the fake agent in `mode`, answering `answer`.
 fn apply(sandbox: &Sandbox, mode: &str, args: &[&str], answer: &str) -> Output {
-    let mut child = sandbox
-        .command(mode)
-        .arg("apply")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the test binary was built by cargo");
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(answer.as_bytes())
-        .expect("the CLI reads its answer");
-    child.wait_with_output().expect("the CLI finishes")
+    let mut command = sandbox.command(mode);
+    command.arg("apply").args(args);
+    sandbox.at_terminal(&command, answer)
 }
 
 /// The dismissals in the data folder.

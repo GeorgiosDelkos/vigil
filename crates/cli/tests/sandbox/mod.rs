@@ -293,24 +293,17 @@ impl Sandbox {
         self.path().join("agent/counter.child")
     }
 
-    /// Runs `fix` with `args`, answering `answer` to its question.
+    /// Runs `fix` with `args` at a terminal, answering `answer` to its question.
     pub(crate) fn fix(&self, args: &[&str], answer: &str) -> Output {
-        let mut child = self
-            .command("fix")
-            .arg("fix")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the test binary was built by cargo");
-        child
-            .stdin
-            .take()
-            .expect("stdin is piped")
-            .write_all(answer.as_bytes())
-            .expect("the CLI reads its answer");
-        child.wait_with_output().expect("the CLI finishes")
+        let mut command = self.command("fix");
+        command.arg("fix").args(args);
+        self.at_terminal(&command, answer)
+    }
+
+    /// Runs `command` at a terminal, typing `answer`, with its output kept in the fake
+    /// agent's notes folder, which is not the user's ([`at_terminal`]).
+    pub(crate) fn at_terminal(&self, command: &Command, answer: &str) -> Output {
+        at_terminal(command, &self.path().join("agent"), answer)
     }
 
     /// The CLI with the sandbox's home, tools and data directory, the fake agent in `mode`.
@@ -442,6 +435,79 @@ impl Sandbox {
         assert_eq!(dirs.len(), 1, "{dirs:?}");
         dirs.remove(0).join(target)
     }
+}
+
+/// Runs `command` with a terminal as its stdin and types `answer` into it once it asks
+/// (`[y/N]`), as a person would: only a terminal can confirm a fix. An empty `answer` types
+/// nothing, for a command that asks nothing; Ctrl-D is `"\u{4}"`. `script` makes the terminal; the command's stdout and
+/// stderr go to files in `dir`, so they stay apart, and its exit code to a third.
+pub(crate) fn at_terminal(command: &Command, dir: &Path, answer: &str) -> Output {
+    let stdout = dir.join("terminal.out");
+    let stderr = dir.join("terminal.err");
+    let code = dir.join("terminal.code");
+    for left in [&stdout, &stderr, &code] {
+        drop(fs::remove_file(left));
+    }
+    let mut script = Command::new("/usr/bin/script");
+    script
+        .args(["-q", "/dev/null", "/bin/sh", "-c"])
+        .arg(
+            r#""$0" "$@" > "$VIGIL_TEST_STDOUT" 2> "$VIGIL_TEST_STDERR"; echo $? > "$VIGIL_TEST_CODE.new"; /bin/mv "$VIGIL_TEST_CODE.new" "$VIGIL_TEST_CODE""#,
+        )
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => script.env(key, value),
+            None => script.env_remove(key),
+        };
+    }
+    let mut child = script
+        .env("VIGIL_TEST_STDOUT", &stdout)
+        .env("VIGIL_TEST_STDERR", &stderr)
+        .env("VIGIL_TEST_CODE", &code)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("script runs");
+    let mut input = child.stdin.take().expect("stdin is piped");
+    // Typed once the question is asked, as a person would: what reaches the terminal before
+    // the command reads it is not kept. The input stays open until the command has ended, as
+    // script sends an end-of-file ahead of what it has not passed on yet when its input ends.
+    let mut typed = answer.is_empty();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let exit = loop {
+        if let Ok(text) = fs::read_to_string(&code) {
+            break text.trim().parse::<i32>().expect("sh wrote the exit code");
+        }
+        if !typed && fs::read_to_string(&stderr).is_ok_and(|text| text.contains("[y/N]")) {
+            input
+                .write_all(answer.as_bytes())
+                .expect("script reads the answer");
+            typed = true;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the command never ended: {}",
+            fs::read_to_string(&stderr).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(input);
+    child.wait().expect("script finishes");
+    Output {
+        status: std::os::unix::process::ExitStatusExt::from_raw(exit << 8),
+        stdout: fs::read(&stdout).expect("the command's stdout was kept"),
+        stderr: fs::read(&stderr).expect("the command's stderr was kept"),
+    }
+}
+
+/// The targets of `findings --json`'s document.
+pub(crate) fn findings(json: &str) -> Vec<serde_json::Value> {
+    let doc: serde_json::Value = serde_json::from_str(json).expect("one JSON document");
+    assert_eq!(doc["schema_version"], 1, "{json}");
+    doc["targets"].as_array().expect("its targets").clone()
 }
 
 /// The JSON file at `path`.

@@ -231,22 +231,8 @@ fn run_in(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     match answer {
-        None => {
-            command.stdin(Stdio::null());
-            command.output().expect("the CLI runs")
-        }
-        Some(answer) => {
-            use std::io::Write as _;
-            command.stdin(Stdio::piped());
-            let mut child = command.spawn().expect("the CLI runs");
-            child
-                .stdin
-                .take()
-                .expect("stdin is piped")
-                .write_all(answer.as_bytes())
-                .expect("the CLI reads its answer");
-            child.wait_with_output().expect("the CLI finishes")
-        }
+        None => command.stdin(Stdio::null()).output().expect("the CLI runs"),
+        Some(answer) => sandbox.at_terminal(&command, answer),
     }
 }
 
@@ -303,6 +289,8 @@ fn steps(key: &str, other: &str) -> Vec<Step> {
             "feed request(s) failed",
         ),
         step("server-issues", &["sweep"], None, "server:down"),
+        step("ok", &["status"], None, ""),
+        step("ok", &["status", "--json"], None, ""),
         step("ok", &["findings"], None, ""),
         step("ok", &["findings", "--json"], None, ""),
         step("ok", &["report"], None, ""),

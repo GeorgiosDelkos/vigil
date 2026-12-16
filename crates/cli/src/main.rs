@@ -1,6 +1,7 @@
 //! Command-line interface to Vigil.
 
 use std::collections::BTreeSet;
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,6 +15,7 @@ use vigil_core::AgentKind;
 use vigil_core::ApplyError;
 use vigil_core::ApplyPlan;
 use vigil_core::ApplyProgress;
+use vigil_core::ApplyView;
 use vigil_core::Batch;
 use vigil_core::Cancel;
 use vigil_core::Config;
@@ -38,8 +40,11 @@ use vigil_core::OsvQuery;
 use vigil_core::Outcome;
 use vigil_core::Package;
 use vigil_core::Plan;
+use vigil_core::PlanView;
+use vigil_core::PopoverView;
 use vigil_core::Product;
 use vigil_core::ReviewError;
+use vigil_core::RunView;
 use vigil_core::SshConn;
 use vigil_core::SweepError;
 use vigil_core::SweepsLock;
@@ -52,11 +57,13 @@ use vigil_core::items;
 use vigil_core::latest;
 use vigil_core::latest_plan;
 use vigil_core::mark_fixed;
+use vigil_core::pending_plan;
 use vigil_core::plain;
 use vigil_core::plan_apply;
 use vigil_core::plan_fix;
 use vigil_core::plan_fix_all;
 use vigil_core::plural;
+use vigil_core::popover_view;
 use vigil_core::report_markdown;
 use vigil_core::review;
 use vigil_core::run_apply;
@@ -67,13 +74,29 @@ use vigil_core::undismiss;
 use vigil_core::usage_summary;
 use vigil_core::write_html_report;
 
+use crate::exit::Failure;
+use crate::exit::Kind;
+use crate::output::Out;
+use crate::output::print;
+use crate::output::status;
+use crate::output::warn;
+
+mod exit;
+mod output;
+
 /// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version, after_help = EXIT_CODES)]
 struct Cli {
     /// Data directory [default: ~/Library/Application Support/io.github.georgiosdelkos.vigil].
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+
+    /// Print the result as one JSON object on stdout, with `schema_version`, and `error`
+    /// (`kind`, `message`) when the command fails. `inventory` and `advisories` always print
+    /// JSON Lines.
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -121,12 +144,14 @@ enum Command {
         #[arg(long, value_name = "TARGET")]
         target: Option<String>,
     },
+    /// What needs you: open items by severity, each target, fixes waiting for a sweep to
+    /// confirm them, and a plan waiting to be applied.
+    ///
+    /// The same overview as the app's main view. With --json, the whole view: every open item
+    /// with its fix, every target, and the plan.
+    Status,
     /// List each target's open findings and issues from its newest sweep, with their keys.
-    Findings {
-        /// One JSON object per target instead of text.
-        #[arg(long)]
-        json: bool,
-    },
+    Findings,
     /// Sum what the agent's runs cost, by job and model, as the agent reported it.
     ///
     /// Only Claude Code reports its tokens and cost; runs of the other agents are not counted.
@@ -134,9 +159,6 @@ enum Command {
         /// How many days back to count.
         #[arg(long, default_value_t = 30)]
         days: u16,
-        /// One JSON object instead of text.
-        #[arg(long)]
-        json: bool,
     },
     /// Write an HTML page with every target's open findings and issues in full, the fixes
     /// confirmed in the last 30 days and the targets, and print its path.
@@ -154,11 +176,7 @@ enum Command {
     /// The review runs restricted, as a sweep does: it reads, and writes only its plan.
     /// Nothing in the plan is done until it is applied. The plan is saved in the data
     /// directory's reviews/ folder.
-    Review {
-        /// The plan as one JSON object instead of text.
-        #[arg(long)]
-        json: bool,
-    },
+    Review,
     /// Show the newest review's plan, ask to approve it once, then dismiss what it dismisses
     /// and run the fixes it fixes, target by target.
     ///
@@ -236,18 +254,19 @@ enum FixAll {
     },
 }
 
+/// The exit codes, after `--help`; `exit` says what each means.
+const EXIT_CODES: &str = "Exit codes: 0 done; 1 failed; 2 wrong command line; 3 done, but part of \
+the result is missing (a target with no verdict, a feed or inventory source that failed); 4 a \
+fix or plan needs a person to confirm it at a terminal, and nothing ran; 130 stopped by Ctrl-C.";
+
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            error(&format!("{e:#}"));
-            ExitCode::FAILURE
-        }
-    }
+    let cli = Cli::parse();
+    let mut out = Out::new(cli.json);
+    let result = run(cli, &mut out);
+    out.finish(&result)
 }
 
-fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
     let data_dir = match cli.data_dir {
         Some(dir) => DataDir::new(dir),
         None => DataDir::for_home(&home()?),
@@ -257,14 +276,21 @@ fn run() -> anyhow::Result<()> {
     match cli.command {
         Command::Init => {
             let path = data_dir.init()?;
-            print(&format!("wrote {}", path.display()));
+            out.text(&format!("wrote {}", path.display()));
+            out.set("config_file", &path)?;
         }
-        Command::Config => print(&summary(&load_config(&data_dir)?)),
+        Command::Config => {
+            let config = load_config(&data_dir)?;
+            out.text(&summary(&config));
+            out.set("config", config_json(&config))?;
+        }
         Command::Advisories { packages, products } => {
+            out.stream();
             let config = load_config(&data_dir)?;
             advisories(&data_dir, config.history, &packages, &products)?;
         }
         Command::Inventory => {
+            out.stream();
             let config = load_config(&data_dir)?;
             // Never cancelled: Ctrl-C ends this process, and the core's watchdog then stops
             // the command that runs.
@@ -273,64 +299,54 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Sweep { target } => {
             let targets = target.as_deref().map_or(Targets::All, Targets::Only);
-            run_sweep(&data_dir, &load_config(&data_dir)?, targets)?;
+            run_sweep(&data_dir, &load_config(&data_dir)?, targets, out)?;
         }
-        Command::Findings { json } => {
+        Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
+        Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
-            if json {
-                for target in &all {
-                    print(&serde_json::to_string(target).context("write JSON")?);
-                }
-            } else {
-                print(&findings_text(all));
-            }
+            out.set("targets", &all)?;
+            out.text(&findings_text(all));
         }
-        Command::Usage { days, json } => {
+        Command::Usage { days } => {
             let summary = usage_summary(&data_dir, days).context("read the usage ledger")?;
-            if json {
-                print(&serde_json::to_string(&summary).context("write JSON")?);
-            } else {
-                print(&usage_text(&summary, days));
-            }
+            out.text(&usage_text(&summary, days));
+            out.set("usage", &summary)?;
         }
         Command::Report { open } => {
             let path = write_html_report(&data_dir, &load_config(&data_dir)?)?;
-            print(&path.display().to_string());
+            out.text(&path.display().to_string());
+            out.set("path", &path)?;
             if open {
                 open_in_browser(&path)?;
             }
         }
-        Command::Review { json } => run_review(&data_dir, &load_config(&data_dir)?, json)?,
+        Command::Review => run_review(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Apply { skip, yes } => {
             apply(
                 &data_dir,
                 &load_config(&data_dir)?,
                 &skip.into_iter().collect(),
                 yes,
+                out,
             )?;
         }
         Command::Dismiss { key, reason } => {
             dismiss(&data_dir, key, &reason)?;
-            print(&format!(
+            out.text(&format!(
                 "dismissed {key}; it is left out of reports from the next sweep"
             ));
+            out.set("dismissed", key)?;
         }
         Command::Fixed { key, note } => {
-            let marked = mark_fixed(&data_dir, &load_config(&data_dir)?, key, &note)?;
-            print(&format!(
-                "marked {} on {} fixed ({}); the next sweep confirms it",
-                marked.name,
-                marked.target,
-                plural(marked.keys.len(), "finding")
-            ));
+            fixed(&data_dir, &load_config(&data_dir)?, key, &note, out)?;
         }
         Command::Fix { key, yes, all } => {
             let config = load_config(&data_dir)?;
             match (key, all) {
                 (None, Some(FixAll::All { target, yes })) => {
-                    fix_all(&data_dir, &config, &target, yes)?;
+                    fix_all(&data_dir, &config, &target, yes, out)?;
                 }
-                (Some(key), None) => fix(&data_dir, &config, key, yes)?,
+                (Some(key), None) => fix(&data_dir, &config, key, yes, out)?,
                 (None, None) | (Some(_), Some(_)) => {
                     unreachable!("clap requires a key or `all`, and refuses both")
                 }
@@ -338,10 +354,52 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Undismiss { key } => {
             undismiss(&data_dir, key)?;
-            print(&format!("{key} shows again from the next sweep"));
+            out.text(&format!("{key} shows again from the next sweep"));
+            out.set("undismissed", key)?;
         }
     }
     Ok(())
+}
+
+/// Shows what needs you, as the app's main view does.
+fn show_status(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Result<()> {
+    let targets = latest(data_dir, config);
+    let plan = pending_plan(data_dir, &targets);
+    let view = popover_view(targets);
+    out.text(&status_text(&view, plan.as_ref()));
+    out.set("overview", &view)?;
+    out.set("plan", &plan)
+}
+
+/// Marks `key`'s component fixed by hand, with `note`.
+fn fixed(
+    data_dir: &DataDir,
+    config: &Config,
+    key: FindingKey,
+    note: &str,
+    out: &mut Out,
+) -> anyhow::Result<()> {
+    let marked = mark_fixed(data_dir, config, key, note)?;
+    out.text(&format!(
+        "marked {} on {} fixed ({}); the next sweep confirms it",
+        marked.name,
+        marked.target,
+        plural(marked.keys.len(), "finding")
+    ));
+    out.set(
+        "marked",
+        serde_json::json!({
+            "target": marked.target,
+            "name": marked.name,
+            "keys": marked.keys,
+        }),
+    )
+}
+
+/// The error a cancelled sweep, review or apply ends with: everything it started is stopped
+/// and cleaned up.
+fn cancelled(what: &str) -> anyhow::Error {
+    Failure::error(Kind::Cancelled, format!("{what} was cancelled"))
 }
 
 /// A cancel request that Ctrl-C makes. The agent runs in its own process group, so the
@@ -365,7 +423,12 @@ fn cancel_on_ctrl_c() -> anyhow::Result<Cancel> {
 }
 
 /// Sweeps `targets` and prints each report; fails when any target swept has no valid verdict.
-fn run_sweep(data_dir: &DataDir, config: &Config, targets: Targets<'_>) -> anyhow::Result<()> {
+fn run_sweep(
+    data_dir: &DataDir,
+    config: &Config,
+    targets: Targets<'_>,
+    out: &mut Out,
+) -> anyhow::Result<()> {
     let cancel = cancel_on_ctrl_c()?;
     let reports = match sweep(
         data_dir,
@@ -374,42 +437,39 @@ fn run_sweep(data_dir: &DataDir, config: &Config, targets: Targets<'_>) -> anyho
         &mut |p| status(&p.to_string()),
         &cancel,
     ) {
-        // The sweep has stopped its agent and removed its unfinished folder; 130 is the code
-        // a shell gives a command stopped by Ctrl-C, as a second Ctrl-C exits.
-        Err(SweepError::Cancelled) => {
-            status("the sweep was cancelled");
-            std::process::exit(130);
-        }
+        // The sweep has stopped its agent and removed its unfinished folder.
+        Err(SweepError::Cancelled) => return Err(cancelled("the sweep")),
         swept => swept?,
     };
     let mut failures = Vec::new();
     for report in &reports {
-        print(&report_markdown(report));
+        out.text(&report_markdown(report));
         if let Some(failure) = &report.failure {
             failures.push(format!("{}: {failure}", report.target));
         }
     }
+    out.set("reports", &reports)?;
     if !failures.is_empty() {
-        anyhow::bail!("sweep incomplete: {}", failures.join("; "));
+        return Err(Failure::error(
+            Kind::Incomplete,
+            format!("sweep incomplete: {}", failures.join("; ")),
+        ));
     }
     Ok(())
 }
 
 /// Reviews the open items and prints the plan.
-fn run_review(data_dir: &DataDir, config: &Config, json: bool) -> anyhow::Result<()> {
+fn run_review(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Result<()> {
     let cancel = cancel_on_ctrl_c()?;
     let plan = match review(data_dir, config, &mut |p| status(&p.to_string()), &cancel) {
-        Err(ReviewError::Cancelled) => {
-            status("the review was cancelled");
-            std::process::exit(130);
-        }
+        Err(ReviewError::Cancelled) => return Err(cancelled("the review")),
         reviewed => reviewed?,
     };
-    match (plan, json) {
-        (Some(plan), true) => print(&serde_json::to_string(&plan).context("write JSON")?),
-        (Some(plan), false) => print(&plan_text(&plan)),
-        (None, _) => status("nothing is open to review"),
+    match &plan {
+        Some(plan) => out.text(&plan_text(plan)),
+        None => status("nothing is open to review"),
     }
+    out.set("plan", &plan)?;
     Ok(())
 }
 
@@ -455,10 +515,12 @@ fn apply(
     config: &Config,
     skip: &BTreeSet<FindingKey>,
     yes: bool,
+    out: &mut Out,
 ) -> anyhow::Result<()> {
     let saved = latest_plan(data_dir)?.ok_or(ApplyError::NoPlan)?;
     let apply = plan_apply(data_dir, config, &saved, skip)?;
-    print(&apply_text(saved.plan(), &apply, skip));
+    out.text(&apply_text(saved.plan(), &apply, skip));
+    out.set("apply", ApplyView::of(&apply))?;
     let confirmed = confirm(
         yes,
         &format!(
@@ -484,15 +546,12 @@ fn apply(
         },
         &cancel_on_ctrl_c()?,
     ) {
-        Err(ApplyError::Cancelled) => {
-            status("applying the plan was cancelled");
-            std::process::exit(130);
-        }
+        Err(ApplyError::Cancelled) => return Err(cancelled("applying the plan")),
         applied => applied?.0,
     };
-    let mut out = String::new();
+    let mut text = String::new();
     if !applied.dismissed.is_empty() {
-        out.push_str(&format!(
+        text.push_str(&format!(
             "dismissed {}\n",
             plural(applied.dismissed.len(), "finding")
         ));
@@ -501,9 +560,10 @@ fn apply(
         let outcome = run
             .outcome
             .map_or_else(|| "not run".to_owned(), |o| o.to_string());
-        out.push_str(&format!("{}: {outcome}: {}\n", run.target, run.summary));
+        text.push_str(&format!("{}: {outcome}: {}\n", run.target, run.summary));
     }
-    print(&out);
+    out.text(&text);
+    out.set("applied", &applied)?;
     let failed = applied
         .runs
         .iter()
@@ -777,8 +837,15 @@ fn item_text(item: &Listed) -> String {
 /// Shows the fix for `key`, asks to run it unless `yes`, and runs it. Fails when it is not
 /// confirmed, so a script can tell nothing ran, and when the agent did not report it fixed or
 /// exited with an error.
-fn fix(data_dir: &DataDir, config: &Config, key: FindingKey, yes: bool) -> anyhow::Result<()> {
+fn fix(
+    data_dir: &DataDir,
+    config: &Config,
+    key: FindingKey,
+    yes: bool,
+    out: &mut Out,
+) -> anyhow::Result<()> {
     let plan = plan_fix(data_dir, config, key)?;
+    out.set("fix", RunView::of_one(&plan))?;
     let mut text = format!(
         "Fix {key} on {} (found by the sweep of {}): {}",
         plan.destination(),
@@ -788,7 +855,7 @@ fn fix(data_dir: &DataDir, config: &Config, key: FindingKey, yes: bool) -> anyho
     for note in plan.notes() {
         text.push_str(&format!("{note}\n"));
     }
-    print(&text);
+    out.text(&text);
     let confirmed = confirm(
         yes,
         &format!(
@@ -810,10 +877,11 @@ fn fix(data_dir: &DataDir, config: &Config, key: FindingKey, yes: bool) -> anyho
         .pull_request
         .as_ref()
         .map_or(String::new(), |url| format!("\npull request: {url}"));
-    print(&format!(
+    out.text(&format!(
         "{}: {}{pull_request}",
         record.outcome, record.summary
     ));
+    out.set("record", &record)?;
     if !record.succeeded() {
         print_log(&log);
         let exit = record
@@ -852,9 +920,20 @@ fn print_log(log: &LogTail) {
 
 /// Asks `question` on stderr unless `yes`, and says how the run was confirmed. Fails when the
 /// answer is not yes, so a script can tell nothing ran.
+///
+/// Only a person at a terminal answers: with stdin not a terminal it fails at once, without
+/// reading. So a program that runs the CLI, such as an agent, never hangs on the question, and
+/// cannot confirm a fix by piping "y".
 fn confirm(yes: bool, question: &str) -> anyhow::Result<Confirmed> {
     if yes {
         return Ok(Confirmed::YesFlag);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(Failure::error(
+            Kind::NotConfirmed,
+            "not confirmed; nothing was run: only a person at a terminal can confirm this, and \
+             stdin is not one",
+        ));
     }
     status(question);
     let mut answer = String::new();
@@ -862,7 +941,10 @@ fn confirm(yes: bool, question: &str) -> anyhow::Result<Confirmed> {
         .read_line(&mut answer)
         .context("read the answer")?;
     if !matches!(answer.trim(), "y" | "Y" | "yes") {
-        anyhow::bail!("not confirmed; nothing was run");
+        return Err(Failure::error(
+            Kind::NotConfirmed,
+            "not confirmed; nothing was run",
+        ));
     }
     Ok(Confirmed::Asked)
 }
@@ -870,8 +952,15 @@ fn confirm(yes: bool, question: &str) -> anyhow::Result<Confirmed> {
 /// Shows the fix of every item Fix all takes on `target`, asks once to run them all unless
 /// `yes`, and runs them in one agent run. Fails when it is not confirmed, and unless every
 /// item was reported fixed and the agent exited 0.
-fn fix_all(data_dir: &DataDir, config: &Config, target: &str, yes: bool) -> anyhow::Result<()> {
+fn fix_all(
+    data_dir: &DataDir,
+    config: &Config,
+    target: &str,
+    yes: bool,
+    out: &mut Out,
+) -> anyhow::Result<()> {
     let plan = plan_fix_all(data_dir, config, target)?;
+    out.set("fix", RunView::of_all(&plan))?;
     let mut text = format!(
         "Fix all {} on {} (found by the sweep of {}), in order, in one run:\n",
         plan.items().len(),
@@ -890,7 +979,7 @@ fn fix_all(data_dir: &DataDir, config: &Config, target: &str, yes: bool) -> anyh
     for note in plan.notes() {
         text.push_str(&format!("{note}\n"));
     }
-    print(&text);
+    out.text(&text);
     let confirmed = confirm(
         yes,
         &format!(
@@ -911,9 +1000,9 @@ fn fix_all(data_dir: &DataDir, config: &Config, target: &str, yes: bool) -> anyh
         },
         &cancel_on_ctrl_c()?,
     )?;
-    let mut out = String::new();
+    let mut text = String::new();
     for (item, record) in plan.items().iter().zip(&records) {
-        out.push_str(&format!(
+        text.push_str(&format!(
             "{} ({}): {}: {}\n",
             item.name(),
             record.key,
@@ -921,7 +1010,8 @@ fn fix_all(data_dir: &DataDir, config: &Config, target: &str, yes: bool) -> anyh
             record.summary
         ));
     }
-    print(&out);
+    out.text(&text);
+    out.set("records", &records)?;
     let (outcome, summary) = fix_all_outcome(&records);
     if outcome != Outcome::Fixed {
         print_log(&log);
@@ -1070,7 +1160,10 @@ fn inventory(inventory: &Inventory) -> anyhow::Result<()> {
         ));
     }
     if failures > 0 {
-        anyhow::bail!("{failures} inventory problem(s); the list above is incomplete");
+        return Err(Failure::error(
+            Kind::Incomplete,
+            format!("{failures} inventory problem(s); the list above is incomplete"),
+        ));
     }
     Ok(())
 }
@@ -1078,7 +1171,10 @@ fn inventory(inventory: &Inventory) -> anyhow::Result<()> {
 /// Fails when any feed request failed, so a script sees that the printed output has gaps.
 fn incomplete(failures: usize) -> anyhow::Result<()> {
     if failures > 0 {
-        anyhow::bail!("{failures} feed request(s) failed; the output above is incomplete");
+        return Err(Failure::error(
+            Kind::Incomplete,
+            format!("{failures} feed request(s) failed; the output above is incomplete"),
+        ));
     }
     Ok(())
 }
@@ -1119,33 +1215,116 @@ fn summary(config: &Config) -> String {
         out.push_str(&format!("github repo: {repo}\n"));
     }
     for server in &config.servers {
-        let conn = match &server.conn {
-            SshConn::Alias(alias) => format!("ssh alias {alias}"),
-            SshConn::Direct {
-                host,
-                user,
-                port,
-                identity_file,
-            } => {
-                let mut conn = format!("host {host}");
-                if let Some(user) = user {
-                    conn.push_str(&format!(", user {user}"));
-                }
-                if let Some(port) = port {
-                    conn.push_str(&format!(", port {port}"));
-                }
-                if let Some(key) = identity_file {
-                    conn.push_str(&format!(", key {}", key.display()));
-                }
-                conn
-            }
-        };
-        out.push_str(&format!("server: {} ({conn})\n", server.name));
+        out.push_str(&format!(
+            "server: {} ({})\n",
+            server.name,
+            connection(&server.conn)
+        ));
         for dir in &server.dirs {
             out.push_str(&format!("server {} dir: {}\n", server.name, dir.as_str()));
         }
     }
     out
+}
+
+/// How a server is reached, one phrase: "ssh alias web", "host 192.0.2.1, user deploy".
+fn connection(conn: &SshConn) -> String {
+    match conn {
+        SshConn::Alias(alias) => format!("ssh alias {alias}"),
+        SshConn::Direct {
+            host,
+            user,
+            port,
+            identity_file,
+        } => {
+            let mut conn = format!("host {host}");
+            if let Some(user) = user {
+                conn.push_str(&format!(", user {user}"));
+            }
+            if let Some(port) = port {
+                conn.push_str(&format!(", port {port}"));
+            }
+            if let Some(key) = identity_file {
+                conn.push_str(&format!(", key {}", key.display()));
+            }
+            conn
+        }
+    }
+}
+
+/// The parts of `config` a sweep acts on, as `config --json` prints them.
+fn config_json(config: &Config) -> serde_json::Value {
+    let history = match config.history {
+        History::All => "all".to_owned(),
+        History::Since(since) => since.date().to_string(),
+    };
+    serde_json::json!({
+        "agent": config.agent.map(AgentKind::binary),
+        "model": config.agent.and_then(|agent| config.models.get(&agent)).map(ToString::to_string),
+        "schedule": config.schedule.to_string(),
+        "history": history,
+        "project_dirs": config.project_dirs,
+        "repos": config.repos.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "servers": config.servers.iter().map(|server| serde_json::json!({
+            "name": server.name.to_string(),
+            "connection": connection(&server.conn),
+            "dirs": server.dirs.iter().map(vigil_core::RemoteDir::as_str).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// What needs you, as the app's main view says it: the headline, the open items by severity,
+/// when the last sweep was, each target, and the plan waiting to be applied.
+fn status_text(view: &PopoverView, plan: Option<&PlanView>) -> String {
+    let mut text = format!("{}\n", view.headline);
+    let counts = &view.counts;
+    if counts.critical + counts.high + counts.medium + counts.low > 0 {
+        text.push_str(&format!(
+            "critical {}, high {}, medium {}, low {}",
+            counts.critical, counts.high, counts.medium, counts.low
+        ));
+        if view.exploited > 0 {
+            text.push_str(&format!("; {} exploited in the wild", view.exploited));
+        }
+        text.push('\n');
+    }
+    match (view.last_swept, &view.first_sweep_hint) {
+        (Some(at), _) => text.push_str(&format!("last sweep: {at}\n")),
+        (None, Some(hint)) => text.push_str(&format!("{hint}\n")),
+        (None, None) => {}
+    }
+    text.push_str(&format!("\n{}:\n", view.target_count));
+    for target in &view.targets {
+        let mut line = format!("  {}: {} open", target.label, target.open);
+        if let Some(to_confirm) = &target.to_confirm {
+            line.push_str(&format!(", {to_confirm}"));
+        }
+        if target.dismissed > 0 {
+            line.push_str(&format!(", {} dismissed", target.dismissed));
+        }
+        match target.swept {
+            Some(at) => line.push_str(&format!(" (swept {at})")),
+            None => line.push_str(" (not swept yet)"),
+        }
+        text.push_str(&line);
+        text.push('\n');
+        if let Some(warning) = &target.warning {
+            text.push_str(&format!("    not fully checked: {warning}\n"));
+        }
+    }
+    if let Some(plan) = plan {
+        if plan.stale {
+            text.push_str(
+                "\nThe plan is out of date: a target was swept since. Run `vigil review` again.\n",
+            );
+        } else {
+            text.push_str(&format!(
+                "\nPlan ready: {} (fix {}, dismiss {}, leave {}). `vigil apply` shows it.\n",
+                plan.summary, plan.fix, plan.dismiss, plan.leave
+            ));
+        }
+    }
+    text
 }
 
 /// The models and effort levels `agent` runs with that the config sets, one line each:
@@ -1172,46 +1351,6 @@ fn models(config: &Config, agent: AgentKind) -> String {
         }
     }
     out
-}
-
-#[expect(
-    clippy::print_stdout,
-    reason = "the CLI's one output function for results"
-)]
-fn print(text: &str) {
-    println!("{}", text.trim_end());
-}
-
-#[expect(
-    clippy::print_stderr,
-    reason = "the CLI's one output function for progress"
-)]
-fn status(text: &str) {
-    eprintln!("{}", terminal_safe(text));
-}
-
-#[expect(
-    clippy::print_stderr,
-    reason = "the CLI's one output function for warnings"
-)]
-fn warn(text: &str) {
-    eprintln!("warning: {}", terminal_safe(text));
-}
-
-#[expect(
-    clippy::print_stderr,
-    reason = "the CLI's one output function for the error that ends a command"
-)]
-fn error(text: &str) {
-    eprintln!("error: {}", terminal_safe(text));
-}
-
-/// `text` with every control or invisible character except the line breaks replaced, as
-/// [`plain`] does. Warnings and errors quote what the CLI does not control (a lockfile's line in
-/// a parse error, a tool's or the agent's stderr), and an escape sequence printed raw would act
-/// on the terminal: OSC 52 writes the clipboard, OSC 8 hides a link behind other text.
-fn terminal_safe(text: &str) -> String {
-    text.lines().map(plain).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -1456,14 +1595,5 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
         let cli = Cli::try_parse_from(["vigil", "advisories", "--product", "zlib"]);
         assert!(cli.is_ok());
-    }
-
-    #[test]
-    fn terminal_safe_keeps_line_breaks_and_drops_escapes() {
-        let text = "line 1 | \u{1b}]52;c;aGk=\u{7}\nline 2 \u{202e}txt.exe\r";
-        assert_eq!(
-            terminal_safe(text),
-            "line 1 | \u{fffd}]52;c;aGk=\u{fffd}\nline 2 \u{fffd}txt.exe "
-        );
     }
 }
