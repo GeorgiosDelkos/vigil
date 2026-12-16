@@ -183,6 +183,10 @@ fn status_says_what_needs_you_and_that_a_plan_is_ready() {
     let stdout = text(&out.stdout);
     assert!(stdout.starts_with("Not swept yet\n"), "{stdout}");
     assert!(stdout.contains("3 targets:\n"), "{stdout}");
+    assert!(
+        !stdout.contains("critical"),
+        "no counts while nothing is open: {stdout}"
+    );
 
     assert!(sandbox.sweep("server-issues").status.success());
     assert!(sandbox.cli("review", &["review"]).status.success());
@@ -217,6 +221,20 @@ fn status_says_what_needs_you_and_that_a_plan_is_ready() {
     );
     let stdout = text(&sandbox.cli("ok", &["status"]).stdout);
     assert!(stdout.contains("The plan is out of date"), "{stdout}");
+    assert!(!stdout.contains("dismissed"), "{stdout}");
+
+    let key = web_keys(&sandbox)[1].clone();
+    assert!(
+        sandbox
+            .run(&["dismiss", &key, "--reason", "patched"])
+            .status
+            .success()
+    );
+    let stdout = text(&sandbox.cli("ok", &["status"]).stdout);
+    assert!(
+        stdout.contains("  web: 1 open, 1 dismissed (swept "),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -263,9 +281,11 @@ fn every_command_prints_one_document() {
     // inventory streams JSON Lines, with or without --json.
     let out = sandbox.cli("ok", &["--json", "inventory"]);
     let first = text(&out.stdout);
-    let line: serde_json::Value =
-        serde_json::from_str(first.lines().next().expect("a component")).unwrap();
-    assert!(line.get("schema_version").is_none(), "{line}");
+    assert!(first.lines().next().is_some(), "a component: {first}");
+    for line in first.lines() {
+        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(line.get("schema_version").is_none(), "no document: {line}");
+    }
 }
 
 #[test]

@@ -1400,6 +1400,29 @@ fn models(config: &Config, agent: AgentKind) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn status_text_counts_any_severity_and_says_what_is_exploited() {
+        let mut view = vigil_core::popover_view(Vec::new());
+        assert!(!status_text(&view, None).contains("critical"));
+        for (critical, high, medium, low) in
+            [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)]
+        {
+            view.counts.critical = critical;
+            view.counts.high = high;
+            view.counts.medium = medium;
+            view.counts.low = low;
+            let text = status_text(&view, None);
+            assert!(
+                text.contains(&format!(
+                    "critical {critical}, high {high}, medium {medium}, low {low}\n"
+                )),
+                "{text}"
+            );
+        }
+        view.exploited = 2;
+        assert!(status_text(&view, None).contains("low 1; 2 exploited in the wild\n"));
+    }
+
     use vigil_core::Fixed;
     use vigil_core::Open;
     use vigil_core::Severity;

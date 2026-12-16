@@ -5,12 +5,13 @@
 use jiff::Timestamp;
 use serde::Serialize;
 
+use crate::FindingKey;
 use crate::apply::ApplyPlan;
 use crate::apply::Batch;
 use crate::apply::latest_plan;
+use crate::findings::Severity;
 use crate::fix::FixAllPlan;
 use crate::fix::FixPlan;
-use crate::findings::Severity;
 use crate::lifecycle::FixKind;
 use crate::lifecycle::Latest;
 use crate::paths::DataDir;
@@ -18,7 +19,6 @@ use crate::popover::target_label;
 use crate::review::Decision;
 use crate::review::Plan;
 use crate::review::PlanItem;
-use crate::FindingKey;
 
 /// The newest plan not yet applied.
 #[derive(Debug, Serialize)]
