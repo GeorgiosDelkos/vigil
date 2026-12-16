@@ -553,8 +553,9 @@ fn start_sweep(
         app,
         sweeping(pending, Timestamp::now()),
         move |app, cancel| {
-            let status = run(app, config, only.as_deref(), cancel);
-            let review = then_review && matches!(status, Status::Idle) && !cancel.is_cancelled();
+            let (status, swept) = run(app, config, only.as_deref(), cancel);
+            let review =
+                then_review && swept && matches!(status, Status::Idle) && !cancel.is_cancelled();
             (status, review)
         },
         (
@@ -725,14 +726,15 @@ pub(crate) fn must_wait_to_quit(app: &AppHandle) -> bool {
     must_wait(shared.quit, &shared.status)
 }
 
-/// Runs one sweep with the config `start` read, and returns the status it leaves: idle when it
-/// was cancelled.
+/// Runs one sweep with the config `start` read, and returns the status it leaves and whether
+/// it swept: idle and not swept when it was cancelled, or when a sweep of some targets found
+/// another sweep or fix running.
 fn run(
     app: &AppHandle,
     config: Result<Config, String>,
     only: Option<&[String]>,
     cancel: &Cancel,
-) -> Status {
+) -> (Status, bool) {
     let runner = app.state::<Runner>();
     let swept = config.and_then(|config| {
         let mut progress = |p: Progress<'_>| {
@@ -743,21 +745,28 @@ fn run(
         let swept = sweep(runner.data_dir(), &config, targets, &mut progress, cancel);
         match swept {
             Err(SweepError::Cancelled) => Ok(None),
+            // A sweep of some targets (the schedule's, a fix's follow-up) that finds another
+            // running, the CLI's `vigil sweep --due` say, is no failure to show: the schedule
+            // sweeps them when they are due again.
+            Err(SweepError::Busy { .. }) if only.is_some() => Ok(None),
             swept => swept.map(Some).map_err(|e| error_chain(&e)),
         }
     });
     match swept {
-        Ok(None) => Status::Idle,
+        Ok(None) => (Status::Idle, false),
         Ok(Some(reports)) => {
             if let Some((title, body)) = alert_notification(&alerts(&reports)) {
                 // Best effort: a notification the user turned off is not an error to show.
                 drop(app.notification().builder().title(title).body(body).show());
             }
-            verdicts(&reports)
+            (verdicts(&reports), true)
         }
-        Err(error) => Status::Failed {
-            error: format!("Last sweep: {error}"),
-        },
+        Err(error) => (
+            Status::Failed {
+                error: format!("Last sweep: {error}"),
+            },
+            false,
+        ),
     }
 }
 

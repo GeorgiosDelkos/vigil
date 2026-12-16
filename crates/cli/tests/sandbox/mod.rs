@@ -52,7 +52,12 @@ issue() {
 # The first "path" in the JSON lines file $1 that ends with $2.
 path() { grep -o '"path":"[^"]*'"$2"'"' "$1" | head -n 1 | cut -d'"' -f4; }
 SESSION=0f8fad5b-d9cb-469f-a165-70867728950e
-case "$CLAUDE_FAKE_MODE:$n" in
+# `due`, for a scheduled sweep and the review after it: the review's run has items.json.
+mode=$CLAUDE_FAKE_MODE
+if [ "$mode" = due ]; then
+  if [ -f items.json ]; then mode=review; else mode=server-issues; fi
+fi
+case "$mode:$n" in
   ok:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   issue:*)
     if [ -f github/workflows/ci.yml ]; then
@@ -245,6 +250,16 @@ impl Sandbox {
         sandbox.script("bin/gh", FAKE_GH);
         sandbox.script("bin/ssh", FAKE_SSH);
         sandbox.script("agents/claude", FAKE_AGENT);
+        // What would post a notification or load a launch agent only notes its arguments, a
+        // line each, then `<end>`: no test shows one or loads one ([`Sandbox::command`]).
+        for tool in ["osascript", "launchctl"] {
+            sandbox.script(
+                &format!("agents/{tool}"),
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" '<end>' >> \"$CLAUDE_FAKE_COUNTER.{tool}\"\n"
+                ),
+            );
+        }
         let claude = sandbox.path().join("agents/claude");
         sandbox.script(
             "login-shell",
@@ -342,6 +357,9 @@ impl Sandbox {
             .env("SHELL", self.path().join("login-shell"))
             .env("CLAUDE_FAKE_MODE", mode)
             .env("CLAUDE_FAKE_COUNTER", self.path().join("agent/counter"))
+            // Read in debug builds only, as VIGIL_TEST_LAUNCH_ROOT.
+            .env("VIGIL_TEST_OSASCRIPT", self.path().join("agents/osascript"))
+            .env("VIGIL_TEST_LAUNCHCTL", self.path().join("agents/launchctl"))
             // Version managers are read from the sandbox's home only.
             .env_remove("NVM_DIR")
             .env_remove("FNM_DIR")
@@ -429,6 +447,23 @@ impl Sandbox {
         let history = fs::read_to_string(self.path().join("data/state/fixes.jsonl"))
             .expect("a fix was recorded");
         jsonl(&history)
+    }
+
+    /// What the fake `tool` (`osascript` or `launchctl`) was called with: per call, its
+    /// arguments.
+    pub(crate) fn called(&self, tool: &str) -> Vec<Vec<String>> {
+        let notes = fs::read_to_string(self.path().join(format!("agent/counter.{tool}")))
+            .unwrap_or_default();
+        let mut calls = Vec::new();
+        let mut call = Vec::new();
+        for line in notes.lines() {
+            if line == "<end>" {
+                calls.push(std::mem::take(&mut call));
+            } else {
+                call.push(line.to_owned());
+            }
+        }
+        calls
     }
 
     pub(crate) fn runs(&self) -> String {

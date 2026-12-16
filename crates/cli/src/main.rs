@@ -33,7 +33,9 @@ use vigil_core::NvdAccess;
 use vigil_core::OsvQuery;
 use vigil_core::Outcome;
 use vigil_core::Package;
+use vigil_core::Plan;
 use vigil_core::Product;
+use vigil_core::Report;
 use vigil_core::ReviewError;
 use vigil_core::RunView;
 use vigil_core::SshConn;
@@ -41,6 +43,8 @@ use vigil_core::SweepError;
 use vigil_core::SweepsLock;
 use vigil_core::Targets;
 use vigil_core::UsageSummary;
+use vigil_core::alert_notification;
+use vigil_core::alerts;
 use vigil_core::dismiss;
 use vigil_core::error_chain;
 use vigil_core::fix_all_outcome;
@@ -52,6 +56,7 @@ use vigil_core::plain;
 use vigil_core::plan_apply;
 use vigil_core::plan_fix;
 use vigil_core::plan_fix_all;
+use vigil_core::plan_notification;
 use vigil_core::plural;
 use vigil_core::popover_view;
 use vigil_core::report_markdown;
@@ -74,6 +79,7 @@ use crate::output::warn;
 
 mod exit;
 mod output;
+mod schedule;
 mod style;
 mod views;
 
@@ -93,6 +99,18 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+/// What to do with the launch agent.
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// Write `~/Library/LaunchAgents/io.github.georgiosdelkos.vigil.cli.sweep.plist` and load
+    /// it: launchd runs `vigil sweep --due` on this data folder every 15 minutes, its output
+    /// kept in the data folder's scheduled-sweep.log. Refused while config.toml has no
+    /// `[schedule] every_hours`. Run it again after moving this program.
+    Install,
+    /// Unload the launch agent and remove its property list; nothing else changes.
+    Uninstall,
 }
 
 #[derive(Debug, Subcommand)]
@@ -134,8 +152,19 @@ enum Command {
     /// `gh api` and your gh login. Exits non-zero when a target got no valid verdict.
     Sweep {
         /// Sweep only this target: mac, github:<owner>/<name> or server:<name>.
-        #[arg(long, value_name = "TARGET")]
+        #[arg(long, value_name = "TARGET", conflicts_with = "due")]
         target: Option<String>,
+        /// Sweep only the targets the schedule in config.toml says are due, as the app's
+        /// schedule does; nothing when none is. Posts a notification for new critical or high
+        /// findings, then reviews when [schedule] review is on (the default) and posts one for
+        /// a new plan. What `vigil schedule install` runs every 15 minutes.
+        #[arg(long)]
+        due: bool,
+    },
+    /// Sweep on the schedule in config.toml without the app, through a launchd launch agent.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
     },
     /// What needs you: open items by severity, each target, fixes waiting for a sweep to
     /// confirm them, and a plan waiting to be applied.
@@ -305,10 +334,14 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
             let collected = Inventory::collect_mac(&config.project_dirs, &Cancel::new());
             inventory(&collected)?;
         }
-        Command::Sweep { target } => {
+        Command::Sweep { due: true, .. } => sweep_due(&data_dir, &load_config(&data_dir)?, out)?,
+        Command::Sweep { target, .. } => {
             let targets = target.as_deref().map_or(Targets::All, Targets::Only);
-            run_sweep(&data_dir, &load_config(&data_dir)?, targets, out)?;
+            let cancel = cancel_on_ctrl_c()?;
+            let config = load_config(&data_dir)?;
+            every_verdict(&run_sweep(&data_dir, &config, targets, &cancel, out)?)?;
         }
+        Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -321,24 +354,11 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
             out.text(&usage_text(&summary, days));
             out.set("usage", &summary)?;
         }
-        Command::Report { terminal: true, .. } => {
-            let all = latest(&data_dir, &load_config(&data_dir)?);
-            let components: usize = all.iter().map(|target| target.components).sum();
-            let view = popover_view(all);
-            out.set("overview", &view)?;
-            out.set("components", components)?;
-            let generated = report_time(jiff::Timestamp::now());
-            out.page(|s| views::report(s, &view, components, &generated));
+        Command::Report { open, terminal } => report(&data_dir, open, terminal, out)?,
+        Command::Review => {
+            let cancel = cancel_on_ctrl_c()?;
+            run_review(&data_dir, &load_config(&data_dir)?, &cancel, out)?;
         }
-        Command::Report { open, .. } => {
-            let path = write_html_report(&data_dir, &load_config(&data_dir)?)?;
-            out.path(&path);
-            out.set("path", &path)?;
-            if open {
-                open_in_browser(&path)?;
-            }
-        }
-        Command::Review => run_review(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Apply { skip, yes } => {
             apply(
                 &data_dir,
@@ -460,28 +480,33 @@ fn run_sweep(
     data_dir: &DataDir,
     config: &Config,
     targets: Targets<'_>,
+    cancel: &Cancel,
     out: &mut Out,
-) -> anyhow::Result<()> {
-    let cancel = cancel_on_ctrl_c()?;
+) -> anyhow::Result<Vec<Report>> {
     let reports = match sweep(
         data_dir,
         config,
         targets,
         &mut |p| status(&p.to_string()),
-        &cancel,
+        cancel,
     ) {
         // The sweep has stopped its agent and removed its unfinished folder.
         Err(SweepError::Cancelled) => return Err(cancelled("the sweep")),
         swept => swept?,
     };
-    let mut failures = Vec::new();
     for report in &reports {
         out.text(&report_markdown(report));
-        if let Some(failure) = &report.failure {
-            failures.push(format!("{}: {failure}", report.target));
-        }
     }
     out.set("reports", &reports)?;
+    Ok(reports)
+}
+
+/// Fails, as incomplete, when a target of `reports` has no valid verdict.
+fn every_verdict(reports: &[Report]) -> anyhow::Result<()> {
+    let failures: Vec<String> = reports
+        .iter()
+        .filter_map(|r| Some(format!("{}: {}", r.target, r.failure.as_ref()?)))
+        .collect();
     if !failures.is_empty() {
         return Err(Failure::error(
             Kind::Incomplete,
@@ -492,9 +517,13 @@ fn run_sweep(
 }
 
 /// Reviews the open items and prints the plan.
-fn run_review(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Result<()> {
-    let cancel = cancel_on_ctrl_c()?;
-    let plan = match review(data_dir, config, &mut |p| status(&p.to_string()), &cancel) {
+fn run_review(
+    data_dir: &DataDir,
+    config: &Config,
+    cancel: &Cancel,
+    out: &mut Out,
+) -> anyhow::Result<Option<Plan>> {
+    let plan = match review(data_dir, config, &mut |p| status(&p.to_string()), cancel) {
         Err(ReviewError::Cancelled) => return Err(cancelled("the review")),
         reviewed => reviewed?,
     };
@@ -503,6 +532,104 @@ fn run_review(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Res
         None => status("nothing is open to review"),
     }
     out.set("plan", &plan)?;
+    Ok(plan)
+}
+
+/// Writes `report.html` and prints its path, opening it when `open`; or, when `terminal`,
+/// shows the same report here, through the user's pager at a terminal.
+fn report(data_dir: &DataDir, open: bool, terminal: bool, out: &mut Out) -> anyhow::Result<()> {
+    let config = load_config(data_dir)?;
+    if terminal {
+        let all = latest(data_dir, &config);
+        let components: usize = all.iter().map(|target| target.components).sum();
+        let view = popover_view(all);
+        out.set("overview", &view)?;
+        out.set("components", components)?;
+        let generated = report_time(jiff::Timestamp::now());
+        out.page(|s| views::report(s, &view, components, &generated));
+        return Ok(());
+    }
+    let path = write_html_report(data_dir, &config)?;
+    out.path(&path);
+    out.set("path", &path)?;
+    if open {
+        open_in_browser(&path)?;
+    }
+    Ok(())
+}
+
+/// Installs or uninstalls the launch agent that runs `vigil sweep --due`.
+fn schedule_action(
+    action: &ScheduleAction,
+    data_dir: &DataDir,
+    out: &mut Out,
+) -> anyhow::Result<()> {
+    let home = home()?;
+    match action {
+        ScheduleAction::Install => {
+            let installed = schedule::install(&home, data_dir, &load_config(data_dir)?)?;
+            if let Some(before) = &installed.replaced {
+                status(&format!(
+                    "replaced the launch agent that swept {}",
+                    vigil_core::plain(before)
+                ));
+            }
+            status("installed: launchd runs `vigil sweep --due` now and every 15 minutes");
+            out.path(&installed.path);
+            out.set("launch_agent", &installed.path)?;
+            out.set("replaced", &installed.replaced)?;
+        }
+        ScheduleAction::Uninstall => {
+            let path = schedule::plist_path(&home);
+            let removed = schedule::uninstall(&home)?;
+            if removed {
+                status("uninstalled: no scheduled sweep runs without the app");
+                out.path(&path);
+            } else {
+                status("no launch agent was installed");
+            }
+            out.set("removed", removed.then_some(&path))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sweeps the targets due now, as the app's schedule does, and posts its notifications: new
+/// critical or high findings, then, when `[schedule] review` is on and the sweep found every
+/// target's verdict, a new plan. Nothing due, or a sweep or fix running already (the app's,
+/// say), is no failure: the next run sweeps what is due then.
+fn sweep_due(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Result<()> {
+    schedule::trim_log(data_dir);
+    let due = schedule::due(data_dir, config)?;
+    out.set("due", &due)?;
+    if due.is_empty() {
+        status("nothing is due");
+        return Ok(());
+    }
+    status(&format!("due: {}", due.join(", ")));
+    let cancel = cancel_on_ctrl_c()?;
+    let reports = match run_sweep(data_dir, config, Targets::Among(&due), &cancel, out) {
+        Err(e) if matches!(e.downcast_ref(), Some(SweepError::Busy { .. })) => {
+            status(&format!("{e}; the next run sweeps what is due then"));
+            return Ok(());
+        }
+        reports => reports?,
+    };
+    // What the targets with a verdict found, even when another target has none.
+    if let Some((title, body)) = alert_notification(&alerts(&reports)) {
+        schedule::notify(&title, &body);
+    }
+    every_verdict(&reports)?;
+    if config.review_after_sweep {
+        // Read before the review writes its own. Best effort, as in the app: one that cannot
+        // be read is no reason to keep a new plan quiet.
+        let previous = latest_plan(data_dir).ok().flatten();
+        if let Some(plan) = run_review(data_dir, config, &cancel, out)?
+            && let Some((title, body)) = plan_notification(previous.as_ref(), &plan)
+        {
+            schedule::notify(&title, &body);
+        }
+    }
     Ok(())
 }
 
