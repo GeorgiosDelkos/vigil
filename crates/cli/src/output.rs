@@ -56,6 +56,22 @@ impl Out {
         }
     }
 
+    /// Prints `path` on stdout, unless the result is a JSON document. Only control characters
+    /// are replaced, as they could act on the terminal: a script that reads the path gets the
+    /// real one whenever it holds none, even with characters [`plain`] would replace (a
+    /// zero-width joiner in a folder's name).
+    pub(crate) fn path(&self, path: &std::path::Path) {
+        if !self.json {
+            let text = path.display().to_string();
+            print(
+                &text
+                    .chars()
+                    .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+                    .collect::<String>(),
+            );
+        }
+    }
+
     /// Prints what `view` lays out on stdout, in colour when [`style::colour`] allows it,
     /// unless the result is a JSON document.
     pub(crate) fn view(&self, view: impl FnOnce(&mut Styled)) {
@@ -104,7 +120,7 @@ impl Out {
             }
         };
         if self.json && !self.streaming {
-            print(&document(self.doc, kind.as_ref()).to_string());
+            print_json(&document(self.doc, kind.as_ref()).to_string());
         }
         kind.map_or(ExitCode::SUCCESS, |(kind, _)| ExitCode::from(kind.code()))
     }
@@ -130,6 +146,31 @@ fn document(fields: Map<String, Value>, error: Option<&(Kind, String)>) -> Value
 )]
 pub(crate) fn print(text: &str) {
     println!("{}", text.trim_end());
+}
+
+/// Prints the JSON `json` on stdout, as [`json_safe`] makes it.
+pub(crate) fn print_json(json: &str) {
+    print(&json_safe(json));
+}
+
+/// `json` with every control or invisible character that `serde_json` writes as it is (DEL, C1
+/// controls, bidirectional overrides, zero-width characters, tags) written as its `\uXXXX`
+/// escape instead: the same JSON value, and nothing in it that acts on a terminal. `serde_json`
+/// escapes the rest of the C0 controls itself.
+pub(crate) fn json_safe(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        let mut bytes = [0; 4];
+        let text: &str = c.encode_utf8(&mut bytes);
+        if matches!(c, '\n' | '\r' | '\t') || plain(text) == text {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 #[expect(
@@ -175,6 +216,18 @@ mod tests {
             terminal_safe(text),
             "line 1 | \u{fffd}]52;c;aGk=\u{fffd}\nline 2 \u{fffd}txt.exe "
         );
+    }
+
+    #[test]
+    fn json_escapes_what_serde_json_leaves_raw() {
+        let value = serde_json::json!({"t": "a\u{7f}b\u{9b}2J\u{202e}c\u{e0041}\u{1b}d\u{e9}"});
+        let json = json_safe(&value.to_string());
+        assert_eq!(
+            json, r#"{"t":"a\u007fb\u009b2J\u202ec\udb40\udc41\u001bdé"}"#,
+            "é is printable and stays"
+        );
+        let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, value, "the same value");
     }
 
     #[test]

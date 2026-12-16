@@ -67,7 +67,7 @@ use vigil_core::write_html_report;
 use crate::exit::Failure;
 use crate::exit::Kind;
 use crate::output::Out;
-use crate::output::print;
+use crate::output::print_json;
 use crate::output::status;
 use crate::output::warn;
 
@@ -318,7 +318,7 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         }
         Command::Report { open } => {
             let path = write_html_report(&data_dir, &load_config(&data_dir)?)?;
-            out.text(&path.display().to_string());
+            out.path(&path);
             out.set("path", &path)?;
             if open {
                 open_in_browser(&path)?;
@@ -657,7 +657,8 @@ fn show(data_dir: &DataDir, config: &Config, key: FindingKey, out: &mut Out) -> 
         return Ok(());
     }
     anyhow::bail!(
-        "{key} is not open: `vigil findings` lists the open findings and issues with their keys"
+        "no open finding or issue has the key {key}: it may be dismissed, fixed, or on a target \
+         whose state could not be read; `vigil findings` lists the open ones with their keys"
     )
 }
 
@@ -899,7 +900,7 @@ fn advisories(
         match feeds.osv(&queries, history, kev) {
             Ok(osv) => {
                 for found in &osv.advisories {
-                    print(&found.advisory.to_json_line(kev));
+                    print_json(&found.advisory.to_json_line(kev));
                 }
                 for failure in &osv.failures {
                     fail("OSV record", &failure.error);
@@ -921,7 +922,7 @@ fn advisories(
         match feeds.nvd(product, history) {
             Ok(found) => {
                 for advisory in &found.advisories {
-                    print(&advisory.to_json_line(kev));
+                    print_json(&advisory.to_json_line(kev));
                 }
                 if let Some(e) = &found.stale {
                     stale(&format!("NVD product {product}"), e);
@@ -945,7 +946,7 @@ fn inventory(inventory: &Inventory) -> anyhow::Result<()> {
     for component in &inventory.components {
         // A path that is not UTF-8 (possible on network or FAT volumes) cannot be JSON.
         match serde_json::to_string(component) {
-            Ok(line) => print(&line),
+            Ok(line) => print_json(&line),
             Err(e) => {
                 failures += 1;
                 warn(&format!(

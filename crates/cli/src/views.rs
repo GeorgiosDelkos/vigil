@@ -26,6 +26,7 @@ use vigil_core::items;
 
 use crate::style::Paint;
 use crate::style::Styled;
+use crate::style::one;
 
 /// The width `show` wraps prose to.
 const WIDTH: usize = 88;
@@ -75,9 +76,9 @@ pub(crate) fn findings(s: &mut Styled, all: Vec<Latest>) {
                 .paint(Paint::Done, "fixed")
                 .add("    ")
                 .paint(Paint::Command, &fixed.key.to_string())
-                .add(&format!("  {}\n           ", fixed.title))
+                .add(&format!("  {}\n           ", one(&fixed.title)))
                 .paint(Paint::Dim, &format!("at {}:", fixed.fixed_at))
-                .add(&format!(" {}\n", fixed.summary));
+                .add(&format!(" {}\n", one(&fixed.summary)));
         }
     }
 }
@@ -87,12 +88,12 @@ fn gaps(s: &mut Styled, target: &Latest) {
     if let Some(failed) = target.unchecked.describe() {
         s.add("  ")
             .paint(Paint::Warning, "not fully checked:")
-            .add(&format!(" {failed}\n"));
+            .add(&format!(" {}\n", one(&failed)));
     }
     if let Some(problem) = &target.problem {
         s.add("  ")
             .paint(Paint::Warning, "could not read:")
-            .add(&format!(" {problem}\n"));
+            .add(&format!(" {}\n", one(problem)));
     }
 }
 
@@ -121,11 +122,11 @@ pub(crate) fn item(s: &mut Styled, item: &Listed) {
         severity(s, lead.severity);
         s.add(" ")
             .paint(Paint::Command, &lead.key.to_string())
-            .add(&format!("  {}", lead.title));
+            .add(&format!("  {}", one(&lead.title)));
         exploited(s, lead.known_exploited);
         s.add("\n           ")
             .paint(Paint::Dim, &format!("{fix}:"))
-            .add(&format!(" {}\n", lead.fix));
+            .add(&format!(" {}\n", one(&lead.fix)));
         if let Some(state) = &lead.fix_state {
             s.add("           ");
             fix_line(s, state);
@@ -138,19 +139,22 @@ pub(crate) fn item(s: &mut Styled, item: &Listed) {
         .expect("listed sets advisory_count whenever others is non-empty");
     let version = lead.version.as_deref().unwrap_or_default();
     severity(s, item.severity);
-    s.add(" ")
-        .paint(Paint::Heading, &item.name)
-        .add(&format!(" {version}, {}: {count}", lead.place));
+    s.add(" ").paint(Paint::Heading, &item.name).add(&format!(
+        " {}, {}: {}",
+        one(version),
+        one(&lead.place),
+        one(count)
+    ));
     exploited(s, item.known_exploited);
     s.add("\n           ")
         .paint(Paint::Dim, &format!("{fix}:"))
-        .add(&format!(" {}\n", lead.fix));
+        .add(&format!(" {}\n", one(&lead.fix)));
     for finding in item.findings() {
         s.add("           ");
         severity(s, finding.severity);
         s.add(" ")
             .paint(Paint::Command, &finding.key.to_string())
-            .add(&format!("  {}\n", finding.advisories.join(", ")));
+            .add(&format!("  {}\n", one(&finding.advisories.join(", "))));
         if let Some(state) = &finding.fix_state {
             s.add("                    ");
             fix_line(s, state);
@@ -227,7 +231,7 @@ pub(crate) fn status(s: &mut Styled, view: &PopoverView, plan: Option<&PlanView>
         .paint(Paint::Heading, &format!("{}:", view.target_count))
         .add("\n");
     for target in &view.targets {
-        s.add(&format!("  {}: {} open", target.label, target.open));
+        s.add(&format!("  {}: {} open", one(&target.label), target.open));
         if let Some(to_confirm) = &target.to_confirm {
             s.add(", ").paint(Paint::Command, to_confirm);
         }
@@ -242,7 +246,7 @@ pub(crate) fn status(s: &mut Styled, view: &PopoverView, plan: Option<&PlanView>
         if let Some(warning) = &target.warning {
             s.add("    ")
                 .paint(Paint::Warning, "not fully checked:")
-                .add(&format!(" {warning}\n"));
+                .add(&format!(" {}\n", one(warning)));
         }
     }
     if let Some(plan) = plan {
@@ -260,7 +264,10 @@ pub(crate) fn status(s: &mut Styled, view: &PopoverView, plan: Option<&PlanView>
                 .paint(Paint::Heading, "Plan ready:")
                 .add(&format!(
                     " {} (fix {}, dismiss {}, leave {}). ",
-                    plan.summary, plan.fix, plan.dismiss, plan.leave
+                    one(&plan.summary),
+                    plan.fix,
+                    plan.dismiss,
+                    plan.leave
                 ))
                 .paint(Paint::Command, "`vigil apply`")
                 .add(" shows it.\n");
@@ -285,18 +292,18 @@ pub(crate) fn plan(s: &mut Styled, plan: &Plan) {
             .paint(Paint::Heading, &format!("{heading} ({}):", items.len()))
             .add("\n");
         for item in items {
-            s.add(&format!("  {} on {} (", item.name, item.target))
+            s.add(&format!("  {} on {} (", one(&item.name), one(&item.target)))
                 .paint(Paint::of(item.severity), &item.severity.to_string());
             if item.known_exploited {
                 s.add(", ").paint(Paint::Exploited, "exploited");
             }
             s.add(") [")
                 .paint(Paint::Command, &item.key.to_string())
-                .add(&format!("]\n    {}\n", item.reason));
+                .add(&format!("]\n    {}\n", one(&item.reason)));
             if decision == Decision::Fix {
                 s.add("    ")
                     .paint(Paint::Dim, "fix:")
-                    .add(&format!(" {}\n", item.fix));
+                    .add(&format!(" {}\n", one(&item.fix)));
             }
         }
     }
@@ -313,7 +320,7 @@ pub(crate) fn apply(s: &mut Styled, plan: &Plan, apply: &ApplyPlan, skip: &BTree
             plan.reviewed, plan.agent
         ),
     )
-    .add(&format!(" {}\n", plan.summary));
+    .add(&format!(" {}\n", one(&plan.summary)));
     if !apply.dismissals().is_empty() {
         s.add("\n")
             .paint(
@@ -324,7 +331,7 @@ pub(crate) fn apply(s: &mut Styled, plan: &Plan, apply: &ApplyPlan, skip: &BTree
         for item in apply.dismissals() {
             s.add(&format!("  {} on {} [", item.name, item.target))
                 .paint(Paint::Command, &item.key.to_string())
-                .add(&format!("]: {}\n", item.reason));
+                .add(&format!("]: {}\n", one(&item.reason)));
         }
     }
     for batch in apply.batches() {
@@ -374,7 +381,7 @@ pub(crate) fn apply(s: &mut Styled, plan: &Plan, apply: &ApplyPlan, skip: &BTree
             };
             s.add(&format!("  {} on {} [", item.name, item.target))
                 .paint(Paint::Command, &item.key.to_string())
-                .add(&format!("]: {why}\n"));
+                .add(&format!("]: {}\n", one(why)));
         }
     }
 }
@@ -382,7 +389,7 @@ pub(crate) fn apply(s: &mut Styled, plan: &Plan, apply: &ApplyPlan, skip: &BTree
 /// A fix-all run's items, numbered, each with its fix, then the run's notes.
 fn numbered(s: &mut Styled, plan: &FixAllPlan) {
     for (n, item) in plan.items().iter().enumerate() {
-        s.add(&format!("{}. {} (", n + 1, item.name()))
+        s.add(&format!("{}. {} (", n + 1, one(item.name())))
             .paint(Paint::Command, &item.key().to_string())
             .add("): ");
         fix(s, item.fix());
@@ -404,7 +411,7 @@ pub(crate) fn fix(s: &mut Styled, fix: &Fix) {
     s.add(&fix.summary.split_whitespace().collect::<Vec<_>>().join(" "))
         .add("\n");
     for step in &fix.steps {
-        s.add(&format!("  - {step}\n"));
+        s.add(&format!("  - {}\n", one(step)));
     }
     for command in &fix.commands {
         s.add("  ")
@@ -447,10 +454,10 @@ pub(crate) fn show(s: &mut Styled, item: &Listed, reported: Option<&ReportedFix>
     severity_tag(s, item.severity);
     s.add(" ").paint(Paint::Heading, &item.name);
     if let Some(version) = &lead.version {
-        s.add(" ").add(version);
+        s.add(" ").add(&one(version));
     }
     if let Some(count) = &item.advisory_count {
-        s.add(", ").add(count);
+        s.add(", ").add(&one(count));
     }
     exploited(s, item.known_exploited);
     s.add("\n");
@@ -485,7 +492,7 @@ pub(crate) fn show(s: &mut Styled, item: &Listed, reported: Option<&ReportedFix>
         for open in item.findings() {
             s.add("\n");
             severity_tag(s, open.severity);
-            s.add(" ").add(&open.advisories.join(", "));
+            s.add(" ").add(&one(&open.advisories.join(", ")));
             exploited(s, open.known_exploited);
             s.add("\n");
             finding(s, open);
@@ -530,7 +537,7 @@ fn finding(s: &mut Styled, open: &Open) {
         };
         for (n, id) in open.advisories.iter().enumerate() {
             let label = if n == 0 { label } else { "" };
-            s.paint(Paint::Dim, &format!("{label:<12}")).add(id);
+            s.paint(Paint::Dim, &format!("{label:<12}")).add(&one(id));
             if let Some(url) = advisory_url(id) {
                 s.add("  ").paint(Paint::Command, &url);
             }
@@ -559,7 +566,7 @@ fn finding(s: &mut Styled, open: &Open) {
 /// A label and its value, the labels lined up.
 fn row(s: &mut Styled, label: &str, value: &str) {
     s.paint(Paint::Dim, &format!("{label:<12}"))
-        .add(value)
+        .add(&one(value))
         .add("\n");
 }
 
@@ -757,6 +764,25 @@ mod tests {
              \x20          critical 0000000000000001  CVE-1\n\
              \x20                   still found after a fix at 2026-11-05T11:00:00Z\n\
              \x20          low      0000000000000002  CVE-2\n"
+        );
+
+        // In full: the one fix, then each advisory with its own state; the lead's key runs it.
+        let full = plain(|s| show(s, &item, None));
+        for part in [
+            "CRITICAL ffmpeg 8.1.2, 2 advisories\nThis Mac · Homebrew formula ffmpeg\n",
+            "\nFix\n  Upgrade ffmpeg.\n  $ brew upgrade ffmpeg\n",
+            "\nCRITICAL CVE-1\n",
+            "Advisory    CVE-1  https://osv.dev/vulnerability/CVE-1\n",
+            "Fix status  still found after a fix at 2026-11-05T11:00:00Z\n",
+            "\nLOW CVE-2\n",
+            "Key         0000000000000002\n",
+            "Run it with vigil fix 0000000000000001\n",
+        ] {
+            assert!(full.contains(part), "{part:?} in:\n{full}");
+        }
+        assert!(
+            !full.contains("Its own fix"),
+            "the same fix shows once: {full}"
         );
     }
 

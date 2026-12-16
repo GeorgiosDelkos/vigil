@@ -57,7 +57,7 @@ fn inert(text: &str) {
     only_own_colour(text);
     for c in text.chars() {
         assert!(
-            c == '\n' || c == '\u{1b}' || !(c.is_control() || matches!(c, '\u{202a}'..='\u{202e}')),
+            matches!(c, '\n' | '\u{1b}') || vigil_core::plain(&c.to_string()) == c.to_string(),
             "{c:?} in {text:?}"
         );
     }
@@ -95,7 +95,7 @@ fn show_lays_out_an_item_in_full() {
     let out = sandbox.run(&["show", "0123456789abcdef"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        text(&out.stderr).contains("0123456789abcdef is not open: `vigil findings` lists"),
+        text(&out.stderr).contains("no open finding or issue has the key 0123456789abcdef"),
         "{}",
         text(&out.stderr)
     );
@@ -147,6 +147,13 @@ fn colour_only_for_a_terminal_and_never_with_no_color_or_json() {
     }
     let json = shown(&sandbox, &["--json", "show", &key], true, false);
     assert_eq!(only_own_colour(&text(&json.stdout)), 0);
+    // The fix's copy on stderr, for a person whose stdout goes elsewhere, is plain.
+    let fix = shown(&sandbox, &["fix", &key], true, false);
+    assert_eq!(fix.status.code(), Some(4), "{}", text(&fix.stderr));
+    assert!(only_own_colour(&text(&fix.stdout)) > 0);
+    let stderr = text(&fix.stderr);
+    assert!(stderr.contains("$ sudo systemctl stop redis"), "{stderr}");
+    assert_eq!(only_own_colour(&stderr), 0, "{stderr:?}");
 }
 
 /// Terminal escapes in every kind of text: a clipboard write (OSC 52), a hidden link (OSC 8),
@@ -195,6 +202,9 @@ fn text_with_escapes_on_disk_cannot_act_on_the_terminal() {
             // Refused, as stdin is no terminal, after showing the fix.
             vec!["fix", key.as_str()],
             vec!["dismiss", "0123456789abcdef", "--reason", ESCAPES],
+            vec!["--json", "findings"],
+            vec!["--json", "show", key.as_str()],
+            vec!["--json", "status"],
         ] {
             let out = shown(&sandbox, &args, colour, false);
             inert(&text(&out.stdout));
