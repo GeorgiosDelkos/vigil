@@ -4,7 +4,9 @@
 # One macOS job: a universal app (Apple Silicon and Intel in one binary, so one download and one
 # latest.json entry serve every Mac), signed with the owner's Developer ID and notarized by Tauri,
 # a .dmg notarized and stapled here, and the updater package (.app.tar.gz) with its minisign
-# signature and latest.json. tauri-action uploads them to a draft release; the last step
+# signature and latest.json; and the command-line tool on its own, a universal binary signed and
+# notarized, in a tar.gz with its SHA-256 and a Homebrew formula. tauri-action uploads the app's
+# files to a draft release, a later step adds the tool's; the last step
 # publishes it once every check passed, so the updater's endpoint
 # (releases/latest/download/latest.json) never points at a release that is half uploaded.
 #
@@ -47,7 +49,8 @@ jobs:
     environment: release
     permissions:
       contents: write # creates the draft release, uploads to it and publishes it
-    timeout-minutes: 120
+    # Three notarizations (the app, the .dmg and the command-line tool), each allowed an hour.
+    timeout-minutes: 240
     env:
       # The tag to release, or empty on a dry run.
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
@@ -118,6 +121,18 @@ jobs:
         working-directory: app/ui
         run: pnpm install --frozen-lockfile
 
+      # The command-line tool, built and joined before any secret is in an environment or on disk,
+      # so no dependency's build script or macro can read one. Signed after the app, below.
+      - name: Build the command-line tool for both architectures
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release -p vigil --target "${target}"
+          done
+          mkdir -p "${RUNNER_TEMP}/cli"
+          lipo -create -output "${RUNNER_TEMP}/cli/vigil" \
+            target/aarch64-apple-darwin/release/vigil target/x86_64-apple-darwin/release/vigil
+
       # Tauri reads APPLE_API_KEY as the key id and APPLE_API_KEY_PATH as the .p8 file. Written
       # after the dependency installs and removed after notarization, so the steps without a
       # use for it never find it on disk.
@@ -157,7 +172,7 @@ jobs:
           args: --target universal-apple-darwin --config tauri.release.conf.json -- --locked
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: ${{ env.RELEASE_TAG && format('Vigil {0}', env.RELEASE_TAG) || '' }}
-          releaseBody: Download the .dmg, open it and drag Vigil to Applications. An installed Vigil updates itself.
+          releaseBody: Download the .dmg, open it and drag Vigil to Applications. An installed Vigil updates itself. For the command-line tool alone, download vigil-<version>-macos-universal.tar.gz, or install it with Homebrew (see the README).
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true
@@ -251,9 +266,107 @@ jobs:
             gh release upload "${RELEASE_TAG}" "${dmg}" --repo "${GITHUB_REPOSITORY}" --clobber
           fi
 
-      - name: Remove the App Store Connect key file
+      # The command-line tool on its own, for people who want Vigil without the app: one universal
+      # binary, signed with the same Developer ID and the hardened runtime, notarized, in a
+      # tar.gz with its SHA-256. A bare binary cannot be stapled, so Gatekeeper checks its
+      # notarization online when a quarantined copy first runs. The certificate goes into a
+      # keychain of this step's own, which the cleanup step below deletes.
+      - name: Sign and notarize the command-line tool (fail-closed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "vigil") | .version')"
+          out="${RUNNER_TEMP}/cli"
+
+          keychain="${RUNNER_TEMP}/cli-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          (umask 077; printf '%s' "${APPLE_CERTIFICATE}" | base64 -d \
+            > "${RUNNER_TEMP}/cli-certificate.p12")
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 3600 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+          security import "${RUNNER_TEMP}/cli-certificate.p12" -k "${keychain}" \
+            -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
+          rm -f "${RUNNER_TEMP}/cli-certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "${keychain_password}" "${keychain}" > /dev/null
+          # codesign looks for the identity's chain in the search list, so add the keychain to it,
+          # ahead of the ones already there.
+          existing="$(security list-keychains -d user | tr -d '"' | xargs)"
+          # shellcheck disable=SC2086 # one keychain path per word
+          security list-keychains -d user -s "${keychain}" ${existing}
+          codesign --force --sign "${APPLE_SIGNING_IDENTITY}" --keychain "${keychain}" \
+            --options runtime --timestamp --identifier io.github.georgiosdelkos.vigil.cli \
+            "${out}/vigil"
+
+          codesign --verify --strict --verbose=2 "${out}/vigil"
+          codesign --display --verbose=2 "${out}/vigil" 2> cli-signature.txt
+          cat cli-signature.txt
+          grep -q '^Authority=Developer ID Application: ' cli-signature.txt \
+            || { echo "::error::vigil is not signed with a Developer ID Application certificate"; exit 1; }
+          grep -Fqx "TeamIdentifier=${APPLE_TEAM_ID}" cli-signature.txt \
+            || { echo "::error::vigil is not signed by team APPLE_TEAM_ID"; exit 1; }
+          grep -q '^CodeDirectory .*flags=.*runtime' cli-signature.txt \
+            || { echo "::error::vigil is not signed with the hardened runtime"; exit 1; }
+          for arch in x86_64 arm64; do
+            lipo "${out}/vigil" -verify_arch "${arch}" \
+              || { echo "::error::vigil lacks ${arch}"; exit 1; }
+          done
+          reported="$("${out}/vigil" --version)"
+          [ "${reported}" = "vigil ${version}" ] \
+            || { echo "::error::vigil --version says '${reported}', not 'vigil ${version}'"; exit 1; }
+
+          # notarytool takes a zip, not a bare binary.
+          ditto -c -k "${out}/vigil" "${out}/vigil-notarize.zip"
+          if ! xcrun notarytool submit "${out}/vigil-notarize.zip" \
+              --key "${APPLE_API_KEY_PATH}" --key-id "${APPLE_API_KEY}" \
+              --issuer "${APPLE_API_ISSUER}" \
+              --wait --timeout 1h --output-format json > cli-notary.json; then
+            cat cli-notary.json
+            echo "::error::notarytool could not notarize vigil"
+            exit 1
+          fi
+          cat cli-notary.json
+          status="$(jq -r '.status // ""' cli-notary.json)"
+          if [ "${status}" != "Accepted" ]; then
+            echo "::error::notarization of vigil ended '${status}', not 'Accepted'"
+            exit 1
+          fi
+
+          # The archive holds the binary at its top, as Homebrew and `tar -x` expect.
+          name="vigil-${version}-macos-universal.tar.gz"
+          cp LICENSE "${out}/LICENSE"
+          # COPYFILE_DISABLE: no ._ entries for extended attributes.
+          COPYFILE_DISABLE=1 tar -czf "${out}/${name}" -C "${out}" vigil LICENSE
+          (cd "${out}" && shasum -a 256 "${name}" > "${name}.sha256")
+          cat "${out}/${name}.sha256"
+
+          # The Homebrew formula for this version, attached to the release for Formula/vigil.rb
+          # (README, "Releasing").
+          sha="$(cut -d ' ' -f 1 "${out}/${name}.sha256")"
+          sed -e "s/@VERSION@/${version}/g" -e "s/@SHA256@/${sha}/g" \
+            packaging/vigil.rb.in > "${out}/vigil.rb"
+          cat "${out}/vigil.rb"
+          if [ -n "${RELEASE_TAG}" ]; then
+            gh release upload "${RELEASE_TAG}" "${out}/${name}" "${out}/${name}.sha256" \
+              "${out}/vigil.rb" --repo "${GITHUB_REPOSITORY}" --clobber
+          fi
+
+      - name: Remove the App Store Connect key file and the signing keychain
         if: always()
-        run: rm -rf "${RUNNER_TEMP}/private_keys"
+        run: |
+          rm -rf "${RUNNER_TEMP}/private_keys" "${RUNNER_TEMP}/cli-certificate.p12"
+          if [ -f "${RUNNER_TEMP}/cli-signing.keychain-db" ]; then
+            security delete-keychain "${RUNNER_TEMP}/cli-signing.keychain-db"
+          fi
 
       # The updater installs only a package whose signature verifies with the public key in
       # tauri.conf.json and names the version announced (requireSignedVersion). Prove both here

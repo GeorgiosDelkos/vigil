@@ -97,3 +97,14 @@ jobs:
         run: cargo build --locked --release
         env:
           CARGO_BUILD_WARNINGS: deny
+      # The command-line tool ships on its own (docs/cli-edition.md): nothing of the app may
+      # enter it.
+      - name: The command-line tool does not depend on Tauri
+        run: |
+          set -euo pipefail
+          # Into a file first: a failing cargo tree must fail the step, not leave grep nothing.
+          cargo tree --locked -p vigil -e normal,build --prefix none > cli-tree.txt
+          if grep -Ei '^(tauri|wry|tao|webkit)' cli-tree.txt; then
+            echo "::error::the vigil crate depends on the app's crates above"
+            exit 1
+          fi
