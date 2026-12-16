@@ -1,0 +1,426 @@
+//! The CLI changes nothing outside its data folder.
+//!
+//! Each test gives the CLI a home full of the user's files (projects with lockfiles, `~/.ssh`,
+//! shell startup files, documents), runs commands that fix nothing, and checks after each one
+//! that every file and folder outside the data folder is as it was: the same bytes, mode,
+//! modification time and link target, and nothing new. Fixes are the one place Vigil acts on
+//! the user's files, and only once confirmed: declining one must change nothing either.
+//!
+//! On top of that the same commands run under a macOS sandbox profile that kills the CLI, and
+//! everything it started, at its first write outside the data folder and its temporary folder,
+//! so even a write the snapshot cannot see (to an absolute path elsewhere) fails the test.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
+
+use common::text;
+use sandbox::Sandbox;
+
+mod common;
+#[expect(
+    dead_code,
+    reason = "the shared home has helpers only the sweep tests use"
+)]
+mod sandbox;
+
+/// A Mac with a project folder, a repository and two servers, one of them unreachable.
+const CONFIG: &str = "agent = \"claude\"\n\n[mac]\nproject_dirs = [\"~/code\"]\n\n\
+     [github]\nrepos = [\"o/r\"]\n\n\
+     [[servers]]\nname = \"web\"\nssh = \"web\"\n\n\
+     [[servers]]\nname = \"down\"\nssh = \"down\"\n";
+
+/// Folders of the home that are not the user's: the CLI's data and temporary folders, and the
+/// fake agent's notes, which the agent (not Vigil) writes.
+const NOT_THE_USERS: [&str; 3] = ["data", "tmp", "agent"];
+
+/// What the test knows about one entry of the home.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    mode: u32,
+    modified: (i64, i64),
+    /// A file's bytes, a link's target, or nothing for a folder.
+    content: Vec<u8>,
+}
+
+/// Every entry under `root` but the folders in [`NOT_THE_USERS`], by path relative to it.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
+    let mut entries = BTreeMap::new();
+    walk(root, root, &mut entries);
+    entries
+}
+
+fn walk(root: &Path, dir: &Path, entries: &mut BTreeMap<PathBuf, Entry>) {
+    for child in fs::read_dir(dir).expect("the home is readable") {
+        let path = child.expect("the home is readable").path();
+        let relative = path.strip_prefix(root).expect("under the root").to_owned();
+        if dir == root && NOT_THE_USERS.iter().any(|name| relative == Path::new(name)) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).expect("the entry is there");
+        let content = if meta.file_type().is_symlink() {
+            fs::read_link(&path)
+                .expect("a link has a target")
+                .into_os_string()
+                .into_encoded_bytes()
+        } else if meta.is_file() {
+            fs::read(&path).expect("the file is readable")
+        } else {
+            Vec::new()
+        };
+        entries.insert(
+            relative,
+            Entry {
+                mode: meta.mode(),
+                modified: (meta.mtime(), meta.mtime_nsec()),
+                content,
+            },
+        );
+        if meta.is_dir() {
+            walk(root, &path, entries);
+        }
+    }
+}
+
+/// What changed between two snapshots, one line per entry, or an empty string.
+fn changes(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>) -> String {
+    let mut lines = String::new();
+    for (path, entry) in before {
+        match after.get(path) {
+            None => lines.push_str(&format!("removed {}\n", path.display())),
+            Some(now) if now != entry => lines.push_str(&format!(
+                "changed {}: {:?} -> {:?}\n",
+                path.display(),
+                (entry.mode, entry.modified),
+                (now.mode, now.modified)
+            )),
+            Some(_) => {}
+        }
+    }
+    for path in after.keys().filter(|path| !before.contains_key(*path)) {
+        lines.push_str(&format!("added {}\n", path.display()));
+    }
+    lines
+}
+
+/// A sandbox home holding the user's files around the fakes.
+fn home() -> Sandbox {
+    let sandbox = Sandbox::new(CONFIG);
+    let root = sandbox.path();
+    let files = [
+        ("code/app/package.json", "{\"name\": \"app\"}\n"),
+        (
+            "code/app/package-lock.json",
+            "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/lodash\": \
+             {\"version\": \"4.17.20\"}}}\n",
+        ),
+        (
+            "code/tool/Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"time\"\nversion = \"0.1.0\"\n",
+        ),
+        ("code/tool/src/main.rs", "fn main() {}\n"),
+        ("code/tool/.git/HEAD", "ref: refs/heads/main\n"),
+        (".ssh/config", "Host web\n  HostName 192.0.2.1\n"),
+        (".ssh/id_ed25519", "not a real key\n"),
+        (".ssh/known_hosts", "192.0.2.1 ssh-ed25519 AAAA\n"),
+        (".zshrc", "export SECRET=1\n"),
+        (".gitconfig", "[user]\n  name = someone\n"),
+        (
+            ".config/gh/hosts.yml",
+            "github.com:\n  oauth_token: not-a-token\n",
+        ),
+        ("Documents/notes.txt", "my notes\n"),
+        ("Library/Preferences/com.example.plist", "<plist/>\n"),
+    ];
+    for (rel, body) in files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("a file has a folder")).expect("writable");
+        fs::write(&path, body).expect("writable");
+    }
+    symlink(
+        root.join("Documents/notes.txt"),
+        root.join("code/app/notes"),
+    )
+    .expect("writable");
+    fs::create_dir_all(root.join("tmp")).expect("writable");
+    sandbox
+}
+
+/// The CLI with the home, its own temporary folder, no input, the fake agent in `mode`, and
+/// `args`; under `sandbox-exec` with `profile` when given.
+fn run(sandbox: &Sandbox, mode: &str, args: &[&str], answer: Option<&str>) -> Output {
+    run_in(sandbox, mode, args, answer, None)
+}
+
+fn run_in(
+    sandbox: &Sandbox,
+    mode: &str,
+    args: &[&str],
+    answer: Option<&str>,
+    profile: Option<&str>,
+) -> Output {
+    let cli = sandbox.command(mode);
+    let mut command = match profile {
+        None => cli,
+        Some(profile) => {
+            let mut outer = Command::new("/usr/bin/sandbox-exec");
+            outer.arg("-p").arg(profile).arg(cli.get_program());
+            outer.args(cli.get_args());
+            for (key, value) in cli.get_envs() {
+                match value {
+                    Some(value) => outer.env(key, value),
+                    None => outer.env_remove(key),
+                };
+            }
+            outer
+        }
+    };
+    command
+        .args(args)
+        .env("TMPDIR", sandbox.path().join("tmp"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match answer {
+        None => {
+            command.stdin(Stdio::null());
+            command.output().expect("the CLI runs")
+        }
+        Some(answer) => {
+            use std::io::Write as _;
+            command.stdin(Stdio::piped());
+            let mut child = command.spawn().expect("the CLI runs");
+            child
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(answer.as_bytes())
+                .expect("the CLI reads its answer");
+            child.wait_with_output().expect("the CLI finishes")
+        }
+    }
+}
+
+/// The keys of the open issues in the newest report of the target folder `target`.
+fn issue_keys(sandbox: &Sandbox, target: &str) -> Vec<String> {
+    sandbox.newest_report(target)["issues"]
+        .as_array()
+        .expect("a report lists its issues")
+        .iter()
+        .map(|issue| {
+            issue["key"]
+                .as_str()
+                .expect("an issue has a key")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// One command to run: the fake agent's mode, the arguments, the answer on stdin, and whether
+/// it ends well.
+struct Step {
+    mode: &'static str,
+    args: Vec<String>,
+    answer: Option<&'static str>,
+    succeeds: bool,
+}
+
+/// Every command that fixes nothing, in an order where each has something to work on. `key`
+/// and `other` are open issues on server:web. The declined fixes end "not confirmed"; the
+/// advisories fail on the dead proxy and the full sweep on server:down, after doing the rest.
+fn steps(key: &str, other: &str) -> Vec<Step> {
+    let step = |mode, args: &[&str], answer, succeeds| Step {
+        mode,
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        answer,
+        succeeds,
+    };
+    vec![
+        step("ok", &["config"], None, true),
+        step("ok", &["inventory"], None, true),
+        step(
+            "ok",
+            &[
+                "advisories",
+                "--package",
+                "npm:lodash",
+                "--product",
+                "openssl",
+            ],
+            None,
+            false,
+        ),
+        step("server-issues", &["sweep"], None, false),
+        step("ok", &["findings"], None, true),
+        step("ok", &["findings", "--json"], None, true),
+        step("ok", &["report"], None, true),
+        step("ok", &["usage"], None, true),
+        step("ok", &["usage", "--json"], None, true),
+        step("review", &["review"], None, true),
+        step("review", &["review", "--json"], None, true),
+        step("ok", &["apply"], Some("n\n"), false),
+        step("ok", &["fix", key], Some("n\n"), false),
+        step("ok", &["fix", "all", "server:web"], Some("n\n"), false),
+        step("ok", &["dismiss", other, "--reason", "patched"], None, true),
+        step("ok", &["undismiss", other], None, true),
+        step("ok", &["fixed", other, "--note", "by hand"], None, true),
+        step("ok", &["sweep", "--target", "server:web"], None, true),
+    ]
+}
+
+#[test]
+fn no_command_but_a_confirmed_fix_changes_a_file_outside_the_data_folder() {
+    let sandbox = home();
+    let before = snapshot(sandbox.path());
+    assert!(
+        before.len() > 20,
+        "the home holds the user's files: {before:?}"
+    );
+
+    // A first sweep gives the later commands findings to work on.
+    let out = run(&sandbox, "server-issues", &["sweep"], None);
+    assert!(
+        changes(&before, &snapshot(sandbox.path())).is_empty(),
+        "{}",
+        text(&out.stderr)
+    );
+    let keys = issue_keys(&sandbox, "server-web");
+    assert_eq!(keys.len(), 2, "{}", text(&out.stderr));
+
+    for Step {
+        mode,
+        args,
+        answer,
+        succeeds,
+    } in steps(&keys[0], &keys[1])
+    {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(&sandbox, mode, &args, answer);
+        assert_eq!(
+            out.status.success(),
+            succeeds,
+            "`vigil {}` ended unexpectedly: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+        let changed = changes(&before, &snapshot(sandbox.path()));
+        assert!(
+            changed.is_empty(),
+            "`vigil {}` changed the user's files:\n{changed}stderr: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+        let left: Vec<_> = fs::read_dir(sandbox.path().join("tmp"))
+            .expect("the temporary folder is there")
+            .collect();
+        assert!(
+            left.is_empty(),
+            "`vigil {}` left temporary files: {left:?}",
+            args.join(" ")
+        );
+    }
+    // The commands did their work, in the data folder.
+    assert!(sandbox.path().join("data/report.html").is_file());
+    assert!(sandbox.path().join("data/state/dismissals.json").is_file());
+}
+
+#[test]
+fn init_writes_only_its_data_folder() {
+    let sandbox = home();
+    let before = snapshot(sandbox.path());
+    let fresh = sandbox.path().join("data/fresh");
+    let out = Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .arg("--data-dir")
+        .arg(&fresh)
+        .arg("init")
+        .env("HOME", sandbox.path())
+        .env("TMPDIR", sandbox.path().join("tmp"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("the CLI runs");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(fresh.join("config.toml").is_file());
+    assert_eq!(changes(&before, &snapshot(sandbox.path())), "");
+}
+
+#[test]
+fn a_link_in_the_data_folder_does_not_carry_a_write_out_of_it() {
+    let sandbox = home();
+    // server:down has no verdict, so the sweep fails; the others have their reports.
+    run(&sandbox, "server-issues", &["sweep"], None);
+    let target = sandbox.path().join("Documents/notes.txt");
+    let report = sandbox.path().join("data/report.html");
+    // An earlier report.html may be there; a link takes its place.
+    drop(fs::remove_file(&report));
+    symlink(&target, &report).expect("writable");
+    let before = snapshot(sandbox.path());
+
+    let out = run(&sandbox, "ok", &["report"], None);
+    assert_eq!(
+        fs::read_to_string(&target).expect("the notes are there"),
+        "my notes\n",
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(changes(&before, &snapshot(sandbox.path())), "");
+}
+
+/// A sandbox profile that allows everything but writes outside `allowed`, and kills the
+/// process at the first such write.
+fn profile(allowed: &[&Path]) -> String {
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    profile.push_str("(deny file-write* (with send-signal SIGKILL)\n");
+    profile.push_str("  (require-not (require-any\n");
+    for path in allowed {
+        let path = fs::canonicalize(path).expect("the folder is there");
+        profile.push_str(&format!("    (subpath {:?})\n", path.display().to_string()));
+    }
+    // The null device, the terminal and the tracing helper every process opens to write.
+    profile.push_str("    (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\")\n    (regex #\"^/dev/fd/\")\n");
+    profile.push_str(")))\n");
+    profile
+}
+
+#[test]
+fn macos_kills_any_write_outside_the_data_and_temporary_folders() {
+    let sandbox = home();
+    let data = sandbox.path().join("data");
+    let tmp = sandbox.path().join("tmp");
+    let agent = sandbox.path().join("agent");
+    // The fake agent keeps its notes in agent/; the real agent of a sweep writes only to its
+    // bundle, which is in the data folder.
+    let profile = profile(&[&data, &tmp, &agent]);
+
+    // The profile works: a write outside is killed.
+    let out = Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(&profile)
+        .args(["/usr/bin/touch"])
+        .arg(sandbox.path().join("Documents/touched"))
+        .output()
+        .expect("sandbox-exec runs");
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    assert!(!sandbox.path().join("Documents/touched").exists());
+
+    let out = run_in(&sandbox, "server-issues", &["sweep"], None, Some(&profile));
+    assert!(out.status.code().is_some(), "{}", text(&out.stderr));
+    let keys = issue_keys(&sandbox, "server-web");
+    for Step {
+        mode, args, answer, ..
+    } in steps(&keys[0], &keys[1])
+    {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_in(&sandbox, mode, &args, answer, Some(&profile));
+        assert!(
+            out.status.code().is_some(),
+            "`vigil {}` was killed for a write outside its folders: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+    }
+}

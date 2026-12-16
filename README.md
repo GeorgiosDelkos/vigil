@@ -465,7 +465,9 @@ checks and tests; `cargo deny` runs when dependencies change and daily. Before a
 goes ready, run `cargo mutants -j 2 --in-diff` over its changes and post the result on it; a
 pull request labelled `mutants` also runs it in CI once it is ready, when it changes Rust
 under `crates/`. Tests use a fake agent on `PATH` to exercise sweeps, retries
-and failures without a real one.
+and failures without a real one. `crates/cli/tests/cli_file_safety.rs` runs every command that
+fixes nothing in a home full of the user's files and fails if one changes anything outside the
+data folder; it runs them again under a macOS sandbox profile that kills any such write.
 See [`docs/spec.md`](docs/spec.md) for the full design.
 
 ### Releasing
