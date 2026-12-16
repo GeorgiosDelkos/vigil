@@ -568,11 +568,7 @@ fn advisory_links<'a>(ids: impl IntoIterator<Item = &'a String>) -> String {
 /// `RHSA-2024:1234`), and as plain text otherwise. The shape check means an id can never
 /// change where the link goes; it is escaped anyway.
 fn advisory_link(id: &str) -> String {
-    let url = if is_cve(id) {
-        format!("https://nvd.nist.gov/vuln/detail/{id}")
-    } else if is_osv_id(id) {
-        format!("https://osv.dev/vulnerability/{id}")
-    } else {
+    let Some(url) = advisory_url(id) else {
         return esc(id);
     };
     format!(
@@ -580,6 +576,20 @@ fn advisory_link(id: &str) -> String {
         esc(&url),
         esc(id)
     )
+}
+
+/// The page of advisory `id`: NVD's for a CVE id (`CVE-2024-3094`), OSV.dev's for another
+/// advisory id of a strict shape (`GHSA-xxxx-xxxx-xxxx`, `RUSTSEC-2024-0001`,
+/// `RHSA-2024:1234`), and none otherwise. The shape check means an id can never change where
+/// the link goes.
+pub fn advisory_url(id: &str) -> Option<String> {
+    if is_cve(id) {
+        Some(format!("https://nvd.nist.gov/vuln/detail/{id}"))
+    } else if is_osv_id(id) {
+        Some(format!("https://osv.dev/vulnerability/{id}"))
+    } else {
+        None
+    }
 }
 
 /// `CVE-`, a four-digit year, `-`, and 4 to 20 digits. 20 is arbitrary: CVE numbers in use
