@@ -476,3 +476,43 @@ fn macos_kills_any_write_outside_the_data_and_temporary_folders() {
         ended_as_expected(&step, &out);
     }
 }
+
+#[test]
+fn a_scheduled_sweep_writes_only_its_data_folder_and_install_only_its_launch_agent() {
+    let sandbox = home();
+    let agents = sandbox.path().join("Library/LaunchAgents");
+    fs::create_dir_all(&agents).expect("the home is writable");
+    let config = sandbox.path().join("data/config.toml");
+    let mut text_of = fs::read_to_string(&config).expect("the config is there");
+    text_of.push_str("\n[schedule]\nevery_hours = 6\n");
+    fs::write(&config, text_of).expect("the config is writable");
+    let before = snapshot(sandbox.path());
+
+    // Every target is due; one of them, server:down, cannot be reached.
+    let out = run(&sandbox, "server-issues", &["sweep", "--due"], None);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert_eq!(changes(&before, &snapshot(sandbox.path())), "");
+
+    let out = run(&sandbox, "ok", &["schedule", "install"], None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let installed = changes(&before, &snapshot(sandbox.path()));
+    let lines: Vec<&str> = installed.lines().collect();
+    assert_eq!(lines.len(), 2, "{installed}");
+    assert!(
+        lines[0].starts_with("changed Library/LaunchAgents: "),
+        "{installed}"
+    );
+    assert_eq!(
+        lines[1],
+        "added Library/LaunchAgents/io.github.georgiosdelkos.vigil.cli.sweep.plist"
+    );
+
+    let out = run(&sandbox, "ok", &["schedule", "uninstall"], None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let left = changes(&before, &snapshot(sandbox.path()));
+    assert_eq!(left.lines().count(), 1, "{left}");
+    assert!(
+        left.starts_with("changed Library/LaunchAgents: "),
+        "only its folder's time: {left}"
+    );
+}

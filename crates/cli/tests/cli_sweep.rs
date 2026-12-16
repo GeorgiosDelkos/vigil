@@ -1353,6 +1353,10 @@ fn web_keys(sandbox: &Sandbox) -> Vec<String> {
 fn fix_all_asks_once_runs_one_agent_and_records_each_item() {
     let sandbox = Sandbox::new(WEB);
     assert!(sandbox.sweep("server-issues").status.success());
+    assert!(
+        sandbox.called("osascript").is_empty(),
+        "only a scheduled sweep (`--due`) posts notifications"
+    );
     let keys = web_keys(&sandbox);
     assert_eq!(keys.len(), 2);
     let runs = sandbox.runs();
