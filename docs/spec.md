@@ -37,7 +37,7 @@ and the user can approve a fix the agent then performs.
 | UI | Tauri 2 + SolidJS/TS; one popover holding findings, details and settings; every value it shows is worked out in Rust, the UI only lays it out |
 | Storage | Files in `~/Library/Application Support/io.github.georgiosdelkos.vigil/` |
 | Review and plan | After a sweep, an agent reviews every open item on every target and writes a plan: fix, dismiss, or leave for the user, each with a reason; the user approves the plan with one click (decided 2026-12-14, see "Review"). The review runs restricted like a sweep; approving runs the fixes and dismissals; nothing runs unapproved |
-| CLI | Yes, thin CLI over the same core |
+| CLI | Yes, thin CLI over the same core. Since 2026-12-16 also an edition on its own, without the app, for people and for agents: released as its own binary, styled output and a full-screen view, `--json` everywhere, unattended fixes only by opt-in in `config.toml`, a launchd schedule, and tests that it changes nothing outside the data folder (see `docs/cli-edition.md`) |
 | Distribution | Personal build first; signed + notarized DMG later; launch at login |
 | v1 | All three targets |
 

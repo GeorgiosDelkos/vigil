@@ -285,10 +285,34 @@ Vigil appears in the menu bar, with no Dock icon. Open the popover, pick your ag
 Settings, add project folders, repositories and servers (this Mac is always swept), and press
 **Sweep**. The gear menu turns on launch at login, which also keeps a schedule running.
 
-### Install the command-line tool
+### Only the command-line tool
+
+Vigil also works without the menu-bar app: the `vigil` command does everything the app does,
+from a terminal or for a coding agent you point at it, with the same data folder and the same
+safety model. Each release from 0.8.0 on carries it as a universal binary, signed with the
+Developer ID and notarized, which needs neither Node.js nor the app.
+
+With Homebrew, which also updates it:
 
 ```sh
-cargo install --path crates/cli
+brew tap georgiosdelkos/vigil https://github.com/GeorgiosDelkos/vigil
+brew install vigil
+```
+
+Or by hand, checking the archive against its SHA-256 first:
+
+```sh
+v=0.8.0
+curl -LO https://github.com/GeorgiosDelkos/vigil/releases/download/v$v/vigil-$v-macos-universal.tar.gz
+curl -LO https://github.com/GeorgiosDelkos/vigil/releases/download/v$v/vigil-$v-macos-universal.tar.gz.sha256
+shasum -a 256 -c vigil-$v-macos-universal.tar.gz.sha256
+tar -xzf vigil-$v-macos-universal.tar.gz vigil
+sudo install -m 755 vigil /usr/local/bin/vigil
+```
+
+Or from a clone: `cargo install --path crates/cli`. Then:
+
+```sh
 vigil init      # creates the data folder and a default config.toml
 vigil config    # validates it and shows what a sweep would cover
 vigil sweep
@@ -478,11 +502,15 @@ and the app take it from there.
 2. Tag the merge commit with `v` plus that version and push the tag, as for 0.3.0:
    `git tag -a v0.3.0 -m "Vigil 0.3.0" && git push origin v0.3.0`.
 3. Approve the `release` environment's deployment in the Actions run.
+4. Commit the release's `vigil.rb` as `Formula/vigil.rb` on `main`, so `brew upgrade` offers the
+   new command-line tool.
 
 `release.yml` then checks that the tag is `v` plus that version, builds a universal app, signs
 it with the Developer ID, notarizes it and the `.dmg`, signs the updater package with the updater
 key, verifies all of it, and publishes the GitHub Release with the `.dmg`, the updater package
-(`Vigil_<version>_universal.app.tar.gz`), its `.sig` and `latest.json`. Installed apps find the new version within 12 hours. Running the
+(`Vigil_<version>_universal.app.tar.gz`), its `.sig` and `latest.json`, and the command-line tool:
+`vigil-<version>-macos-universal.tar.gz`, signed and notarized the same way, with its `.sha256`
+and the Homebrew formula `vigil.rb`. Installed apps find the new version within 12 hours. Running the
 workflow by hand (workflow_dispatch) is a dry run: the same build, signing and checks, with no
 release.
 
