@@ -1096,7 +1096,7 @@ fn fix_all(
     if outcome != Outcome::Fixed {
         print_log(&log);
         if cancel.is_cancelled() {
-            return Err(cancelled("the fixes"));
+            return Err(cancelled("the fix run"));
         }
         anyhow::bail!("not every fix finished: {summary}");
     }
@@ -1478,6 +1478,21 @@ mod tests {
         }
         let version = format!("`schema_version`: `{}`", output::SCHEMA_VERSION);
         assert!(GUIDE.contains(&version), "{version} is not in the guide");
+    }
+
+    /// A fix that ends in an error once Ctrl-C was pressed was cancelled, whatever the error.
+    #[test]
+    fn a_fix_that_fails_after_ctrl_c_was_cancelled() {
+        let key: FindingKey = "0000000000000001".parse().expect("a key");
+        let changed = || FixError::Changed { key };
+        let cancel = Cancel::new();
+        assert_eq!(Kind::of(&fix_error(changed(), &cancel)), Kind::Error);
+        assert_eq!(
+            Kind::of(&fix_error(FixError::Sweep(SweepError::Cancelled), &cancel)),
+            Kind::Cancelled
+        );
+        cancel.cancel();
+        assert_eq!(Kind::of(&fix_error(changed(), &cancel)), Kind::Cancelled);
     }
 
     #[test]

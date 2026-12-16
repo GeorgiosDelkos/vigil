@@ -1488,7 +1488,13 @@ fn fix_all_holds_off_every_other_run_and_keeps_what_was_reported() {
             text(&refused.stderr)
         );
     }
-    assert!(!interrupt(cli).status.success());
+    let out = interrupt(cli);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains("error: the fix run was cancelled"),
+        "{stderr}"
+    );
     let records = sandbox.fixes();
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(
@@ -1832,6 +1838,39 @@ fn ctrl_c_stops_the_agent_and_what_it_started_and_cleans_up() {
         sweep_folders(&sandbox),
         [],
         "the cancelled sweep's folder is removed"
+    );
+}
+
+/// A second Ctrl-C exits at once: it does not wait for the first to finish cancelling, which
+/// takes seconds with an agent that ignores `SIGTERM`.
+#[test]
+fn a_second_ctrl_c_exits_at_once() {
+    let sandbox = Sandbox::new("agent = \"claude\"\n");
+    let cli = sandbox.start_until_agent_child("hang-stubborn", &["sweep"]);
+    let int = || {
+        let sent = Command::new("/bin/kill")
+            .args(["-INT", &cli.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success());
+    };
+    int();
+    // Time for the handler to take the first, so the two are not merged into one.
+    std::thread::sleep(Duration::from_millis(300));
+    int();
+    let out = cli.wait_with_output().expect("the CLI finishes");
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert_eq!(stderr.matches("stopping").count(), 1, "{stderr}");
+    assert!(
+        !stderr.contains("the sweep was cancelled"),
+        "it did not wait for the cancel: {stderr}"
+    );
+    let child = fs::read_to_string(sandbox.child_pid()).expect("the agent wrote its child");
+    drop(
+        Command::new("/bin/kill")
+            .args(["-KILL", child.trim()])
+            .status(),
     );
 }
 
@@ -2214,4 +2253,37 @@ fn apply_fixes_a_repository_item_as_its_own_pull_request() {
     };
     assert_eq!(record["key"], key.as_str());
     assert_eq!(record["pull_request"], "https://github.com/o/r/pull/7");
+    assert!(
+        text(&out.stderr).contains("sweep the fixed targets to confirm the fixes"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn apply_fails_when_a_fix_run_does_not_finish() {
+    let sandbox = Sandbox::new(REPO);
+    assert!(sandbox.sweep("issue").status.success());
+    assert!(
+        sandbox
+            .cli("review-fix-every", &["review"])
+            .status
+            .success()
+    );
+
+    let out = apply(&sandbox, "partial", &["--yes"], "");
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("1 fix run of 1 did not finish; sweep to see where things stand"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("sweep the fixed targets to confirm the fixes"),
+        "{stderr}"
+    );
+    let [record] = &sandbox.fixes()[..] else {
+        panic!("one fix recorded")
+    };
+    assert_eq!(record["outcome"], "partial");
 }
