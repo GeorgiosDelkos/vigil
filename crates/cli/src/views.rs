@@ -8,6 +8,7 @@ use vigil_core::ApplyPlan;
 use vigil_core::Batch;
 use vigil_core::Decision;
 use vigil_core::FindingKey;
+use vigil_core::FirstFix;
 use vigil_core::Fix;
 use vigil_core::FixAllPlan;
 use vigil_core::FixKind;
@@ -21,7 +22,6 @@ use vigil_core::PlanView;
 use vigil_core::PopoverView;
 use vigil_core::ReportedFix;
 use vigil_core::Severity;
-use vigil_core::FirstFix;
 use vigil_core::advisory_url;
 use vigil_core::first_fix;
 use vigil_core::items;
@@ -619,6 +619,41 @@ fn fix_part(s: &mut Styled, open: &Open) {
 /// (those that need you first), the targets, and the fixes reported and confirmed. `generated`
 /// is when, as the report writes times; `components` how many the sweeps checked.
 pub(crate) fn report(s: &mut Styled, view: &PopoverView, components: usize, generated: &str) {
+    report_head(s, view, components, generated);
+    exploited_callout(s, view);
+    if let Some(text) = nothing_open(view) {
+        s.add("\n").wrapped(&text, 0, WIDTH).add("\n");
+    }
+    let (need, lower): (Vec<&Listed>, Vec<&Listed>) =
+        view.items.iter().partition(|item| item.needs_you);
+    for (title, group) in [("Needs you", need), ("Lower", lower)] {
+        if group.is_empty() {
+            continue;
+        }
+        section(s, &format!("{title} ({})", group.len()));
+        for (n, item) in group.into_iter().enumerate() {
+            if n > 0 {
+                s.paint(Paint::Dim, &"·".repeat(WIDTH.min(40))).add("\n\n");
+            }
+            show(s, item, None);
+            s.add("\n");
+        }
+    }
+    targets(s, view);
+    fixes(s, view);
+    s.add("\n")
+        .paint(
+            Paint::Dim,
+            "Sources: OSV.dev (with the GitHub Advisory Database), NVD and the CISA KEV catalog,",
+        )
+        .add("\n")
+        .paint(Paint::Dim, "as of each target's sweep.");
+    s.add("\n");
+}
+
+/// The report's head: when it was made, the headline, what was checked, the key numbers, and
+/// what could not be checked.
+fn report_head(s: &mut Styled, view: &PopoverView, components: usize, generated: &str) {
     s.paint(Paint::Heading, "Vigil report")
         .add("  ")
         .paint(Paint::Dim, &format!("generated {generated}"))
@@ -667,26 +702,11 @@ pub(crate) fn report(s: &mut Styled, view: &PopoverView, components: usize, gene
             .wrapped(warning, 0, WIDTH)
             .add("\n");
     }
-    exploited_callout(s, view);
-    if let Some(text) = nothing_open(view) {
-        s.add("\n").wrapped(&text, 0, WIDTH).add("\n");
-    }
-    let (need, lower): (Vec<&Listed>, Vec<&Listed>) =
-        view.items.iter().partition(|item| item.needs_you);
-    for (title, group) in [("Needs you", need), ("Lower", lower)] {
-        if group.is_empty() {
-            continue;
-        }
-        section(s, &format!("{title} ({})", group.len()));
-        for (n, item) in group.into_iter().enumerate() {
-            if n > 0 {
-                s.paint(Paint::Dim, &"·".repeat(WIDTH.min(40))).add("\n\n");
-            }
-            show(s, item, None);
-            s.add("\n");
-        }
-    }
-    targets(s, view);
+}
+
+/// The fixes the agent reported, which the next sweep confirms, and those a sweep confirmed in
+/// the last 30 days.
+fn fixes(s: &mut Styled, view: &PopoverView) {
     if let Some(first) = view.reported.first() {
         // Every one's status is the same line, so it heads the list once.
         section(s, &first.status);
@@ -701,7 +721,14 @@ pub(crate) fn report(s: &mut Styled, view: &PopoverView, components: usize, gene
             s.add("  ")
                 .paint(Paint::Heading, &name)
                 .add(" ")
-                .paint(Paint::Dim, &format!("on {}, {}", reported.item.target, report_time(reported.fixed_at)))
+                .paint(
+                    Paint::Dim,
+                    &format!(
+                        "on {}, {}",
+                        reported.item.target,
+                        report_time(reported.fixed_at)
+                    ),
+                )
                 .add("\n    ")
                 .wrapped(&reported.summary, 4, WIDTH)
                 .add("\n");
@@ -713,7 +740,10 @@ pub(crate) fn report(s: &mut Styled, view: &PopoverView, components: usize, gene
             s.add("  ")
                 .paint(Paint::Done, &fixed.fixed.title)
                 .add(" ")
-                .paint(Paint::Dim, &format!("on {}, {}", fixed.target, report_time(fixed.fixed.fixed_at)))
+                .paint(
+                    Paint::Dim,
+                    &format!("on {}, {}", fixed.target, report_time(fixed.fixed.fixed_at)),
+                )
                 .add("\n    ")
                 .wrapped(&fixed.fixed.summary, 4, WIDTH)
                 .add("\n");
@@ -722,12 +752,6 @@ pub(crate) fn report(s: &mut Styled, view: &PopoverView, components: usize, gene
             }
         }
     }
-    s.add("\n").paint(
-        Paint::Dim,
-        "Sources: OSV.dev (with the GitHub Advisory Database), NVD and the CISA KEV catalog, as \
-         of each target's sweep.",
-    );
-    s.add("\n");
 }
 
 /// A section's heading, after a blank line, with a rule under it.
@@ -762,7 +786,10 @@ fn exploited_callout(s: &mut Styled, view: &PopoverView) {
             ));
         match first_fix(&item.lead) {
             Some(FirstFix::NotReleased(until)) => {
-                s.add(&format!(" No fix is released yet; until then: {}.", one(until)));
+                s.add(&format!(
+                    " No fix is released yet; until then: {}.",
+                    one(until)
+                ));
             }
             Some(FirstFix::Command(command)) => {
                 s.add(" Fix it first: ").paint(Paint::Command, command);
@@ -781,7 +808,15 @@ fn exploited_callout(s: &mut Styled, view: &PopoverView) {
 fn targets(s: &mut Styled, view: &PopoverView) {
     section(s, "Targets");
     let head = [
-        "Target", "Checked", "Open", "Critical", "High", "Medium", "Low", "Dismissed", "Swept",
+        "Target",
+        "Checked",
+        "Open",
+        "Critical",
+        "High",
+        "Medium",
+        "Low",
+        "Dismissed",
+        "Swept",
     ];
     let rows: Vec<[String; 9]> = view
         .targets

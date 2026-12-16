@@ -7,6 +7,7 @@
 //! component or advisory, as they find them.
 
 use std::io::IsTerminal as _;
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -82,6 +83,21 @@ impl Out {
         }
     }
 
+    /// Shows what `view` lays out as [`Self::view`] does, through the user's pager when stdout
+    /// is a terminal ([`page`]).
+    pub(crate) fn page(&self, view: impl FnOnce(&mut Styled)) {
+        if self.json {
+            return;
+        }
+        if !std::io::stdout().is_terminal() {
+            self.view(view);
+            return;
+        }
+        let mut styled = Styled::new(self.colour);
+        view(&mut styled);
+        page(&styled.into_string());
+    }
+
     /// Prints what `view` lays out, what a person is about to confirm, where they can read it:
     /// on stdout as [`Self::view`] does, and on stderr too, without colour, when stdout is not
     /// a terminal (a JSON document, or output sent to a file), so nobody confirms a fix they
@@ -146,6 +162,39 @@ fn document(fields: Map<String, Value>, error: Option<&(Kind, String)>) -> Value
 )]
 pub(crate) fn print(text: &str) {
     println!("{}", text.trim_end());
+}
+
+/// Shows `text` through the user's pager, as git does: `$PAGER`, or `less` when it is unset,
+/// run by `/bin/sh`. `LESS=FRX` unless `LESS` is set, so `less` keeps the colour and quits at
+/// once when the text fits on the screen; `LESSHISTFILE=-` unless set, so it writes no history
+/// file in the home folder. Prints `text` instead when the pager cannot start.
+fn page(text: &str) {
+    let pager = std::env::var("PAGER")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "less".to_owned());
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(&pager)
+        .stdin(std::process::Stdio::piped());
+    for (name, value) in [("LESS", "FRX"), ("LESSHISTFILE", "-")] {
+        if std::env::var_os(name).is_none() {
+            command.env(name, value);
+        }
+    }
+    let Ok(mut child) = command.spawn() else {
+        print(text);
+        return;
+    };
+    // Ctrl-C is the pager's while it runs: the CLI waits for it rather than leave it behind.
+    // Fails only when a handler is set already, which leaves Ctrl-C as that handler has it.
+    drop(ctrlc::set_handler(|| {}));
+    if let Some(mut stdin) = child.stdin.take() {
+        // A pager quit before the end closes the pipe: nothing more to show.
+        drop(writeln!(stdin, "{}", text.trim_end()));
+    }
+    drop(child.wait());
 }
 
 /// Prints the JSON `json` on stdout, as [`json_safe`] makes it.

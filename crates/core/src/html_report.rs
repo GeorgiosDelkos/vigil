@@ -100,9 +100,9 @@ fn head(view: &PopoverView, components: usize, now: Timestamp) -> String {
             plural(components, "component")
         ),
     };
-    let swept = view
-        .last_swept
-        .map_or(String::new(), |at| format!("<br>last sweep {}", report_time(at)));
+    let swept = view.last_swept.map_or(String::new(), |at| {
+        format!("<br>last sweep {}", report_time(at))
+    });
     format!(
         "<header class=\"rep-head\">{}<div><h1>{}</h1><p>{sub}</p></div>\
          <div class=\"stamp\">generated {}{swept}</div></header>\n",
@@ -214,9 +214,7 @@ pub fn nothing_open(view: &PopoverView) -> Option<String> {
     }
     let unswept = view.targets.iter().filter(|t| t.swept.is_none()).count();
     let text = match (view.last_swept, view.reported.is_empty(), unswept) {
-        (None, _, _) => {
-            "No target has a sweep with a verdict yet, so nothing is known.".to_owned()
-        }
+        (None, _, _) => "No target has a sweep with a verdict yet, so nothing is known.".to_owned(),
         (Some(_), true, 0) if view.warning.is_some() => {
             "Nothing is open in what was checked; see above for what was not.".to_owned()
         }

@@ -218,3 +218,101 @@ fn text_with_escapes_on_disk_cannot_act_on_the_terminal() {
         "replaced, not dropped: {stdout}"
     );
 }
+
+#[test]
+fn the_report_in_the_terminal_holds_what_the_page_holds() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let key = web_key(&sandbox);
+
+    let out = sandbox.run(&["report", "--terminal"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    for part in [
+        "Vigil report  generated ",
+        "\n\n1 finding needs you\n",
+        "1 need you · 0 exploited in the wild · 2 open in all · 0 fixed in 30 days · 0 dismissed\n",
+        "\nNeeds you (1)\n─────────────\n\nHIGH server/listening.txt\n",
+        "\nLower (1)\n",
+        "$ sudo systemctl stop redis\n",
+        &format!("Run it with vigil fix {key}\n"),
+        "\nTargets\n───────\n\n  Target ",
+        "Sources: OSV.dev",
+    ] {
+        assert!(stdout.contains(part), "{part:?} in:\n{stdout}");
+    }
+    assert!(
+        stdout.contains("  web ") && stdout.contains("  This Mac "),
+        "a row per target: {stdout}"
+    );
+    inert(&stdout);
+    assert!(
+        !sandbox.path().join("data/report.html").exists(),
+        "no page is written"
+    );
+
+    let out = sandbox.run(&["--json", "report", "--terminal"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["overview"]["needs_you"], 1, "{doc}");
+    assert!(doc["components"].is_u64(), "{doc}");
+
+    let both = sandbox.run(&["report", "--terminal", "--open"]);
+    assert_eq!(both.status.code(), Some(2), "{}", text(&both.stderr));
+}
+
+#[test]
+fn the_report_goes_through_the_pager_at_a_terminal_and_less_keeps_no_history() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let notes = sandbox.path().join("agent");
+    let paged = notes.join("paged");
+    let env = notes.join("pager-env");
+    let command = sandbox.command("ok");
+    // `script` gives the CLI a terminal for stdout; the pager keeps what it was given.
+    let mut script = std::process::Command::new("/usr/bin/script");
+    script
+        .args(["-q", "/dev/null"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .args(["report", "--terminal"])
+        .env(
+            "PAGER",
+            format!(
+                "/bin/cat > '{}'; /usr/bin/env > '{1}.new'; /bin/mv '{1}.new' '{1}'",
+                paged.display(),
+                env.display()
+            ),
+        )
+        .env_remove("LESS")
+        .env_remove("LESSHISTFILE")
+        // Open until the end: `script` ends the session once its input does.
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => script.env(name, value),
+            None => script.env_remove(name),
+        };
+    }
+    let mut child = script.spawn().expect("script runs");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !env.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(child.kill());
+    drop(child.wait());
+    let pager_env = std::fs::read_to_string(&env).expect("the pager ran");
+    for set in ["LESS=FRX", "LESSHISTFILE=-"] {
+        assert!(
+            pager_env.lines().any(|line| line == set),
+            "{set}: {pager_env}"
+        );
+    }
+    let shown = std::fs::read_to_string(&paged).unwrap();
+    assert!(shown.contains("Vigil report"), "{shown}");
+    assert!(
+        shown.contains('\u{1b}'),
+        "in colour, which less -R keeps: {shown:?}"
+    );
+}

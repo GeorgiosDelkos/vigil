@@ -4740,6 +4740,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "jiff 1.1.1",
  "proptest",
  "serde",
  "serde_json",
