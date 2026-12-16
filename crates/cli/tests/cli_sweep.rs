@@ -1336,7 +1336,8 @@ const WEB: &str = "agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n\n[[server
                    \"web\"\nssh = \"web\"\n\n[unattended]\nfixes = true\n";
 
 /// A Mac and a repository, whose fixes `--yes` may run unattended.
-const REPO: &str = "agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n\n[unattended]\nfixes = true\n";
+const REPO: &str =
+    "agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n\n[unattended]\nfixes = true\n";
 
 /// The keys of `server:web`'s issues in its newest report, in report order.
 fn web_keys(sandbox: &Sandbox) -> Vec<String> {

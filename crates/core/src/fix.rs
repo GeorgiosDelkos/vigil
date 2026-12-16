@@ -2291,6 +2291,46 @@ mod tests {
     }
 
     #[test]
+    fn yes_runs_nothing_where_unattended_fixes_are_not_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let keys = [FindingKey::new(&["a"]), FindingKey::new(&["b"])];
+        let report = save_report_of(&data_dir, "20261105T000000Z", "2026-11-05T00:00:00Z", &keys);
+        let mut steps = 0;
+        let mut count = |_| steps += 1;
+
+        let one = plan_of(keys[0], report.clone());
+        assert!(!one.unattended());
+        let err = run_fix(
+            &data_dir,
+            &one,
+            Confirmed::YesFlag,
+            &mut count,
+            &Cancel::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FixError::Unattended { .. }), "{err:?}");
+        assert!(err.nothing_ran());
+
+        let all = fix_all_of(&keys, &report);
+        let err = run_fix_all(
+            &data_dir,
+            &all,
+            Confirmed::YesFlag,
+            &mut count,
+            &Cancel::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FixError::Unattended { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("under [unattended] in config.toml"),
+            "{err}"
+        );
+        assert_eq!(steps, 0, "nothing started");
+        assert!(!data_dir.fixes_dir().exists(), "no fix folder");
+    }
+
+    #[test]
     fn a_fix_all_waits_for_no_one_and_refuses_while_another_run_holds_the_lock() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(tmp.path());

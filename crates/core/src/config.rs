@@ -1192,6 +1192,69 @@ mod tests {
     }
 
     #[test]
+    fn fixes_run_unattended_only_where_the_user_allows_it() {
+        assert_eq!(resolve("").unwrap().unattended, Unattended::Off);
+        assert_eq!(
+            resolve("[unattended]\nfixes = false").unwrap().unattended,
+            Unattended::Off
+        );
+        let all = resolve("[unattended]\nfixes = true").unwrap().unattended;
+        assert_eq!(all, Unattended::All);
+        assert!(all.allows("mac") && all.allows("server:web"));
+
+        let some = resolve(
+            r#"
+            github.repos = ["o/r"]
+            [[servers]]
+            name = "web"
+            ssh = "web"
+            [unattended]
+            fixes = true
+            targets = ["mac", "server:web", "github:o/r"]
+            "#,
+        )
+        .unwrap()
+        .unattended;
+        for target in ["mac", "server:web", "github:o/r"] {
+            assert!(some.allows(target), "{target}");
+        }
+        assert!(!some.allows("server:db"));
+        assert!(!some.allows("github:o/other"));
+        assert!(!Unattended::Off.allows("mac"));
+
+        let problems = resolve(
+            r#"
+            [[servers]]
+            name = "web"
+            ssh = "web"
+            [unattended]
+            fixes = true
+            targets = ["mac", "server:db", "github:o/r", "web"]
+            "#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [1, 2, 3].map(|index| {
+                let value = ["", "server:db", "github:o/r", "web"][index];
+                format!(
+                    "unattended.targets[{index}] = {value:?}: use \"mac\", \
+                     \"github:<owner>/<name>\" of a repository in github.repos, or \
+                     \"server:<name>\" of a server in [[servers]]"
+                )
+            })
+        );
+        assert_eq!(
+            resolve("[unattended]\ntargets = [\"mac\"]").unwrap_err(),
+            [ConfigProblem::UnattendedTargetsWithoutFixes]
+        );
+        assert!(
+            toml::from_str::<RawConfig>("[unattended]\nfix = true").is_err(),
+            "only known keys"
+        );
+    }
+
+    #[test]
     fn models_are_names_a_cli_takes_after_model() {
         let config = resolve(
             r#"
