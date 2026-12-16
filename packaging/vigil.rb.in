@@ -1,6 +1,6 @@
-# The Homebrew formula for Vigil's command-line tool. release.yml fills in @VERSION@ and @SHA256@
-# and attaches the result to the release; it is committed as Formula/vigil.rb, which makes this
-# repository a tap (README, "Releasing").
+# The Homebrew formula for Vigil's command-line tool. release.yml fills in the version and the
+# archive's SHA-256, and attaches the result to the release; it is committed as Formula/vigil.rb,
+# which makes this repository a tap (README, "Releasing").
 class Vigil < Formula
   desc "Find which new vulnerabilities affect your Mac, repositories and servers"
   homepage "https://github.com/GeorgiosDelkos/vigil"
