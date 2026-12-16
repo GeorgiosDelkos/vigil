@@ -429,10 +429,13 @@ to stderr. The exit code says how it ended:
 | 4 | `not_confirmed` | A fix or plan needs a person to confirm it; nothing ran |
 | 130 | `cancelled` | Stopped by Ctrl-C |
 
-Only a person at a terminal confirms a fix: with stdin not a terminal, `fix`, `fix all` and
-`apply` refuse at once (exit 4) instead of asking, so a program never hangs on the question and
-cannot answer it by piping `y`. An agent can sweep, review, read the findings and show you the
-fix; you run `vigil fix <key>` or `vigil apply` yourself.
+Only a person at a terminal answers the question before a fix: with stdin not a terminal,
+`fix`, `fix all` and `apply` refuse at once (exit 4) instead of asking, so a program never hangs
+on it, and piping `y` confirms nothing. What they would run is printed on stderr too whenever
+stdout is not a terminal, so nobody confirms a fix they cannot see. This keeps a fix from
+running by accident; it is no boundary against a program set on running one, which can make
+itself a terminal. An agent can sweep, review, read the findings and show you the fix; you run
+`vigil fix <key>` or `vigil apply` yourself.
 
 ## Advisory sources
 

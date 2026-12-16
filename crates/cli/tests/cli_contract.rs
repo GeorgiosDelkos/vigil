@@ -59,13 +59,20 @@ fn piped(sandbox: &Sandbox, mode: &str, args: &[&str], input: &str) -> Output {
     let mut stdin = child.stdin.take().expect("stdin is piped");
     stdin.write_all(input.as_bytes()).expect("the pipe is open");
     // Kept open: the CLI must not wait for more.
-    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child
+        .try_wait()
+        .expect("the CLI can be waited for")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            drop(child.kill());
+            panic!("the CLI waited for input");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let out = child.wait_with_output().expect("the CLI ends");
     drop(stdin);
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "the CLI waited"
-    );
     out
 }
 
@@ -273,4 +280,26 @@ fn help_lists_the_exit_codes() {
         "{stdout}"
     );
     assert!(stdout.contains("--json"), "{stdout}");
+}
+
+#[test]
+fn a_person_sees_the_fix_before_confirming_it_even_with_json() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let key = &web_keys(&sandbox)[0];
+    let mut command = sandbox.command("fix");
+    command.args(["--json", "fix", key]);
+    let out = sandbox.at_terminal(&command, "n\n");
+    assert_eq!(out.status.code(), Some(4));
+    let stderr = text(&out.stderr);
+    let shown = stderr
+        .find("$ sudo systemctl stop redis")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let asked = stderr.find("[y/N]").unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        shown < asked,
+        "the commands come before the question: {stderr}"
+    );
+    let doc = document(&out);
+    assert_eq!(doc["error"]["message"], "not confirmed; nothing was run");
 }
