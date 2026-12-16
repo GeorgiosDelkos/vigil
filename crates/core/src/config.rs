@@ -898,21 +898,32 @@ fn resolve_unattended(
         problems.push(ConfigProblem::UnattendedTargetsWithoutFixes);
         return Unattended::Off;
     }
-    let known = |target: &str| {
-        target == "mac"
-            || target
-                .strip_prefix("github:")
-                .is_some_and(|repo| repos.iter().any(|r| r.to_string() == repo))
-            || target
-                .strip_prefix("server:")
-                .is_some_and(|name| servers.iter().any(|s| s.name.to_string() == name))
+    // As the sweep spells the target, so `allows` matches its key: GitHub and the servers'
+    // unique names ignore case.
+    let known = |target: &str| -> Option<String> {
+        if target == "mac" {
+            return Some("mac".to_owned());
+        }
+        if let Some(repo) = target.strip_prefix("github:") {
+            return repos
+                .iter()
+                .find(|r| r.to_string().eq_ignore_ascii_case(repo))
+                .map(|r| format!("github:{r}"));
+        }
+        let name = target.strip_prefix("server:")?;
+        servers
+            .iter()
+            .find(|s| s.name.to_string().eq_ignore_ascii_case(name))
+            .map(|s| format!("server:{}", s.name))
     };
+    // An empty list allows no target: removing the last one in the app's settings leaves it so.
     let mut targets = BTreeSet::new();
     for (index, value) in listed.into_iter().enumerate() {
-        if known(&value) {
-            targets.insert(value);
-        } else {
-            problems.push(ConfigProblem::UnattendedTarget { index, value });
+        match known(&value) {
+            Some(target) => {
+                targets.insert(target);
+            }
+            None => problems.push(ConfigProblem::UnattendedTarget { index, value }),
         }
     }
     Unattended::Targets(targets)
@@ -1221,6 +1232,29 @@ mod tests {
         assert!(!some.allows("server:db"));
         assert!(!some.allows("github:o/other"));
         assert!(!Unattended::Off.allows("mac"));
+
+        // Spelled as the sweep spells the target, whatever the case in the list.
+        let cased = resolve(
+            r#"
+            github.repos = ["O/R"]
+            [[servers]]
+            name = "Web"
+            ssh = "web"
+            [unattended]
+            fixes = true
+            targets = ["github:o/r", "server:WEB"]
+            "#,
+        )
+        .unwrap()
+        .unattended;
+        assert!(cased.allows("github:O/R") && cased.allows("server:Web"));
+        assert!(!cased.allows("mac"));
+
+        let none = resolve("[unattended]\nfixes = true\ntargets = []")
+            .unwrap()
+            .unattended;
+        assert_eq!(none, Unattended::Targets(BTreeSet::new()));
+        assert!(!none.allows("mac"), "an empty list allows nothing");
 
         let problems = resolve(
             r#"

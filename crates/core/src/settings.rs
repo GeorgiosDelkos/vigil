@@ -225,6 +225,7 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
             let repo = repo.trim();
             let repos = array(table(doc, "github")?, "github.repos")?;
             repos.retain(|v| v.as_str().is_none_or(|e| !e.eq_ignore_ascii_case(repo)));
+            forget_unattended(doc, &format!("github:{repo}"));
         }
         Setting::AddServer { ssh } => {
             let mut server = Table::new();
@@ -242,6 +243,7 @@ fn apply(doc: &mut DocumentMut, setting: &Setting, home: &Path) -> Result<(), No
             if servers.is_empty() {
                 doc.remove("servers");
             }
+            forget_unattended(doc, &format!("server:{name}"));
         }
         // A blank model is unset like `None`, which leaves the agent its own default.
         Setting::Model { agent, model } => {
@@ -415,6 +417,19 @@ fn array<'a>(table: &'a mut Table, key: &'static str) -> Result<&'a mut Array, N
         .or_insert_with(|| value(Array::new()))
         .as_array_mut()
         .ok_or_else(|| (key.to_owned(), Shape::Array))
+}
+
+/// Drops `target` from `[unattended] targets`, ignoring case as the config does, so removing a
+/// target leaves no entry the config would refuse. The list may end up empty, which allows no
+/// target: never removed, as no list allows every target.
+fn forget_unattended(doc: &mut DocumentMut, target: &str) {
+    if let Some(targets) = doc
+        .get_mut("unattended")
+        .and_then(|u| u.get_mut("targets"))
+        .and_then(Item::as_array_mut)
+    {
+        targets.retain(|v| v.as_str().is_none_or(|e| !e.eq_ignore_ascii_case(target)));
+    }
 }
 
 /// Appends `entry` unless an entry is `same` as it.
@@ -940,6 +955,46 @@ mod tests {
         .unwrap();
         let repos: Vec<String> = config.repos.iter().map(ToString::to_string).collect();
         assert_eq!(repos, ["o/s"]);
+    }
+
+    #[test]
+    fn removing_a_target_drops_it_from_the_unattended_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        save(&data_dir, repo_added("o/r")).unwrap();
+        save(
+            &data_dir,
+            Setting::AddServer {
+                ssh: "web".to_owned(),
+            },
+        )
+        .unwrap();
+        let mut text = fs::read_to_string(data_dir.config_file()).unwrap();
+        text.push_str(
+            "\n[unattended]\nfixes = true\ntargets = [\"mac\", \"github:O/R\", \"server:web\"]\n",
+        );
+        fs::write(data_dir.config_file(), text).unwrap();
+
+        let config = save(
+            &data_dir,
+            Setting::RemoveRepo {
+                repo: "o/r".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(config.repos.len(), 0);
+        assert!(config.unattended.allows("mac") && config.unattended.allows("server:web"));
+        let config = save(
+            &data_dir,
+            Setting::RemoveServer {
+                name: "WEB".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(config.servers.len(), 0);
+        assert!(config.unattended.allows("mac"));
+        let text = fs::read_to_string(data_dir.config_file()).unwrap();
+        assert!(text.contains("targets = [\"mac\"]"), "{text}");
     }
 
     #[test]

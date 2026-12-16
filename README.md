@@ -446,7 +446,9 @@ fixes = true                     # --yes may run fixes with nobody to confirm th
 targets = ["mac", "server:web"]  # optional: only on these targets; every target otherwise
 ```
 
-`apply --yes` runs nothing when any target in the plan is not allowed.
+`apply --yes` runs nothing, and dismisses nothing, when any fix in the plan is on a target that
+is not allowed. An empty `targets` list allows none; removing a repository or server in the
+app's settings drops it from the list too.
 
 ## Advisory sources
 

@@ -2323,7 +2323,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FixError::Unattended { .. }), "{err:?}");
         assert!(
-            err.to_string().contains("under [unattended] in config.toml"),
+            err.to_string()
+                .contains("under [unattended] in config.toml"),
             "{err}"
         );
         assert_eq!(steps, 0, "nothing started");
