@@ -316,3 +316,91 @@ fn the_report_goes_through_the_pager_at_a_terminal_and_less_keeps_no_history() {
         "in colour, which less -R keeps: {shown:?}"
     );
 }
+
+/// `report --terminal` under `script`, so stdout is a terminal, with `PAGER` as `pager` (unset
+/// when `None`) and `LESS` and `LESSHISTFILE` unset; `keys` are typed a second in. Returns
+/// what the terminal showed and the exit code, the CLI's own as `script` passes it on.
+fn paged(sandbox: &Sandbox, pager: Option<&str>, keys: &str) -> (String, Option<i32>) {
+    use std::io::Write as _;
+
+    let command = sandbox.command("ok");
+    let mut script = std::process::Command::new("/usr/bin/script");
+    script
+        .args(["-q", "/dev/null"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .args(["report", "--terminal"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => script.env(name, value),
+            None => script.env_remove(name),
+        };
+    }
+    script
+        .env_remove("LESS")
+        .env_remove("LESSHISTFILE")
+        .env_remove("LESSSECURE")
+        .env("TERM", "xterm-256color");
+    match pager {
+        Some(pager) => script.env("PAGER", pager),
+        None => script.env_remove("PAGER"),
+    };
+    let mut child = script.spawn().expect("script runs");
+    let mut stdin = child.stdin.take().expect("piped");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    drop(stdin.write_all(keys.as_bytes()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let code = loop {
+        if let Some(status) = child.try_wait().expect("script can be waited for") {
+            break status.code();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pager did not end with {keys:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(stdin);
+    let mut shown = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().expect("piped"), &mut shown)
+        .expect("what the terminal showed is text");
+    (shown, code)
+}
+
+#[test]
+fn less_leaves_the_home_as_it_was_and_a_pager_that_fails_loses_no_report() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let before: Vec<_> = std::fs::read_dir(sandbox.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+
+    // The real less, quit with q.
+    let (shown, code) = paged(&sandbox, None, "q");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Vigil report"), "{shown}");
+    let after: Vec<_> = std::fs::read_dir(sandbox.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(after, before, "no .lesshst or anything else in the home");
+
+    // A pager that is not there: the shell says so, and the report shows anyway.
+    let (shown, code) = paged(&sandbox, Some("/nonexistent/pager"), "");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Vigil report"), "{shown}");
+    assert!(
+        shown.contains("Sources: OSV.dev"),
+        "the whole report: {shown}"
+    );
+
+    // A pager that quits after its first line: the rest is dropped, and nothing hangs.
+    let (shown, code) = paged(&sandbox, Some("/usr/bin/head -n 1"), "");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Vigil report"), "{shown}");
+    assert!(!shown.contains("Sources: OSV.dev"), "{shown}");
+}

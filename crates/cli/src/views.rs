@@ -1136,4 +1136,71 @@ mod tests {
             "still found after a fix at 2026-11-05T11:00:00Z"
         );
     }
+
+    #[test]
+    fn the_report_says_what_attackers_use_and_what_waits_for_a_sweep() {
+        let at = "2026-11-05T11:00:00Z".parse().unwrap();
+        let open = |key: &str, exploited, commands: Vec<String>| Open {
+            key: key.parse().unwrap(),
+            severity: Severity::Critical,
+            title: "CVE-2024-3094 in xz 5.6.0".to_owned(),
+            name: "xz".to_owned(),
+            version: Some("5.6.0".to_owned()),
+            component: None,
+            advisories: vec!["CVE-2024-3094".to_owned()],
+            place: "Homebrew formula xz".to_owned(),
+            known_exploited: exploited,
+            confidence: None,
+            evidence: String::new(),
+            explanation: "A backdoor.".to_owned(),
+            fix: "Upgrade xz.".to_owned(),
+            steps: Vec::new(),
+            commands,
+            fix_kind: FixKind::Run,
+            first_seen: Some(at),
+            new: true,
+            fix_state: None,
+        };
+        let listed = |lead: Open| Listed {
+            id: lead.key.to_string(),
+            target: "This Mac".to_owned(),
+            target_key: "mac".to_owned(),
+            name: "xz".to_owned(),
+            severity: lead.severity,
+            known_exploited: lead.known_exploited,
+            lead,
+            others: Vec::new(),
+            needs_you: true,
+            first_seen: Some(at),
+            new: true,
+            advisory_count: None,
+            fix_scope: None,
+            pending_fix: None,
+        };
+        let mut view = vigil_core::popover_view(Vec::new());
+        view.items = vec![listed(open(
+            "0000000000000001",
+            true,
+            vec!["brew upgrade xz".to_owned()],
+        ))];
+        view.reported = vec![ReportedFix {
+            item: listed(open("0000000000000002", false, Vec::new())),
+            status: "Fixed · the next sweep confirms it".to_owned(),
+            summary: "upgraded\nzlib".to_owned(),
+            fixed_at: at,
+        }];
+        let text = plain(|s| report(s, &view, 7, "5 Nov 2026, 12:00 UTC"));
+        for part in [
+            "Vigil report  generated 5 Nov 2026, 12:00 UTC\n",
+            "\nExploited xz 5.6.0 on This Mac is affected by CVE-2024-3094, which attackers are \
+             using now. Fix it first: brew upgrade xz\n",
+            "\nNeeds you (1)\n",
+            "A backdoor. CISA lists it in its Known Exploited Vulnerabilities catalog.\n",
+            "\nFixed · the next sweep confirms it\n──────────────────────────────────\n\n  \
+             xz 5.6.0 on This Mac, 5 Nov 2026, 11:00 UTC\n    upgraded\n    zlib\n",
+        ] {
+            assert!(text.contains(part), "{part:?} in:\n{text}");
+        }
+        assert!(!text.contains("Nothing is open"), "{text}");
+    }
 }

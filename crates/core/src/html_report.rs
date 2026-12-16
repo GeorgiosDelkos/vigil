@@ -664,9 +664,8 @@ fn esc(text: &str) -> String {
     out
 }
 
-/// A time as the page shows it: "9 Nov 2026, 13:48 UTC". UTC, because the core does not read
+/// `at` as the report writes it: "9 Nov 2026, 13:48 UTC". UTC, because the core does not read
 /// the system's time zone (jiff's `tz-system` feature is off).
-/// `at` as the report writes it: "1 Nov 2026, 00:00 UTC".
 pub fn report_time(at: Timestamp) -> String {
     at.strftime("%-d %b %Y, %H:%M UTC").to_string()
 }
@@ -1529,6 +1528,31 @@ mod tests {
         assert!(
             !tmp.path().join("data/.report.html.partial").exists(),
             "renamed into place"
+        );
+    }
+
+    #[test]
+    fn the_first_fix_is_a_command_a_summary_or_what_to_do_until_a_release() {
+        let mut lead = open(1, Severity::High, true);
+        lead.fix = "Upgrade n.".to_owned();
+        lead.fix_kind = FixKind::Run;
+        lead.commands = vec!["brew upgrade n".to_owned()];
+        assert_eq!(first_fix(&lead), Some(FirstFix::Command("brew upgrade n")));
+        lead.commands.clear();
+        assert_eq!(first_fix(&lead), Some(FirstFix::Summary("Upgrade n.")));
+        lead.fix_kind = FixKind::NoRelease;
+        assert_eq!(first_fix(&lead), Some(FirstFix::NotReleased("Upgrade n.")));
+        lead.fix_kind = FixKind::Manual;
+        lead.fix.clear();
+        assert_eq!(first_fix(&lead), None);
+    }
+
+    #[test]
+    fn nothing_open_says_why() {
+        let view = popover_view(Vec::new());
+        assert_eq!(
+            nothing_open(&view).as_deref(),
+            Some("No target has a sweep with a verdict yet, so nothing is known.")
         );
     }
 }
