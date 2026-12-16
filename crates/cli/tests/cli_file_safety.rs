@@ -8,12 +8,18 @@
 //!
 //! On top of that the same commands run under a macOS sandbox profile that kills the CLI, and
 //! everything it started, at its first write outside the data folder and its temporary folder,
-//! so even a write the snapshot cannot see (to an absolute path elsewhere) fails the test.
+//! so even a write the snapshot cannot see (to an absolute path elsewhere, an extended
+//! attribute, a time stamp set back) fails the test.
+//!
+//! What neither check sees: writes macOS daemons make on the CLI's behalf (preferences, the
+//! Keychain, Launch Services for `report --open`), and what the real `gh`, `ssh` and agents do,
+//! since fakes stand in for them. The fake agent's notes folder, `agent/`, is allowed too.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -40,18 +46,48 @@ const CONFIG: &str = "agent = \"claude\"\n\n[mac]\nproject_dirs = [\"~/code\"]\n
 /// fake agent's notes, which the agent (not Vigil) writes.
 const NOT_THE_USERS: [&str; 3] = ["data", "tmp", "agent"];
 
-/// What the test knows about one entry of the home.
+/// What the test knows about one entry of the home. Reading changes none of it; the change
+/// time moves with any change to the entry's content or metadata, extended attributes included.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     mode: u32,
+    owner: (u32, u32),
+    inode: u64,
     modified: (i64, i64),
+    changed: (i64, i64),
     /// A file's bytes, a link's target, or nothing for a folder.
     content: Vec<u8>,
 }
 
-/// Every entry under `root` but the folders in [`NOT_THE_USERS`], by path relative to it.
+impl Entry {
+    fn of(path: &Path) -> Self {
+        let meta = fs::symlink_metadata(path).expect("the entry is there");
+        let content = if meta.file_type().is_symlink() {
+            fs::read_link(path)
+                .expect("a link has a target")
+                .into_os_string()
+                .into_encoded_bytes()
+        } else if meta.is_file() {
+            fs::read(path).expect("the file is readable")
+        } else {
+            Vec::new()
+        };
+        Self {
+            mode: meta.mode(),
+            owner: (meta.uid(), meta.gid()),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            content,
+        }
+    }
+}
+
+/// The home itself and every entry under it but the folders in [`NOT_THE_USERS`], by path
+/// relative to it.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
     let mut entries = BTreeMap::new();
+    entries.insert(PathBuf::new(), Entry::of(root));
     walk(root, root, &mut entries);
     entries
 }
@@ -63,26 +99,11 @@ fn walk(root: &Path, dir: &Path, entries: &mut BTreeMap<PathBuf, Entry>) {
         if dir == root && NOT_THE_USERS.iter().any(|name| relative == Path::new(name)) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).expect("the entry is there");
-        let content = if meta.file_type().is_symlink() {
-            fs::read_link(&path)
-                .expect("a link has a target")
-                .into_os_string()
-                .into_encoded_bytes()
-        } else if meta.is_file() {
-            fs::read(&path).expect("the file is readable")
-        } else {
-            Vec::new()
-        };
-        entries.insert(
-            relative,
-            Entry {
-                mode: meta.mode(),
-                modified: (meta.mtime(), meta.mtime_nsec()),
-                content,
-            },
-        );
-        if meta.is_dir() {
+        let is_dir = fs::symlink_metadata(&path)
+            .expect("the entry is there")
+            .is_dir();
+        entries.insert(relative, Entry::of(&path));
+        if is_dir {
             walk(root, &path, entries);
         }
     }
@@ -97,8 +118,14 @@ fn changes(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>) 
             Some(now) if now != entry => lines.push_str(&format!(
                 "changed {}: {:?} -> {:?}\n",
                 path.display(),
-                (entry.mode, entry.modified),
-                (now.mode, now.modified)
+                (
+                    entry.mode,
+                    entry.owner,
+                    entry.inode,
+                    entry.modified,
+                    entry.changed
+                ),
+                (now.mode, now.owner, now.inode, now.modified, now.changed)
             )),
             Some(_) => {}
         }
@@ -148,6 +175,23 @@ fn home() -> Sandbox {
         root.join("code/app/notes"),
     )
     .expect("writable");
+    // The user's TCC database, which the keyboard check reads with sqlite3. In its default
+    // journal mode a read-only open writes nothing beside it. (macOS keeps the real one in WAL
+    // mode, where every reader marks the shared-memory file tccd keeps open; that is how SQLite
+    // reads one, and a read that skipped it could miss a grant not yet checkpointed.)
+    let tcc = root.join("Library/Application Support/com.apple.TCC");
+    fs::create_dir_all(&tcc).expect("writable");
+    let out = Command::new("/usr/bin/sqlite3")
+        .arg(tcc.join("TCC.db"))
+        .arg(
+            "create table access (service text, client text, client_type integer, \
+             auth_value integer, csreq blob); \
+             insert into access values ('kTCCServiceListenEvent', '/Applications/Tapper.app', \
+             1, 2, null);",
+        )
+        .output()
+        .expect("sqlite3 runs");
+    assert!(out.status.success(), "{}", text(&out.stderr));
     fs::create_dir_all(root.join("tmp")).expect("writable");
     sandbox
 }
@@ -221,28 +265,31 @@ fn issue_keys(sandbox: &Sandbox, target: &str) -> Vec<String> {
         .collect()
 }
 
-/// One command to run: the fake agent's mode, the arguments, the answer on stdin, and whether
-/// it ends well.
+/// One command to run: the fake agent's mode, the arguments, the answer on stdin, and what its
+/// error says when it does not end well, so it cannot fail early for another reason and pass
+/// the test by doing nothing.
 struct Step {
     mode: &'static str,
     args: Vec<String>,
     answer: Option<&'static str>,
-    succeeds: bool,
+    /// Empty when the command succeeds.
+    error: &'static str,
 }
 
 /// Every command that fixes nothing, in an order where each has something to work on. `key`
 /// and `other` are open issues on server:web. The declined fixes end "not confirmed"; the
 /// advisories fail on the dead proxy and the full sweep on server:down, after doing the rest.
 fn steps(key: &str, other: &str) -> Vec<Step> {
-    let step = |mode, args: &[&str], answer, succeeds| Step {
+    let step = |mode, args: &[&str], answer, error| Step {
         mode,
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         answer,
-        succeeds,
+        error,
     };
+    let declined = "not confirmed; nothing was run";
     vec![
-        step("ok", &["config"], None, true),
-        step("ok", &["inventory"], None, true),
+        step("ok", &["config"], None, ""),
+        step("ok", &["inventory"], None, ""),
         step(
             "ok",
             &[
@@ -253,23 +300,23 @@ fn steps(key: &str, other: &str) -> Vec<Step> {
                 "openssl",
             ],
             None,
-            false,
+            "feed request(s) failed",
         ),
-        step("server-issues", &["sweep"], None, false),
-        step("ok", &["findings"], None, true),
-        step("ok", &["findings", "--json"], None, true),
-        step("ok", &["report"], None, true),
-        step("ok", &["usage"], None, true),
-        step("ok", &["usage", "--json"], None, true),
-        step("review", &["review"], None, true),
-        step("review", &["review", "--json"], None, true),
-        step("ok", &["apply"], Some("n\n"), false),
-        step("ok", &["fix", key], Some("n\n"), false),
-        step("ok", &["fix", "all", "server:web"], Some("n\n"), false),
-        step("ok", &["dismiss", other, "--reason", "patched"], None, true),
-        step("ok", &["undismiss", other], None, true),
-        step("ok", &["fixed", other, "--note", "by hand"], None, true),
-        step("ok", &["sweep", "--target", "server:web"], None, true),
+        step("server-issues", &["sweep"], None, "server:down"),
+        step("ok", &["findings"], None, ""),
+        step("ok", &["findings", "--json"], None, ""),
+        step("ok", &["report"], None, ""),
+        step("ok", &["usage"], None, ""),
+        step("ok", &["usage", "--json"], None, ""),
+        step("review", &["review"], None, ""),
+        step("review", &["review", "--json"], None, ""),
+        step("ok", &["apply"], Some("n\n"), declined),
+        step("ok", &["fix", key], Some("n\n"), declined),
+        step("ok", &["fix", "all", "server:web"], Some("n\n"), declined),
+        step("ok", &["dismiss", other, "--reason", "patched"], None, ""),
+        step("ok", &["undismiss", other], None, ""),
+        step("ok", &["fixed", other, "--note", "by hand"], None, ""),
+        step("ok", &["sweep", "--target", "server:web"], None, ""),
     ]
 }
 
@@ -292,22 +339,10 @@ fn no_command_but_a_confirmed_fix_changes_a_file_outside_the_data_folder() {
     let keys = issue_keys(&sandbox, "server-web");
     assert_eq!(keys.len(), 2, "{}", text(&out.stderr));
 
-    for Step {
-        mode,
-        args,
-        answer,
-        succeeds,
-    } in steps(&keys[0], &keys[1])
-    {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run(&sandbox, mode, &args, answer);
-        assert_eq!(
-            out.status.success(),
-            succeeds,
-            "`vigil {}` ended unexpectedly: {}",
-            args.join(" "),
-            text(&out.stderr)
-        );
+    for step in steps(&keys[0], &keys[1]) {
+        let args: Vec<&str> = step.args.iter().map(String::as_str).collect();
+        let out = run(&sandbox, step.mode, &args, step.answer);
+        ended_as_expected(&step, &out);
         let changed = changes(&before, &snapshot(sandbox.path()));
         assert!(
             changed.is_empty(),
@@ -352,22 +387,47 @@ fn init_writes_only_its_data_folder() {
 fn a_link_in_the_data_folder_does_not_carry_a_write_out_of_it() {
     let sandbox = home();
     // server:down has no verdict, so the sweep fails; the others have their reports.
-    run(&sandbox, "server-issues", &["sweep"], None);
+    let out = run(&sandbox, "server-issues", &["sweep"], None);
+    assert!(
+        sandbox.newest_report_path("server-web").is_file(),
+        "{}",
+        text(&out.stderr)
+    );
     let target = sandbox.path().join("Documents/notes.txt");
     let report = sandbox.path().join("data/report.html");
-    // An earlier report.html may be there; a link takes its place.
-    drop(fs::remove_file(&report));
     symlink(&target, &report).expect("writable");
     let before = snapshot(sandbox.path());
 
     let out = run(&sandbox, "ok", &["report"], None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(
         fs::read_to_string(&target).expect("the notes are there"),
-        "my notes\n",
-        "{}",
-        text(&out.stderr)
+        "my notes\n"
+    );
+    // The report took the link's place.
+    assert!(
+        fs::symlink_metadata(&report)
+            .expect("the report is there")
+            .is_file()
     );
     assert_eq!(changes(&before, &snapshot(sandbox.path())), "");
+}
+
+/// Fails unless `out` is how `step` ends: success, or a failure whose error names
+/// [`Step::error`].
+fn ended_as_expected(step: &Step, out: &Output) {
+    let stderr = text(&out.stderr);
+    let command = step.args.join(" ");
+    if step.error.is_empty() {
+        assert!(out.status.success(), "`vigil {command}` failed: {stderr}");
+    } else {
+        assert!(
+            !out.status.success() && stderr.contains(step.error),
+            "`vigil {command}` should fail with {:?}: {:?} {stderr}",
+            step.error,
+            out.status
+        );
+    }
 }
 
 /// A sandbox profile that allows everything but writes outside `allowed`, and kills the
@@ -404,23 +464,24 @@ fn macos_kills_any_write_outside_the_data_and_temporary_folders() {
         .arg(sandbox.path().join("Documents/touched"))
         .output()
         .expect("sandbox-exec runs");
-    assert!(!out.status.success(), "{}", text(&out.stderr));
+    // Killed, not refused: inside another sandbox, sandbox-exec cannot start (exit 71), and
+    // every check below would pass without one.
+    assert_eq!(out.status.signal(), Some(9), "{}", text(&out.stderr));
     assert!(!sandbox.path().join("Documents/touched").exists());
 
     let out = run_in(&sandbox, "server-issues", &["sweep"], None, Some(&profile));
     assert!(out.status.code().is_some(), "{}", text(&out.stderr));
     let keys = issue_keys(&sandbox, "server-web");
-    for Step {
-        mode, args, answer, ..
-    } in steps(&keys[0], &keys[1])
-    {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_in(&sandbox, mode, &args, answer, Some(&profile));
-        assert!(
-            out.status.code().is_some(),
+    for step in steps(&keys[0], &keys[1]) {
+        let args: Vec<&str> = step.args.iter().map(String::as_str).collect();
+        let out = run_in(&sandbox, step.mode, &args, step.answer, Some(&profile));
+        assert_eq!(
+            out.status.signal(),
+            None,
             "`vigil {}` was killed for a write outside its folders: {}",
             args.join(" "),
             text(&out.stderr)
         );
+        ended_as_expected(&step, &out);
     }
 }
