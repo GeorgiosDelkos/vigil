@@ -870,4 +870,142 @@ mod tests {
             "still found after a fix at 2026-11-05T11:00:00Z"
         );
     }
+
+    /// A finding of `ffmpeg 8.1.2` with `advisories`, its fix `fix`.
+    fn ffmpeg(key: &str, advisories: &[&str], fix: &str) -> Open {
+        Open {
+            key: key.parse().unwrap(),
+            severity: Severity::High,
+            title: "ffmpeg is old".to_owned(),
+            name: "ffmpeg".to_owned(),
+            version: Some("8.1.2".to_owned()),
+            component: None,
+            advisories: advisories.iter().map(|&a| a.to_owned()).collect(),
+            place: String::new(),
+            known_exploited: false,
+            confidence: None,
+            evidence: String::new(),
+            explanation: String::new(),
+            fix: fix.to_owned(),
+            steps: Vec::new(),
+            commands: Vec::new(),
+            fix_kind: FixKind::Manual,
+            first_seen: Some("2026-11-05T11:00:00Z".parse().unwrap()),
+            new: true,
+            fix_state: None,
+        }
+    }
+
+    /// `lead` and `others` as one item on this Mac.
+    fn listed(lead: Open, others: Vec<Open>) -> Listed {
+        Listed {
+            id: lead.key.to_string(),
+            target: "This Mac".to_owned(),
+            target_key: "mac".to_owned(),
+            name: "ffmpeg".to_owned(),
+            severity: lead.severity,
+            known_exploited: lead.known_exploited,
+            advisory_count: (!others.is_empty())
+                .then(|| format!("{} advisories", others.len() + 1)),
+            lead,
+            others,
+            needs_you: true,
+            first_seen: None,
+            new: true,
+            fix_scope: None,
+            pending_fix: None,
+        }
+    }
+
+    #[test]
+    fn show_labels_each_part_as_it_is() {
+        let mut lead = ffmpeg("0000000000000001", &["CVE-2026-1001", "CVE-2026-1002"], "");
+        lead.known_exploited = true;
+        let text = plain(|s| show(s, &listed(lead, Vec::new()), None));
+        assert!(
+            text.starts_with("HIGH ffmpeg 8.1.2  exploited in the wild\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\nAdvisories  CVE-2026-1001  https://nvd.nist.gov/vuln/detail/CVE-2026-1001\n\
+                           \x20           CVE-2026-1002  https://nvd.nist.gov/vuln/detail/CVE-2026-1002\n"
+            ),
+            "the label once: {text}"
+        );
+        assert!(
+            text.contains("CISA lists it in its Known Exploited Vulnerabilities catalog.\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("First seen  2026-11-05T11:00:00Z (new in the last sweep)\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("\nFix\n") && !text.contains("Manual fix"),
+            "no fix: {text}"
+        );
+        assert!(
+            !text.contains("Run it with"),
+            "a manual fix is not run: {text}"
+        );
+
+        let text = plain(|s| {
+            show(
+                s,
+                &listed(
+                    ffmpeg("0000000000000001", &["CVE-2026-1001"], "Upgrade it."),
+                    Vec::new(),
+                ),
+                None,
+            );
+        });
+        assert!(text.contains("\nAdvisory    CVE-2026-1001  "), "{text}");
+        assert!(text.contains("\nManual fix\n  Upgrade it.\n"), "{text}");
+        assert!(
+            !text.contains("\n\n\n"),
+            "no explanation, no empty paragraph: {text}"
+        );
+
+        // A component: a finding whose fix differs shows its own.
+        let item = listed(
+            ffmpeg("0000000000000001", &["CVE-2026-1001"], "Upgrade it."),
+            vec![
+                ffmpeg("0000000000000002", &["CVE-2026-1002"], "Upgrade it."),
+                ffmpeg("0000000000000003", &["CVE-2026-1003"], "Patch it."),
+            ],
+        );
+        let text = plain(|s| show(s, &item, None));
+        assert_eq!(
+            text.matches("Its own fix: Patch it.\n").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("First seen  not recorded (an advisory is new in the last sweep)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_line_says_exploited_and_colour_marks_only_what_is_open() {
+        let mut lead = ffmpeg("0000000000000001", &["CVE-2026-1001"], "Upgrade it.");
+        lead.known_exploited = true;
+        let line = plain(|s| super::item(s, &listed(lead, Vec::new())));
+        assert!(
+            line.starts_with("  high     0000000000000001  ffmpeg is old  exploited in the wild\n"),
+            "{line}"
+        );
+
+        let mut view = vigil_core::popover_view(Vec::new());
+        view.counts.high = 1;
+        let mut styled = Styled::new(true);
+        status(&mut styled, &view, None);
+        let text = styled.into_string();
+        assert!(text.contains("\u{1b}[38;5;209mhigh 1\u{1b}[0m"), "{text:?}");
+        assert!(
+            text.contains("critical 0, "),
+            "a zero stays plain: {text:?}"
+        );
+    }
 }

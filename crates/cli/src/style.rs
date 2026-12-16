@@ -256,6 +256,11 @@ mod tests {
     fn wrap_breaks_at_spaces_and_keeps_line_breaks() {
         assert_eq!(wrap("one two three four", 2, 12), "one two\n  three four");
         assert_eq!(wrap("a\nb  c", 4, 80), "a\n    b c");
+        // Each line holds as many words as fit, counting the indent and the spaces.
+        assert_eq!(wrap("aa bb cc dd", 0, 5), "aa bb\ncc dd");
+        assert_eq!(wrap("aa bb cc dd", 0, 4), "aa\nbb\ncc\ndd");
+        assert_eq!(wrap("aaa bb c", 1, 8), "aaa bb\n c");
+        assert_eq!(wrap("ab cd ef", 3, 9), "ab cd\n   ef");
         assert_eq!(
             wrap("https://example.com/a/very/long/path x", 2, 10),
             "https://example.com/a/very/long/path\n  x"
