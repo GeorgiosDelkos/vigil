@@ -293,6 +293,8 @@ fn steps(key: &str, other: &str) -> Vec<Step> {
         step("ok", &["status", "--json"], None, ""),
         step("ok", &["findings"], None, ""),
         step("ok", &["findings", "--json"], None, ""),
+        step("ok", &["show", key], None, ""),
+        step("ok", &["show", key, "--json"], None, ""),
         step("ok", &["report"], None, ""),
         step("ok", &["usage"], None, ""),
         step("ok", &["usage", "--json"], None, ""),

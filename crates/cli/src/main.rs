@@ -13,7 +13,6 @@ use clap::Subcommand;
 use vigil_core::AgentJob;
 use vigil_core::AgentKind;
 use vigil_core::ApplyError;
-use vigil_core::ApplyPlan;
 use vigil_core::ApplyProgress;
 use vigil_core::ApplyView;
 use vigil_core::Batch;
@@ -21,18 +20,12 @@ use vigil_core::Cancel;
 use vigil_core::Config;
 use vigil_core::Confirmed;
 use vigil_core::DataDir;
-use vigil_core::Decision;
 use vigil_core::Feeds;
 use vigil_core::FindingKey;
-use vigil_core::Fix;
 use vigil_core::FixError;
-use vigil_core::FixKind;
 use vigil_core::FixProgress;
-use vigil_core::FixState;
 use vigil_core::History;
 use vigil_core::Inventory;
-use vigil_core::Latest;
-use vigil_core::Listed;
 use vigil_core::LoadConfigError;
 use vigil_core::LogTail;
 use vigil_core::ModelUsage;
@@ -40,9 +33,6 @@ use vigil_core::NvdAccess;
 use vigil_core::OsvQuery;
 use vigil_core::Outcome;
 use vigil_core::Package;
-use vigil_core::Plan;
-use vigil_core::PlanView;
-use vigil_core::PopoverView;
 use vigil_core::Product;
 use vigil_core::ReviewError;
 use vigil_core::RunView;
@@ -54,7 +44,6 @@ use vigil_core::UsageSummary;
 use vigil_core::dismiss;
 use vigil_core::error_chain;
 use vigil_core::fix_all_outcome;
-use vigil_core::items;
 use vigil_core::latest;
 use vigil_core::latest_plan;
 use vigil_core::mark_fixed;
@@ -78,12 +67,14 @@ use vigil_core::write_html_report;
 use crate::exit::Failure;
 use crate::exit::Kind;
 use crate::output::Out;
-use crate::output::print;
+use crate::output::print_json;
 use crate::output::status;
 use crate::output::warn;
 
 mod exit;
 mod output;
+mod style;
+mod views;
 
 /// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
 #[derive(Debug, Parser)]
@@ -153,6 +144,14 @@ enum Command {
     Status,
     /// List each target's open findings and issues from its newest sweep, with their keys.
     Findings,
+    /// Show one finding or issue in full: what is affected and where, why it matters, the
+    /// evidence, its advisories with their pages, and the fix with its exact commands. A
+    /// component shows its one fix, then each of its advisories.
+    Show {
+        /// The key of the finding, or of any advisory of the component, as `vigil findings`
+        /// lists it.
+        key: FindingKey,
+    },
     /// Sum what the agent's runs cost, by job and model, as the agent reported it.
     ///
     /// Only Claude Code reports its tokens and cost; runs of the other agents are not counted.
@@ -309,8 +308,9 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
             out.set("targets", &all)?;
-            out.text(&findings_text(all));
+            out.view(|s| views::findings(s, all));
         }
+        Command::Show { key } => show(&data_dir, &load_config(&data_dir)?, key, out)?,
         Command::Usage { days } => {
             let summary = usage_summary(&data_dir, days).context("read the usage ledger")?;
             out.text(&usage_text(&summary, days));
@@ -318,7 +318,7 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         }
         Command::Report { open } => {
             let path = write_html_report(&data_dir, &load_config(&data_dir)?)?;
-            out.text(&path.display().to_string());
+            out.path(&path);
             out.set("path", &path)?;
             if open {
                 open_in_browser(&path)?;
@@ -370,7 +370,7 @@ fn show_status(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Re
     let targets = latest(data_dir, config);
     let plan = pending_plan(data_dir, &targets);
     let view = popover_view(targets);
-    out.text(&status_text(&view, plan.as_ref()));
+    out.view(|s| views::status(s, &view, plan.as_ref()));
     out.set("overview", &view)?;
     out.set("plan", &plan)
 }
@@ -485,47 +485,11 @@ fn run_review(data_dir: &DataDir, config: &Config, out: &mut Out) -> anyhow::Res
         reviewed => reviewed?,
     };
     match &plan {
-        Some(plan) => out.text(&plan_text(plan)),
+        Some(plan) => out.view(|s| views::plan(s, plan)),
         None => status("nothing is open to review"),
     }
     out.set("plan", &plan)?;
     Ok(())
-}
-
-/// The plan: its summary, then the items to fix, to dismiss and to leave, each with its target,
-/// severity, reason and key.
-fn plan_text(plan: &Plan) -> String {
-    let mut out = format!(
-        "{}
-",
-        plan.summary
-    );
-    for (decision, heading) in [
-        (Decision::Fix, "Fix"),
-        (Decision::Dismiss, "Dismiss"),
-        (Decision::Leave, "Leave for you"),
-    ] {
-        let items: Vec<_> = plan.with(decision).collect();
-        if items.is_empty() {
-            continue;
-        }
-        out.push_str(&format!("\n{heading} ({}):\n", items.len()));
-        for item in items {
-            let exploited = if item.known_exploited {
-                ", exploited"
-            } else {
-                ""
-            };
-            out.push_str(&format!(
-                "  {} on {} ({}{exploited}) [{}]\n    {}\n",
-                item.name, item.target, item.severity, item.key, item.reason
-            ));
-            if decision == Decision::Fix {
-                out.push_str(&format!("    fix: {}\n", item.fix));
-            }
-        }
-    }
-    out
 }
 
 /// Shows the newest plan as it would be applied, asks once, and applies it.
@@ -538,7 +502,7 @@ fn apply(
 ) -> anyhow::Result<()> {
     let saved = latest_plan(data_dir)?.ok_or(ApplyError::NoPlan)?;
     let apply = plan_apply(data_dir, config, &saved, skip)?;
-    out.preview(&apply_text(saved.plan(), &apply, skip));
+    out.preview(|s| views::apply(s, saved.plan(), &apply, skip));
     out.set("apply", ApplyView::of(&apply))?;
     let refused = apply
         .batches()
@@ -613,80 +577,6 @@ fn apply(
     Ok(())
 }
 
-/// What applying `plan` does, as `apply` would carry it out: the dismissals with their
-/// reasons, each fix run with its destination, agent and exact commands, and the items left
-/// alone.
-fn apply_text(plan: &Plan, apply: &ApplyPlan, skip: &BTreeSet<FindingKey>) -> String {
-    let mut text = format!(
-        "The plan of the review at {} by {}: {}\n",
-        plan.reviewed, plan.agent, plan.summary
-    );
-    if !apply.dismissals().is_empty() {
-        text.push_str(&format!("\nDismiss {}:\n", apply.dismissals().len()));
-        for item in apply.dismissals() {
-            text.push_str(&format!(
-                "  {} on {} [{}]: {}\n",
-                item.name, item.target, item.key, item.reason
-            ));
-        }
-    }
-    for batch in apply.batches() {
-        match batch {
-            Batch::All(plan) => {
-                text.push_str(&format!(
-                    "\nFix {} on {}, with {}, in order, in one run:\n",
-                    plan.items().len(),
-                    plan.destination(),
-                    plan.agent_and_model()
-                ));
-                for (n, item) in plan.items().iter().enumerate() {
-                    text.push_str(&format!(
-                        "{}. {} ({}): {}",
-                        n + 1,
-                        item.name(),
-                        item.key(),
-                        fix_text(item.fix())
-                    ));
-                }
-                for note in plan.notes() {
-                    text.push_str(&format!("{note}\n"));
-                }
-            }
-            Batch::One(plan) => {
-                text.push_str(&format!(
-                    "\nFix {} on {}, with {}: {}",
-                    plan.key(),
-                    plan.destination(),
-                    plan.agent_and_model(),
-                    fix_text(plan.fix())
-                ));
-                for note in plan.notes() {
-                    text.push_str(&format!("{note}\n"));
-                }
-            }
-        }
-    }
-    let left: Vec<_> = plan
-        .with(Decision::Leave)
-        .chain(plan.items.iter().filter(|i| skip.contains(&i.key)))
-        .collect();
-    if !left.is_empty() {
-        text.push_str(&format!("\nNot touched ({}):\n", left.len()));
-        for item in left {
-            let why = if skip.contains(&item.key) {
-                "left out"
-            } else {
-                &item.reason
-            };
-            text.push_str(&format!(
-                "  {} on {} [{}]: {why}\n",
-                item.name, item.target, item.key
-            ));
-        }
-    }
-    text
-}
-
 /// Opens `path` with the default app for its type, as Finder would.
 fn open_in_browser(path: &Path) -> anyhow::Result<()> {
     // Its output, if any, must not join the JSON document on stdout.
@@ -697,18 +587,6 @@ fn open_in_browser(path: &Path) -> anyhow::Result<()> {
         .context("run /usr/bin/open")?;
     anyhow::ensure!(status.success(), "/usr/bin/open {} failed", path.display());
     Ok(())
-}
-
-/// What a fix of an open finding came to, one line.
-fn fix_line(state: &FixState) -> String {
-    match state {
-        FixState::Reported {
-            pull_request: Some(url),
-            ..
-        } => format!("pull request open: {url}"),
-        FixState::Reported { at, .. } => format!("fix reported at {at}; the next sweep checks it"),
-        FixState::NotHeld { at } => format!("still found after a fix at {at}"),
-    }
 }
 
 /// The usage summary as a table: a line per job and model, then the total.
@@ -763,108 +641,25 @@ fn usage_text(summary: &UsageSummary, days: u16) -> String {
     out
 }
 
-/// The open items, the items whose fix was reported, and the fixed findings per target, most
-/// severe first, as the popover groups and counts them: a component with several findings is a
-/// line with its one fix, then a line per finding with its key.
-fn findings_text(all: Vec<Latest>) -> String {
-    let mut out = String::new();
-    for mut target in all {
-        // Under the target's line and above its items, which may lack what the gap hides.
-        let mut gaps = String::new();
-        if let Some(failed) = target.unchecked.describe() {
-            gaps.push_str(&format!("  not fully checked: {failed}\n"));
-        }
-        if let Some(problem) = &target.problem {
-            gaps.push_str(&format!("  could not read: {problem}\n"));
-        }
-        let Some(swept) = target.swept else {
-            out.push_str(&format!("{}: no sweep with a verdict yet\n", target.target));
-            out.push_str(&gaps);
-            continue;
-        };
-        let dismissed = match target.dismissed {
-            0 => String::new(),
-            n => format!(", {n} dismissed"),
-        };
-        let fixed = match target.fixed.len() {
-            0 => String::new(),
-            n => format!(", {n} fixed"),
-        };
-        let listed = items(&target.target, std::mem::take(&mut target.open));
-        let reported = match listed.reported.len() {
-            0 => String::new(),
-            1 => ", 1 fix reported".to_owned(),
-            n => format!(", {n} fixes reported"),
-        };
-        out.push_str(&format!(
-            "{} (swept {swept}): {} open{reported}{fixed}{dismissed}\n",
-            target.target,
-            listed.open.len()
-        ));
-        out.push_str(&gaps);
-        for item in &listed.open {
-            out.push_str(&item_text(item));
-        }
-        // Each one's lead says "fix reported", so it reads apart from the open ones above.
-        for reported in &listed.reported {
-            out.push_str(&item_text(&reported.item));
-        }
-        for fixed in &target.fixed {
-            out.push_str(&format!(
-                "  fixed    {}  {}\n           at {}: {}\n",
-                fixed.key, fixed.title, fixed.fixed_at, fixed.summary
-            ));
-        }
+/// Shows the open item that holds `key`, or the one whose fix was reported, in full.
+fn show(data_dir: &DataDir, config: &Config, key: FindingKey, out: &mut Out) -> anyhow::Result<()> {
+    let view = popover_view(latest(data_dir, config));
+    let holds = |item: &vigil_core::Listed| item.findings().any(|f| f.key == key);
+    if let Some(item) = view.items.iter().find(|item| holds(item)) {
+        out.set("item", item)?;
+        out.view(|s| views::show(s, item, None));
+        return Ok(());
     }
-    out
-}
-
-/// What an item's fix line starts with, so a fix Vigil cannot run reads as one.
-fn fix_label(kind: FixKind) -> &'static str {
-    match kind {
-        FixKind::Run => "fix",
-        FixKind::Manual => "manual fix",
-        FixKind::NoRelease => "no fix released yet",
+    if let Some(reported) = view.reported.iter().find(|r| holds(&r.item)) {
+        out.set("item", &reported.item)?;
+        out.set("reported", reported)?;
+        out.view(|s| views::show(s, &reported.item, Some(reported)));
+        return Ok(());
     }
-}
-
-/// One item's lines: a finding or issue with its key, title and fix; or a component with its
-/// worst severity, how many advisories, its one fix, and each finding's severity, key and
-/// advisories.
-fn item_text(item: &Listed) -> String {
-    let lead = &item.lead;
-    let fix = fix_label(lead.fix_kind);
-    if item.others.is_empty() {
-        let mut out = format!(
-            "  {:<8} {}  {}\n           {fix}: {}\n",
-            lead.severity, lead.key, lead.title, lead.fix
-        );
-        if let Some(state) = &lead.fix_state {
-            out.push_str(&format!("           {}\n", fix_line(state)));
-        }
-        return out;
-    }
-    let count = item
-        .advisory_count
-        .as_deref()
-        .expect("listed sets advisory_count whenever others is non-empty");
-    let version = lead.version.as_deref().unwrap_or_default();
-    let mut out = format!(
-        "  {:<8} {} {version}, {}: {count}\n           {fix}: {}\n",
-        item.severity, item.name, lead.place, lead.fix
-    );
-    for finding in item.findings() {
-        out.push_str(&format!(
-            "           {:<8} {}  {}\n",
-            finding.severity,
-            finding.key,
-            finding.advisories.join(", ")
-        ));
-        if let Some(state) = &finding.fix_state {
-            out.push_str(&format!("                    {}\n", fix_line(state)));
-        }
-    }
-    out
+    anyhow::bail!(
+        "no open finding or issue has the key {key}: it may be dismissed, fixed, or on a target \
+         whose state could not be read; `vigil findings` lists the open ones with their keys"
+    )
 }
 
 /// Shows the fix for `key`, asks to run it unless `yes`, and runs it. Fails when it is not
@@ -879,16 +674,7 @@ fn fix(
 ) -> anyhow::Result<()> {
     let plan = plan_fix(data_dir, config, key)?;
     out.set("fix", RunView::of_one(&plan))?;
-    let mut text = format!(
-        "Fix {key} on {} (found by the sweep of {}): {}",
-        plan.destination(),
-        plan.found(),
-        fix_text(plan.fix())
-    );
-    for note in plan.notes() {
-        text.push_str(&format!("{note}\n"));
-    }
-    out.preview(&text);
+    out.preview(|s| views::fix_one(s, &plan));
     let confirmed = confirm(
         yes,
         (!plan.unattended()).then(|| plan.target()),
@@ -929,21 +715,6 @@ fn fix(
         anyhow::bail!("the fix did not finish: {}, agent {exit}", record.outcome);
     }
     Ok(())
-}
-
-/// `fix`'s summary on one line, then a line per step and per command. The summary may hold line
-/// breaks (sweep prose allows them); one line here, so it cannot pass for a command line in what
-/// the user confirms.
-fn fix_text(fix: &Fix) -> String {
-    let mut text = fix.summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.push('\n');
-    for step in &fix.steps {
-        text.push_str(&format!("  - {step}\n"));
-    }
-    for command in &fix.commands {
-        text.push_str(&format!("  $ {command}\n"));
-    }
-    text
 }
 
 /// Shows the end of a fix's agent log on stderr, for a fix that did not finish: the run's
@@ -1011,25 +782,7 @@ fn fix_all(
 ) -> anyhow::Result<()> {
     let plan = plan_fix_all(data_dir, config, target)?;
     out.set("fix", RunView::of_all(&plan))?;
-    let mut text = format!(
-        "Fix all {} on {} (found by the sweep of {}), in order, in one run:\n",
-        plan.items().len(),
-        plan.destination(),
-        plan.found()
-    );
-    for (n, item) in plan.items().iter().enumerate() {
-        text.push_str(&format!(
-            "{}. {} ({}): {}",
-            n + 1,
-            item.name(),
-            item.key(),
-            fix_text(item.fix())
-        ));
-    }
-    for note in plan.notes() {
-        text.push_str(&format!("{note}\n"));
-    }
-    out.preview(&text);
+    out.preview(|s| views::fix_all(s, &plan));
     let confirmed = confirm(
         yes,
         (!plan.unattended()).then(|| plan.target()),
@@ -1147,7 +900,7 @@ fn advisories(
         match feeds.osv(&queries, history, kev) {
             Ok(osv) => {
                 for found in &osv.advisories {
-                    print(&found.advisory.to_json_line(kev));
+                    print_json(&found.advisory.to_json_line(kev));
                 }
                 for failure in &osv.failures {
                     fail("OSV record", &failure.error);
@@ -1169,7 +922,7 @@ fn advisories(
         match feeds.nvd(product, history) {
             Ok(found) => {
                 for advisory in &found.advisories {
-                    print(&advisory.to_json_line(kev));
+                    print_json(&advisory.to_json_line(kev));
                 }
                 if let Some(e) = &found.stale {
                     stale(&format!("NVD product {product}"), e);
@@ -1193,7 +946,7 @@ fn inventory(inventory: &Inventory) -> anyhow::Result<()> {
     for component in &inventory.components {
         // A path that is not UTF-8 (possible on network or FAT volumes) cannot be JSON.
         match serde_json::to_string(component) {
-            Ok(line) => print(&line),
+            Ok(line) => print_json(&line),
             Err(e) => {
                 failures += 1;
                 warn(&format!(
@@ -1329,60 +1082,6 @@ fn config_json(config: &Config) -> serde_json::Value {
     })
 }
 
-/// What needs you, as the app's main view says it: the headline, the open items by severity,
-/// when the last sweep was, each target, and the plan waiting to be applied.
-fn status_text(view: &PopoverView, plan: Option<&PlanView>) -> String {
-    let mut text = format!("{}\n", view.headline);
-    let counts = &view.counts;
-    if counts.critical + counts.high + counts.medium + counts.low > 0 {
-        text.push_str(&format!(
-            "critical {}, high {}, medium {}, low {}",
-            counts.critical, counts.high, counts.medium, counts.low
-        ));
-        if view.exploited > 0 {
-            text.push_str(&format!("; {} exploited in the wild", view.exploited));
-        }
-        text.push('\n');
-    }
-    match (view.last_swept, &view.first_sweep_hint) {
-        (Some(at), _) => text.push_str(&format!("last sweep: {at}\n")),
-        (None, Some(hint)) => text.push_str(&format!("{hint}\n")),
-        (None, None) => {}
-    }
-    text.push_str(&format!("\n{}:\n", view.target_count));
-    for target in &view.targets {
-        let mut line = format!("  {}: {} open", target.label, target.open);
-        if let Some(to_confirm) = &target.to_confirm {
-            line.push_str(&format!(", {to_confirm}"));
-        }
-        if target.dismissed > 0 {
-            line.push_str(&format!(", {} dismissed", target.dismissed));
-        }
-        match target.swept {
-            Some(at) => line.push_str(&format!(" (swept {at})")),
-            None => line.push_str(" (not swept yet)"),
-        }
-        text.push_str(&line);
-        text.push('\n');
-        if let Some(warning) = &target.warning {
-            text.push_str(&format!("    not fully checked: {warning}\n"));
-        }
-    }
-    if let Some(plan) = plan {
-        if plan.stale {
-            text.push_str(
-                "\nThe plan is out of date: a target was swept since. Run `vigil review` again.\n",
-            );
-        } else {
-            text.push_str(&format!(
-                "\nPlan ready: {} (fix {}, dismiss {}, leave {}). `vigil apply` shows it.\n",
-                plan.summary, plan.fix, plan.dismiss, plan.leave
-            ));
-        }
-    }
-    text
-}
-
 /// The models and effort levels `agent` runs with that the config sets, one line each:
 /// nothing when it runs its own default everywhere.
 fn models(config: &Config, agent: AgentKind) -> String {
@@ -1412,229 +1111,6 @@ fn models(config: &Config, agent: AgentKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn status_text_counts_any_severity_and_says_what_is_exploited() {
-        let mut view = vigil_core::popover_view(Vec::new());
-        assert!(!status_text(&view, None).contains("critical"));
-        for (critical, high, medium, low) in
-            [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)]
-        {
-            view.counts.critical = critical;
-            view.counts.high = high;
-            view.counts.medium = medium;
-            view.counts.low = low;
-            let text = status_text(&view, None);
-            assert!(
-                text.contains(&format!(
-                    "critical {critical}, high {high}, medium {medium}, low {low}\n"
-                )),
-                "{text}"
-            );
-        }
-        view.exploited = 2;
-        assert!(status_text(&view, None).contains("low 1; 2 exploited in the wild\n"));
-    }
-
-    use vigil_core::Fixed;
-    use vigil_core::Open;
-    use vigil_core::Severity;
-
-    #[test]
-    fn findings_text_marks_a_reported_fix_and_lists_confirmed_ones() {
-        let at = "2026-11-05T11:00:00Z".parse().unwrap();
-        let key: FindingKey = "0000000000000001".parse().unwrap();
-        let open = Open {
-            key,
-            severity: Severity::High,
-            title: "curl is old".to_owned(),
-            name: "curl".to_owned(),
-            version: Some("8.0.0".to_owned()),
-            component: None,
-            advisories: Vec::new(),
-            place: String::new(),
-            known_exploited: false,
-            confidence: None,
-            evidence: String::new(),
-            explanation: String::new(),
-            fix: "upgrade curl".to_owned(),
-            steps: Vec::new(),
-            commands: vec!["brew upgrade curl".to_owned()],
-            fix_kind: FixKind::Run,
-            first_seen: None,
-            new: false,
-            fix_state: Some(FixState::Reported {
-                at,
-                summary: "upgraded".to_owned(),
-                pull_request: None,
-            }),
-        };
-        let fixed = Fixed {
-            key: "0000000000000002".parse().unwrap(),
-            title: "zlib is old".to_owned(),
-            fixed_at: at,
-            summary: "upgraded zlib".to_owned(),
-            pull_request: None,
-        };
-        let latest = Latest {
-            target: "mac".to_owned(),
-            swept: Some(at),
-            components: 3,
-            open: vec![open],
-            fixed: vec![fixed],
-            dismissed: 0,
-            unchecked: vigil_core::Unchecked::default(),
-            problem: None,
-        };
-        let text = findings_text(vec![latest]);
-        assert!(
-            text.contains("mac (swept 2026-11-05T11:00:00Z): 0 open, 1 fix reported, 1 fixed"),
-            "a reported fix is not open: {text}"
-        );
-        assert!(
-            text.contains("high     0000000000000001  curl is old"),
-            "{text}"
-        );
-        assert!(
-            text.contains("fix reported at 2026-11-05T11:00:00Z"),
-            "{text}"
-        );
-        assert!(
-            text.contains("fixed    0000000000000002  zlib is old"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_component_with_several_findings_shows_its_fix_once_and_each_key() {
-        let at = "2026-11-05T11:00:00Z".parse().unwrap();
-        let finding = |key: &str, severity, advisory: &str| Open {
-            key: key.parse().unwrap(),
-            severity,
-            title: format!("{advisory} in ffmpeg 8.1.2, Homebrew formula ffmpeg"),
-            name: "ffmpeg".to_owned(),
-            version: Some("8.1.2".to_owned()),
-            component: None,
-            advisories: vec![advisory.to_owned()],
-            place: "Homebrew formula ffmpeg".to_owned(),
-            known_exploited: false,
-            confidence: None,
-            evidence: String::new(),
-            explanation: String::new(),
-            fix: "Upgrade ffmpeg.".to_owned(),
-            steps: Vec::new(),
-            commands: vec!["brew upgrade ffmpeg".to_owned()],
-            fix_kind: FixKind::Run,
-            first_seen: None,
-            new: false,
-            fix_state: None,
-        };
-        let mut lead = finding("0000000000000001", Severity::Critical, "CVE-1");
-        lead.fix_state = Some(FixState::NotHeld { at });
-        let item = Listed {
-            id: "00000000000000ff".to_owned(),
-            target: "This Mac".to_owned(),
-            target_key: "mac".to_owned(),
-            name: "ffmpeg".to_owned(),
-            lead,
-            others: vec![finding("0000000000000002", Severity::Low, "CVE-2")],
-            severity: Severity::Critical,
-            known_exploited: false,
-            needs_you: true,
-            first_seen: None,
-            new: false,
-            advisory_count: Some("2 advisories".to_owned()),
-            fix_scope: None,
-            pending_fix: None,
-        };
-        assert_eq!(
-            item_text(&item),
-            "  critical ffmpeg 8.1.2, Homebrew formula ffmpeg: 2 advisories\n\
-             \x20          fix: Upgrade ffmpeg.\n\
-             \x20          critical 0000000000000001  CVE-1\n\
-             \x20                   still found after a fix at 2026-11-05T11:00:00Z\n\
-             \x20          low      0000000000000002  CVE-2\n"
-        );
-    }
-
-    #[test]
-    fn a_fix_vigil_cannot_run_says_so_on_its_line() {
-        let item = |fix_kind| {
-            let lead = Open {
-                key: "0000000000000001".parse().unwrap(),
-                severity: Severity::High,
-                title: "CVE-1 in sqlite 3.54.1".to_owned(),
-                name: "sqlite".to_owned(),
-                version: Some("3.54.1".to_owned()),
-                component: None,
-                advisories: vec!["CVE-1".to_owned()],
-                place: String::new(),
-                known_exploited: false,
-                confidence: None,
-                evidence: String::new(),
-                explanation: String::new(),
-                fix: "Do not recover untrusted databases.".to_owned(),
-                steps: Vec::new(),
-                commands: Vec::new(),
-                fix_kind,
-                first_seen: None,
-                new: false,
-                fix_state: None,
-            };
-            Listed {
-                id: "0000000000000001".to_owned(),
-                target: "This Mac".to_owned(),
-                target_key: "mac".to_owned(),
-                name: "sqlite".to_owned(),
-                lead,
-                others: Vec::new(),
-                severity: Severity::High,
-                known_exploited: false,
-                needs_you: true,
-                first_seen: None,
-                new: false,
-                advisory_count: None,
-                fix_scope: None,
-                pending_fix: None,
-            }
-        };
-        let second = |kind| item_text(&item(kind)).lines().nth(1).unwrap().to_owned();
-        assert_eq!(
-            second(FixKind::NoRelease),
-            "           no fix released yet: Do not recover untrusted databases."
-        );
-        assert_eq!(
-            second(FixKind::Manual),
-            "           manual fix: Do not recover untrusted databases."
-        );
-        assert_eq!(
-            second(FixKind::Run),
-            "           fix: Do not recover untrusted databases."
-        );
-    }
-
-    #[test]
-    fn a_fix_line_names_an_open_pull_request_and_a_fix_that_did_not_hold() {
-        let at = "2026-11-05T11:00:00Z".parse().unwrap();
-        let url = "https://github.com/o/r/pull/9".to_owned();
-        let reported = |pull_request| FixState::Reported {
-            at,
-            summary: String::new(),
-            pull_request,
-        };
-        assert_eq!(
-            fix_line(&reported(Some(url))),
-            "pull request open: https://github.com/o/r/pull/9"
-        );
-        assert_eq!(
-            fix_line(&reported(None)),
-            "fix reported at 2026-11-05T11:00:00Z; the next sweep checks it"
-        );
-        assert_eq!(
-            fix_line(&FixState::NotHeld { at }),
-            "still found after a fix at 2026-11-05T11:00:00Z"
-        );
-    }
 
     #[test]
     fn any_failure_makes_the_output_incomplete() {

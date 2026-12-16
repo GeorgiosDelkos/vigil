@@ -400,6 +400,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil sweep [--target mac \| github:<owner>/<name> \| server:<name>]` | Sweep every target, or one |
 | `vigil status` | What needs you, as the app's main view shows it: open items by severity, each target, fixes to confirm, and a plan ready to apply |
 | `vigil findings` | Each target's open findings, with their keys |
+| `vigil show <key>` | One finding or issue in full: what is affected and where, why it matters, the evidence, its advisories with their pages, and the fix with its exact commands |
 | `vigil report [--open]` | Write `report.html`, a dark page with every finding in full, print its path, and open it in the browser |
 | `vigil dismiss <key> --reason <text>` | Hide a finding or issue, for a reason; a finding returns if its advisory changes |
 | `vigil fixed <key> [--note <text>]` | Mark a finding fixed by hand, with every advisory of its component; the next sweep confirms it, or shows it again as still found |
@@ -408,6 +409,11 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil review` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
 | `vigil usage [--days 30]` | What the agent's runs cost, by job and model, as Claude Code reported it |
 | `vigil apply [--skip <key>]... [--yes]` | Show the newest plan with every fix's exact commands, ask once, then dismiss and fix as it says; `--skip` leaves an item out. A plan is applied once, and refused after a newer sweep |
+
+At a terminal the output is in colour, severities as in the app; it is plain text with
+`NO_COLOR` set, `TERM=dumb`, `--json`, or stdout sent to a file or a pipe (`CLICOLOR_FORCE=1`
+keeps the colour there). Text from advisories, the agent, repositories and servers is shown with
+every control or invisible character replaced, so it can never act on the terminal.
 
 Every command takes `--data-dir <dir>` to use another data folder. Ctrl-C cancels a sweep
 cleanly (exit code 130); a second Ctrl-C exits at once.
