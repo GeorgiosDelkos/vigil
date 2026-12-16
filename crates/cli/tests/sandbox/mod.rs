@@ -251,12 +251,12 @@ impl Sandbox {
         sandbox.script("bin/ssh", FAKE_SSH);
         sandbox.script("agents/claude", FAKE_AGENT);
         // What would post a notification or load a launch agent only notes its arguments, a
-        // line each, then `--`: no test shows one or loads one ([`Sandbox::command`]).
+        // line each, then `<end>`: no test shows one or loads one ([`Sandbox::command`]).
         for tool in ["osascript", "launchctl"] {
             sandbox.script(
                 &format!("agents/{tool}"),
                 &format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" -- >> \"$CLAUDE_FAKE_COUNTER.{tool}\"\n"
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" '<end>' >> \"$CLAUDE_FAKE_COUNTER.{tool}\"\n"
                 ),
             );
         }
@@ -457,7 +457,7 @@ impl Sandbox {
         let mut calls = Vec::new();
         let mut call = Vec::new();
         for line in notes.lines() {
-            if line == "--" {
+            if line == "<end>" {
                 calls.push(std::mem::take(&mut call));
             } else {
                 call.push(line.to_owned());

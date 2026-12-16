@@ -567,10 +567,17 @@ fn schedule_action(
     let home = home()?;
     match action {
         ScheduleAction::Install => {
-            let path = schedule::install(&home, data_dir, &load_config(data_dir)?)?;
-            status("installed: launchd runs `vigil sweep --due` every 15 minutes");
-            out.path(&path);
-            out.set("launch_agent", &path)?;
+            let installed = schedule::install(&home, data_dir, &load_config(data_dir)?)?;
+            if let Some(before) = &installed.replaced {
+                status(&format!(
+                    "replaced the launch agent that swept {}",
+                    vigil_core::plain(before)
+                ));
+            }
+            status("installed: launchd runs `vigil sweep --due` now and every 15 minutes");
+            out.path(&installed.path);
+            out.set("launch_agent", &installed.path)?;
+            out.set("replaced", &installed.replaced)?;
         }
         ScheduleAction::Uninstall => {
             let path = schedule::plist_path(&home);

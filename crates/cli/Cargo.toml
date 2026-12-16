@@ -12,7 +12,7 @@ anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 # Ctrl-C must cancel the sweep: the agent runs in its own process group, out of the terminal's
 # reach, and would keep running after the CLI exits.
-ctrlc = "3.5.2"
+ctrlc = { version = "3.5.2", features = ["termination"] }
 # The report's time of writing, as the core's report writes times.
 jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 # The bound of `Out::set`; the CLI derives nothing.

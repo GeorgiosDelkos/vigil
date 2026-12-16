@@ -34,19 +34,20 @@ fn a_due_sweep_sweeps_what_is_due_once_and_notifies() {
     assert_eq!(notes.len(), 1, "one notification: {notes:?}");
     let call = &notes[0];
     assert_eq!(
-        call[..6],
+        call[..7],
         [
             "-e",
             "on run argv",
             "-e",
             "display notification (item 2 of argv) with title (item 1 of argv)",
             "-e",
-            "end run"
+            "end run",
+            "--"
         ],
         "the text is an argument, never the script: {call:?}"
     );
-    assert_eq!(call[6], "1 new critical or high finding", "{call:?}");
-    assert!(call[7].starts_with("server:web: "), "{call:?}");
+    assert_eq!(call[7], "1 new critical or high finding", "{call:?}");
+    assert!(call[8].starts_with("server:web: "), "{call:?}");
 
     // Swept a moment ago: nothing is due, and nothing runs.
     let again = sandbox.cli("server-issues", &["sweep", "--due"]);
@@ -67,7 +68,7 @@ fn a_due_sweep_reviews_after_it_and_notifies_a_new_plan() {
     let titles: Vec<String> = sandbox
         .called("osascript")
         .into_iter()
-        .map(|call| call[6].clone())
+        .map(|call| call[7].clone())
         .collect();
     assert_eq!(
         titles,
@@ -160,4 +161,103 @@ fn a_long_log_is_emptied_before_a_scheduled_run() {
     std::fs::write(&log, "kept\n").unwrap();
     assert!(sandbox.cli("ok", &["sweep", "--due"]).status.success());
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "kept\n");
+}
+
+#[test]
+fn a_due_sweep_while_another_runs_waits_for_the_next_run() {
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    let sweeps = sandbox.path().join("data/sweeps");
+    std::fs::create_dir_all(&sweeps).unwrap();
+    let lock = std::fs::File::create(sweeps.join(".lock")).unwrap();
+    lock.try_lock().expect("nothing else holds the lock");
+    let out = sandbox.cli("server-issues", &["sweep", "--due"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("the next run sweeps what is due then"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(sandbox.runs(), "", "no agent ran");
+    assert!(sandbox.called("osascript").is_empty(), "no notification");
+    drop(lock);
+}
+
+#[test]
+fn an_incomplete_due_sweep_notifies_what_it_found_and_reviews_nothing() {
+    let sandbox = Sandbox::new(
+        "agent = \"claude\"\n\n[schedule]\nevery_hours = 6\n\n[[servers]]\nname = \"web\"\n\
+         ssh = \"web\"\n\n[[servers]]\nname = \"down\"\nssh = \"down\"\n",
+    );
+    let out = sandbox.cli("due", &["--json", "sweep", "--due"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(doc.get("plan").is_none(), "no review: {doc}");
+    assert!(!sandbox.path().join("data/reviews").exists(), "no review");
+    let titles: Vec<String> = sandbox
+        .called("osascript")
+        .into_iter()
+        .map(|call| call[7].clone())
+        .collect();
+    assert_eq!(titles, ["1 new critical or high finding"]);
+}
+
+#[test]
+fn a_failed_load_says_so_and_a_link_in_the_way_is_replaced_not_followed() {
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    let agents = sandbox.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let elsewhere = sandbox.path().join("elsewhere.plist");
+    std::fs::write(&elsewhere, "kept\n").unwrap();
+    let plist = agents.join("io.github.georgiosdelkos.vigil.cli.sweep.plist");
+    std::os::unix::fs::symlink(&elsewhere, &plist).unwrap();
+    sandbox.script(
+        "agents/launchctl",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" '<end>' >> \"$CLAUDE_FAKE_COUNTER.launchctl\"\n\
+         [ \"$1\" = bootstrap ] && exit 1\nexit 0\n",
+    );
+    let out = sandbox.cli("ok", &["schedule", "install"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("failed; the file is written"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(
+        sandbox.called("launchctl").len(),
+        2,
+        "no retry for a plain failure"
+    );
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept\n");
+    assert!(!plist.is_symlink(), "the link was replaced");
+}
+
+#[test]
+fn installing_for_another_data_folder_says_which_it_replaces() {
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    let agents = sandbox.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("io.github.georgiosdelkos.vigil.cli.sweep.plist"),
+        "<array>\n<string>/bin/vigil</string>\n<string>--data-dir</string>\n\
+         <string>/Users/me/other &amp; \u{1b}[31mdata</string>\n</array>\n",
+    )
+    .unwrap();
+    let out = sandbox.cli("ok", &["--json", "schedule", "install"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("replaced the launch agent that swept /Users/me/other & "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["replaced"], "/Users/me/other & \u{1b}[31mdata");
+
+    // The same folder again replaces nothing worth a word.
+    let out = sandbox.cli("ok", &["--json", "schedule", "install"]);
+    assert!(
+        !text(&out.stderr).contains("replaced"),
+        "{}",
+        text(&out.stderr)
+    );
 }

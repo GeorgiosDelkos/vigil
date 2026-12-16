@@ -81,23 +81,31 @@ pub(crate) fn trim_log(data_dir: &DataDir) {
     }
 }
 
+/// The script that shows a notification with the title and body its arguments give.
+const NOTIFY: [&str; 3] = [
+    "on run argv",
+    "display notification (item 2 of argv) with title (item 1 of argv)",
+    "end run",
+];
+
+/// `osascript` running `script` with `arguments`. `--` ends its options first: an argument
+/// that starts with `-e`, a plan's summary say, would otherwise be read as more script.
+fn osascript(script: &[&str], arguments: &[&str]) -> Command {
+    let mut command = Command::new(tool("/usr/bin/osascript", "VIGIL_TEST_OSASCRIPT"));
+    for line in script {
+        command.args(["-e", line]);
+    }
+    command.arg("--").args(arguments);
+    command
+}
+
 /// Posts a macOS notification with `title` and `body`, as the app does. The text goes to
 /// `osascript` as arguments, never into the script, so nothing in it can run as a script.
 /// Best effort: notifications the user turned off are no failure.
 pub(crate) fn notify(title: &str, body: &str) {
     let body = body.lines().map(plain).collect::<Vec<_>>().join("\n");
     drop(
-        Command::new(tool("/usr/bin/osascript", "VIGIL_TEST_OSASCRIPT"))
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-            ])
-            .arg(plain(title))
-            .arg(body)
+        osascript(&NOTIFY, &[&plain(title), &body])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -118,8 +126,8 @@ fn xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The launch agent's property list: run `program --data-dir <root> sweep --due` every
-/// [`EVERY`] seconds, in the background, its output appended to the log in `root`.
+/// The launch agent's property list: run `program --data-dir <root> sweep --due` once loaded
+/// and every [`EVERY`] seconds, in the background, its output appended to the log in `root`.
 fn property_list(program: &Path, root: &Path) -> String {
     let log = xml(&root.join(LOG).display().to_string());
     let mut arguments = String::new();
@@ -141,6 +149,7 @@ fn property_list(program: &Path, root: &Path) -> String {
          \t<key>Label</key>\n\t<string>{LABEL}</string>\n\
          \t<key>ProgramArguments</key>\n\t<array>\n{arguments}\t</array>\n\
          \t<key>StartInterval</key>\n\t<integer>{EVERY}</integer>\n\
+         \t<key>RunAtLoad</key>\n\t<true/>\n\
          \t<key>ProcessType</key>\n\t<string>Background</string>\n\
          \t<key>LowPriorityIO</key>\n\t<true/>\n\
          \t<key>StandardOutPath</key>\n\t<string>{log}</string>\n\
@@ -176,31 +185,107 @@ fn launchctl(args: &[&str]) -> anyhow::Result<std::process::ExitStatus> {
         .with_context(|| format!("run {}", program.display()))
 }
 
+/// What `install` did: the property list it wrote, and the data folder of the launch agent it
+/// replaced when that one swept another.
+pub(crate) struct Installed {
+    /// The property list.
+    pub(crate) path: PathBuf,
+    /// The other data folder the replaced launch agent swept.
+    pub(crate) replaced: Option<String>,
+}
+
+/// The data folder the property list `text` sweeps, as written by [`property_list`].
+fn data_folder_of(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once("<string>--data-dir</string>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (folder, _) = rest.split_once("</string>")?;
+    Some(
+        folder
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// This program's path for launchd: absolute, as launchd starts jobs in `/`, but not resolved
+/// through links, so Homebrew's `bin/vigil` stays the link that `brew upgrade` keeps.
+fn program() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("find this program's path")?;
+    std::path::absolute(&exe).with_context(|| format!("resolve {}", exe.display()))
+}
+
+/// Fails for a path a property list cannot hold: XML has no control characters.
+fn writable(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !path.display().to_string().chars().any(char::is_control),
+        "{} holds a control character, which a launch agent's property list cannot hold",
+        plain(&path.display().to_string())
+    );
+    Ok(())
+}
+
+/// `launchctl bootstrap`'s exit status while the job it replaces is still stopping, EIO.
+const STILL_STOPPING: i32 = 5;
+
 /// Writes the launch agent for `data_dir` in `home` and loads it, in place of one loaded
 /// already. Refused while `config` sweeps by hand only: the agent would never sweep.
-pub(crate) fn install(home: &Path, data_dir: &DataDir, config: &Config) -> anyhow::Result<PathBuf> {
+pub(crate) fn install(
+    home: &Path,
+    data_dir: &DataDir,
+    config: &Config,
+) -> anyhow::Result<Installed> {
     anyhow::ensure!(
         config.schedule != Schedule::Manual,
         "config.toml sweeps by hand only, so a scheduled run would never sweep: set \
          [schedule] every_hours first"
     );
-    let program = std::env::current_exe().context("find this program's path")?;
+    let program = program()?;
+    let root = root(data_dir)?;
+    writable(&program)?;
+    writable(&root)?;
     let path = plist_path(home);
     let folder = path.parent().expect("the property list is in a folder");
     fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
-    fs::write(&path, property_list(&program, &root(data_dir)?))
+    let replaced = fs::read_to_string(&path)
+        .ok()
+        .as_deref()
+        .and_then(data_folder_of)
+        .filter(|before| Path::new(before) != root);
+    // Removed first, then created new: a link in its place is replaced, never followed.
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove {}", path.display()));
+        }
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, property_list(&program, &root).as_bytes())
+        })
         .with_context(|| format!("write {}", path.display()))?;
     let domain = domain()?;
     // Not loaded is no failure: a first install has nothing to unload.
     launchctl(&["bootout", &format!("{domain}/{LABEL}")])?;
-    let loaded = launchctl(&["bootstrap", &domain, &path.display().to_string()])?;
+    let mut loaded = launchctl(&["bootstrap", &domain, &path.display().to_string()])?;
+    // The job just booted out may still be stopping, a sweep it ran say; then bootstrap fails
+    // with EIO for a moment.
+    for _ in 0..10 {
+        if loaded.code() != Some(STILL_STOPPING) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        loaded = launchctl(&["bootstrap", &domain, &path.display().to_string()])?;
+    }
     anyhow::ensure!(
         loaded.success(),
         "launchctl bootstrap {domain} {} failed; the file is written, and `vigil schedule \
          uninstall` removes it",
         path.display()
     );
-    Ok(path)
+    Ok(Installed { path, replaced })
 }
 
 /// Unloads the launch agent and removes its property list from `home`; returns whether there
@@ -232,6 +317,7 @@ mod tests {
              \t\t<string>sweep</string>\n\t\t<string>--due</string>\n"
         ));
         assert!(list.contains("<key>StartInterval</key>\n\t<integer>900</integer>"));
+        assert!(list.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(list.contains(
             "<key>StandardErrorPath</key>\n\t<string>/Users/me/Library/Application \
              Support/a&amp;b/scheduled-sweep.log</string>"
@@ -242,5 +328,38 @@ mod tests {
     #[test]
     fn xml_escapes_what_would_end_a_text_node() {
         assert_eq!(xml("a<b>&c"), "a&lt;b&gt;&amp;c");
+    }
+
+    #[test]
+    fn text_that_looks_like_an_option_stays_an_argument() {
+        let planted = std::env::temp_dir().join(format!("vigil-planted-{}", std::process::id()));
+        let body = format!("-edo shell script \"touch {}\"", planted.display());
+        let out = osascript(
+            &["on run argv", "return item 2 of argv", "end run"],
+            &["t", &body],
+        )
+        .output()
+        .expect("osascript runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), body);
+        assert!(!planted.exists(), "the body ran as script");
+    }
+
+    #[test]
+    fn the_data_folder_is_read_back_from_the_property_list() {
+        let list = property_list(Path::new("/bin/vigil"), Path::new("/Users/me/a&<b>"));
+        assert_eq!(data_folder_of(&list).as_deref(), Some("/Users/me/a&<b>"));
+        assert_eq!(data_folder_of("<plist/>"), None);
+    }
+
+    #[test]
+    fn a_path_with_a_control_character_is_refused() {
+        assert!(writable(Path::new("/Users/me/vigil")).is_ok());
+        let error = writable(Path::new("/Users/me/a\u{1b}[2Jb")).unwrap_err();
+        assert!(!error.to_string().contains('\u{1b}'), "{error}");
     }
 }
