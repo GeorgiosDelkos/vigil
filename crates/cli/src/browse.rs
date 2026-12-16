@@ -685,7 +685,11 @@ mod tests {
         );
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(press(&mut app, KeyCode::Char('f')), Step::Fix(key(1)));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(press(&mut app, KeyCode::Char('f')), Step::Fix(key(2)));
+        press(&mut app, KeyCode::Home);
         press(&mut app, KeyCode::End);
+        assert_eq!(press(&mut app, KeyCode::Char('f')), Step::Fix(key(2)));
         press(&mut app, KeyCode::Up);
         assert_eq!(press(&mut app, KeyCode::Char('f')), Step::Fix(key(1)));
 
@@ -710,6 +714,11 @@ mod tests {
 
         assert_eq!(press(&mut app, KeyCode::Char('r')), Step::Reload);
         assert_eq!(press(&mut app, KeyCode::Char('x')), Step::Stay);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('c')),
+            Step::Stay,
+            "c alone is no Ctrl-C"
+        );
         assert_eq!(press(&mut app, KeyCode::Char('q')), Step::Quit);
         assert_eq!(press(&mut app, KeyCode::Esc), Step::Quit);
         assert_eq!(
@@ -749,6 +758,13 @@ mod tests {
             Step::MarkFixed(key(2), "upgraded by hand".to_owned())
         );
 
+        press(&mut app, KeyCode::Char('d'));
+        typed(&mut app, "ab");
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Step::Stay
+        );
+        assert!(app.asking.is_none(), "Ctrl-C cancels the line");
         press(&mut app, KeyCode::Char('d'));
         typed(&mut app, "q");
         assert_eq!(
@@ -793,6 +809,14 @@ mod tests {
         let cell = &buffer[(x, u16::try_from(at).expect("short"))];
         assert_eq!(cell.fg, Color::Indexed(203), "critical in its colour");
 
+        let selected = &buffer[(0, u16::try_from(at).expect("short"))];
+        assert!(
+            selected.modifier.contains(Modifier::REVERSED),
+            "the first row is selected"
+        );
+        let next = &buffer[(0, u16::try_from(at + 1).expect("short"))];
+        assert!(!next.modifier.contains(Modifier::REVERSED));
+
         let (plain_text, plain_buffer) = screen(&App::new(app.view, false), 120, 30);
         assert_eq!(plain_text, text, "the same text without colour");
         assert!(
@@ -836,7 +860,7 @@ mod tests {
             counts: vigil_core::popover_view(Vec::new()).counts,
             open,
             to_confirm: Some("1 fix to confirm".to_owned()),
-            dismissed: 2,
+            dismissed: usize::from(fix_all) * 2,
             fix_all: fix_all.then(|| "Fix all 2".to_owned()),
             warning: Some("NVD for 3 products".to_owned()),
         }
@@ -858,7 +882,6 @@ mod tests {
             "12 components checked",
             "not fully checked: NVD for 3 products",
             "1 fix to confirm",
-            "2 dismissed",
             "CVE-2024-3094 in xz 5.6.0",
         ] {
             assert!(text.contains(part), "{part:?} in:\n{text}");
@@ -867,6 +890,7 @@ mod tests {
             !text.contains("CVE-2025-0001"),
             "another target's item:\n{text}"
         );
+        assert!(!text.contains("dismissed"), "none dismissed here:\n{text}");
         assert_eq!(press(&mut app, KeyCode::Char('f')), Step::Stay);
         assert!(
             app.message
@@ -880,6 +904,7 @@ mod tests {
             text.contains("Fix all 2: f runs them, asking first"),
             "{text}"
         );
+        assert!(text.contains("2 dismissed"), "{text}");
         assert!(text.contains("CVE-2025-0001"), "{text}");
         assert_eq!(
             press(&mut app, KeyCode::Char('f')),
@@ -890,6 +915,94 @@ mod tests {
         press(&mut app, KeyCode::PageUp);
         press(&mut app, KeyCode::PageUp);
         assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn a_count_above_zero_is_in_its_colour() {
+        let mut app = app(true);
+        app.view.counts.critical = 2;
+        let (text, buffer) = screen(&app, 120, 30);
+        let head = text.lines().next().expect("the head");
+        let colour_at = |word: &str| {
+            let x = head.find(word).expect("in the head");
+            buffer[(u16::try_from(head[..x].chars().count()).expect("narrow"), 0)].fg
+        };
+        assert_eq!(colour_at("critical 2"), Color::Indexed(203));
+        assert_eq!(colour_at("high 0"), Color::Reset, "a zero stays plain");
+    }
+
+    /// Actions that only note what they were asked.
+    #[derive(Default)]
+    struct Noted(Vec<String>);
+
+    impl Actions for Noted {
+        fn view(&mut self) -> anyhow::Result<PopoverView> {
+            self.0.push("view".to_owned());
+            Ok(vigil_core::popover_view(Vec::new()))
+        }
+
+        fn dismiss(&mut self, key: FindingKey, reason: &str) -> anyhow::Result<String> {
+            self.0.push(format!("dismiss {key} {reason}"));
+            Ok("dismissed it".to_owned())
+        }
+
+        fn mark_fixed(&mut self, key: FindingKey, note: &str) -> anyhow::Result<String> {
+            self.0.push(format!("mark {key} {note}"));
+            anyhow::bail!("cannot \u{1b}[31m mark")
+        }
+
+        fn fix(&mut self, _: FindingKey) -> anyhow::Result<()> {
+            unreachable!("not at a terminal")
+        }
+
+        fn fix_all(&mut self, _: &str) -> anyhow::Result<()> {
+            unreachable!("not at a terminal")
+        }
+    }
+
+    #[test]
+    fn a_step_is_done_then_the_view_read_again_and_what_it_did_said() {
+        let mut app = app(false);
+        let mut noted = Noted::default();
+        assert!(act(&mut app, &mut noted, Step::Stay).is_none());
+        assert!(noted.0.is_empty(), "nothing done, nothing read");
+        assert!(matches!(
+            act(&mut app, &mut noted, Step::Quit),
+            Some(Ok(()))
+        ));
+
+        assert!(
+            act(
+                &mut app,
+                &mut noted,
+                Step::Dismiss(key(1), "why".to_owned())
+            )
+            .is_none()
+        );
+        assert_eq!(noted.0, ["dismiss 0000000000000001 why", "view"]);
+        assert_eq!(app.message.as_deref(), Some("dismissed it"));
+        assert!(app.view.items.is_empty(), "the view read again");
+
+        // As the key that asks for it does.
+        app.message = None;
+        assert!(act(&mut app, &mut noted, Step::Reload).is_none());
+        assert_eq!(app.message, None, "a reload says nothing");
+        let (text, _) = screen(&app, 120, 20);
+        assert!(text.contains("q quit"), "{text}");
+
+        assert!(
+            act(
+                &mut app,
+                &mut noted,
+                Step::MarkFixed(key(1), "n".to_owned())
+            )
+            .is_none()
+        );
+        let said = app.message.clone().unwrap_or_default();
+        assert!(
+            said.starts_with("error: cannot") && !said.contains('\u{1b}'),
+            "{said:?}"
+        );
     }
 
     #[test]

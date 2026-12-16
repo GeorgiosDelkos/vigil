@@ -145,6 +145,9 @@ fn keys_dismiss_an_item_and_a_fix_still_asks_first() {
     let dismissals = fs::read_to_string(sandbox.path().join("data/state/dismissals.json"))
         .expect("the dismissal was saved");
     assert!(dismissals.contains("patched upstream"), "{dismissals}");
+    // The screen left once for the fix and once at the end, and for nothing else.
+    let shown = screen.shown();
+    assert_eq!(shown.matches(LEAVE_SCREEN).count(), 2, "{shown:?}");
 }
 
 /// What switches the terminal back from the alternate screen.
