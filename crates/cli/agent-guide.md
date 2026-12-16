@@ -66,6 +66,7 @@ Every `--json` document has these fields:
 | `vigil sweep [--target <target>]` | `reports` | Takes minutes: it runs the coding agent. A target is `mac`, `github:<owner>/<name>` or `server:<name>` |
 | `vigil sweep --due` | `due`, `reports`, `plan` | Only the targets the schedule says are due; nothing when none is |
 | `vigil status` | `overview`, `plan` | Start here: what needs the person, by severity, each target, fixes waiting for a sweep to confirm them |
+| `vigil browse` | (none) | Full screen, for a person at a terminal; refused without one and with `--json` |
 | `vigil findings` | `targets` | Every open finding and issue, with its `key` |
 | `vigil show <key>` | `item`, and `reported` for a fix waiting for a sweep to confirm it | One finding in full: what is affected, where, why, the evidence, its advisories, and the fix with its exact commands |
 | `vigil report --terminal` | `overview`, `components` | The whole report; `vigil report` writes `report.html` instead (`path`) |

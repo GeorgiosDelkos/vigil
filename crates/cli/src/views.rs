@@ -22,6 +22,7 @@ use vigil_core::PlanView;
 use vigil_core::PopoverView;
 use vigil_core::ReportedFix;
 use vigil_core::Severity;
+use vigil_core::TargetLine;
 use vigil_core::advisory_url;
 use vigil_core::first_fix;
 use vigil_core::items;
@@ -164,6 +165,43 @@ pub(crate) fn item(s: &mut Styled, item: &Listed) {
             s.add("                    ");
             fix_line(s, state);
         }
+    }
+}
+
+/// One target in full: what its newest sweep checked and when, what may be missing, what waits,
+/// and each of its open `items`.
+pub(crate) fn target(s: &mut Styled, target: &TargetLine, items: &[&Listed]) {
+    s.paint(Paint::Heading, &target.label).add("\n");
+    let swept = target.swept.map_or_else(
+        || "never swept".to_owned(),
+        |at| format!("last sweep {}", report_time(at)),
+    );
+    s.paint(Paint::Dim, &swept);
+    if let Some(checked) = &target.checked {
+        s.paint(Paint::Dim, &format!(", {checked}"));
+    }
+    s.add("\n");
+    if let Some(warning) = &target.warning {
+        s.paint(Paint::Warning, "not fully checked:")
+            .add(&format!(" {}\n", one(warning)));
+    }
+    if let Some(waiting) = &target.to_confirm {
+        s.add(&format!("{}\n", one(waiting)));
+    }
+    if target.dismissed > 0 {
+        s.paint(Paint::Dim, &format!("{} dismissed", target.dismissed))
+            .add("\n");
+    }
+    if let Some(all) = &target.fix_all {
+        s.paint(Paint::Command, &format!("{all}: f runs them, asking first"))
+            .add("\n");
+    }
+    s.add("\n");
+    if items.is_empty() {
+        s.add("Nothing is open.\n");
+    }
+    for listed in items {
+        item(s, listed);
     }
 }
 
