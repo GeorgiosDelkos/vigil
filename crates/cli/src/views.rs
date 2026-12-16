@@ -1379,4 +1379,130 @@ mod tests {
             "a zero stays plain: {text:?}"
         );
     }
+
+    /// What `paint` makes of `text` in colour.
+    fn painted(paint: Paint, text: &str) -> String {
+        let mut styled = Styled::new(true);
+        styled.paint(paint, text);
+        styled.into_string()
+    }
+
+    /// A target `label` with open items of each severity as `counts` gives them.
+    fn counted(
+        label: &str,
+        (critical, high, medium, low): (usize, usize, usize, usize),
+    ) -> TargetLine {
+        let mut counts = vigil_core::popover_view(Vec::new()).counts;
+        counts.critical = critical;
+        counts.high = high;
+        counts.medium = medium;
+        counts.low = low;
+        TargetLine {
+            key: label.to_owned(),
+            label: label.to_owned(),
+            kind: vigil_core::TargetKind::Server,
+            swept: None,
+            checked: None,
+            counts,
+            open: critical + high + medium + low,
+            to_confirm: None,
+            dismissed: 0,
+            fix_all: None,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn the_targets_table_colours_only_counts_above_zero_and_ends_no_line_with_spaces() {
+        let mut view = vigil_core::popover_view(Vec::new());
+        view.targets = vec![counted("web", (1, 0, 2, 0)), counted("db", (0, 3, 0, 4))];
+        let mut styled = Styled::new(true);
+        targets(&mut styled, &view);
+        let text = styled.into_string();
+        // Each column is as wide as its title, the numbers on the right, two spaces after.
+        assert!(
+            text.contains(&painted(Paint::Heading, "web     ")),
+            "{text:?}"
+        );
+        for (paint, hot, cold) in [
+            (Paint::Critical, "       1  ", "       0  "),
+            (Paint::High, "   3  ", "   0  "),
+            (Paint::Medium, "     2  ", "     0  "),
+            (Paint::Low, "  4  ", "  0  "),
+        ] {
+            assert!(text.contains(&painted(paint, hot)), "{hot:?} in {text:?}");
+            assert!(
+                !text.contains(&painted(paint, cold)),
+                "{cold:?} in {text:?}"
+            );
+        }
+
+        let text = plain(|s| targets(s, &view));
+        for line in text.lines() {
+            assert!(!line.ends_with(' '), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_report_head_marks_only_what_is_hot_and_above_zero() {
+        let mut view = vigil_core::popover_view(Vec::new());
+        view.needs_you = 2;
+        view.dismissed = 5;
+        let mut styled = Styled::new(true);
+        report_head(&mut styled, &view, 7, "5 Nov 2026, 12:00 UTC");
+        let text = styled.into_string();
+        assert!(text.contains(&painted(Paint::Exploited, "2")), "{text:?}");
+        // Exploited in the wild is hot but none, and dismissed is not hot.
+        assert!(!text.contains(&painted(Paint::Exploited, "0")), "{text:?}");
+        assert!(!text.contains(&painted(Paint::Exploited, "5")), "{text:?}");
+        assert!(text.contains(&painted(Paint::Heading, "5")), "{text:?}");
+
+        let text = plain(|s| report_head(s, &view, 7, "5 Nov 2026, 12:00 UTC"));
+        assert!(
+            text.contains(
+                "\n2 need you · 0 exploited in the wild · 0 open in all · 0 fixed in 30 days · 5 \
+                 dismissed\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_report_separates_the_items_of_a_group_and_lists_recent_fixes() {
+        let mut view = vigil_core::popover_view(Vec::new());
+        view.items = vec![
+            listed(
+                ffmpeg("0000000000000001", &["CVE-2026-1001"], "Upgrade it."),
+                Vec::new(),
+            ),
+            listed(
+                ffmpeg("0000000000000002", &["CVE-2026-1002"], "Upgrade it."),
+                Vec::new(),
+            ),
+        ];
+        let text = plain(|s| report(s, &view, 7, "5 Nov 2026, 12:00 UTC"));
+        assert_eq!(text.matches(&"·".repeat(40)).count(), 1, "{text}");
+        assert!(!text.contains("Fixed in the last 30 days"), "{text}");
+
+        let latest = Latest {
+            target: "mac".to_owned(),
+            swept: Some(jiff::Timestamp::now()),
+            components: 3,
+            open: Vec::new(),
+            fixed: vec![Fixed {
+                key: "0000000000000003".parse().unwrap(),
+                title: "zlib is old".to_owned(),
+                fixed_at: jiff::Timestamp::now(),
+                summary: "upgraded zlib".to_owned(),
+                pull_request: None,
+            }],
+            dismissed: 0,
+            unchecked: vigil_core::Unchecked::default(),
+            problem: None,
+        };
+        let view = vigil_core::popover_view(vec![latest]);
+        let text = plain(|s| report(s, &view, 3, "5 Nov 2026, 12:00 UTC"));
+        assert!(text.contains("Fixed in the last 30 days"), "{text}");
+        assert!(text.contains("zlib is old"), "{text}");
+    }
 }

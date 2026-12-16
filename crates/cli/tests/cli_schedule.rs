@@ -334,3 +334,24 @@ fn a_launch_agent_that_cannot_be_removed_is_a_failure() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn installing_over_a_launch_agent_that_cannot_be_removed_says_so() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    assert!(sandbox.cli("ok", &["schedule", "install"]).status.success());
+    let agents = sandbox.path().join("Library/LaunchAgents");
+    let plist = agents.join("io.github.georgiosdelkos.vigil.cli.sweep.plist");
+    let before = std::fs::read_to_string(&plist).unwrap();
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = sandbox.cli("ok", &["schedule", "install"]);
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("remove {}", plist.display())),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&plist).unwrap(), before);
+}

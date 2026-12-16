@@ -104,6 +104,10 @@ case "$mode:$n" in
   no-pr:*) echo '{"outcome": "fixed", "summary": "pinned the action"}' > result.json ;;
   crash:*) exit 3 ;;
   hang:*|second-hangs:2) sleep 60 & echo $! > "$CLAUDE_FAKE_COUNTER.child"; wait ;;
+  hang-stubborn:*)
+    # Ignores SIGTERM, so a cancel waits out the grace period before SIGKILL.
+    trap '' TERM
+    sleep 60 & echo $! > "$CLAUDE_FAKE_COUNTER.child"; wait ;;
   second-hangs:*) echo '{"findings": [], "issues": []}' > findings.json ;;
   late-crash:*) echo '{"findings": [], "issues": []}' > findings.json; exit 3 ;;
   server-issues:*)
