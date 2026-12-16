@@ -395,6 +395,8 @@ The `vigil` CLI uses the same core and the same files as the app.
 |---|---|
 | `vigil init` | Create the data folder and a default `config.toml` |
 | `vigil config` | Validate `config.toml` and print what a sweep would cover |
+| `vigil set agent \| schedule \| review \| history \| model \| job ...` | Change a setting as the app's settings do: `set agent claude`, `set schedule 6` (or `manual`), `set review off`, `set history 2025-01-31`, `set model claude <model>` (or `default`), `set job fix claude --effort max`. The file keeps its comments; a change that would make it invalid writes nothing |
+| `vigil target add \| remove folder \| repo \| server <value>` | Add or remove a folder searched for lockfiles, a repository (`owner/name`), or a server (an alias from `~/.ssh/config`) |
 | `vigil inventory` | List what is installed on this Mac, one JSON object per line |
 | `vigil advisories --package npm:lodash --product openssl` | Fetch advisories for packages and NVD products |
 | `vigil sweep [--target mac \| github:<owner>/<name> \| server:<name>]` | Sweep every target, or one |
