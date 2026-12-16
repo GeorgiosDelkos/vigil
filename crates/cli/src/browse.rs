@@ -250,8 +250,11 @@ impl App {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Step::Stay;
             }
-            // Only what prints: a pasted control character never reaches the line.
-            KeyCode::Char(c) if !c.is_control() && line.chars().count() < ASK_LIMIT => {
+            // Only what prints and shows as itself: a pasted control, bidi or invisible
+            // character never reaches the line.
+            KeyCode::Char(c)
+                if plain(&c.to_string()) == c.to_string() && line.chars().count() < ASK_LIMIT =>
+            {
                 line.push(c);
             }
             _ => {}
@@ -460,6 +463,23 @@ impl App {
     }
 }
 
+/// Whether the screen is up: raw mode and the alternate screen are on.
+static SCREEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Puts the terminal back as it was when the screen is up; for a signal that ends the process.
+pub(crate) fn leave_screen() {
+    if SCREEN_UP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        ratatui::restore();
+    }
+}
+
+/// Starts the screen.
+fn enter_screen() -> anyhow::Result<ratatui::DefaultTerminal> {
+    let terminal = ratatui::try_init()?;
+    SCREEN_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(terminal)
+}
+
 /// What the screen asks of the rest of the CLI: the view as it is now, and what its keys do.
 pub(crate) trait Actions {
     /// The view as the files have it now.
@@ -484,7 +504,7 @@ pub(crate) fn run(actions: &mut impl Actions, colour: bool) -> anyhow::Result<()
         "vigil browse needs a terminal; `vigil status` and `vigil findings` print what it shows"
     );
     let mut app = App::new(actions.view()?, colour);
-    let mut terminal = ratatui::try_init()?;
+    let mut terminal = enter_screen()?;
     let ended = (|| -> anyhow::Result<()> {
         loop {
             terminal.draw(|frame| app.draw(frame))?;
@@ -495,16 +515,16 @@ pub(crate) fn run(actions: &mut impl Actions, colour: bool) -> anyhow::Result<()
             let step = app.key(key);
             let fixing = matches!(step, Step::Fix(_) | Step::FixAll(_));
             if fixing {
-                ratatui::restore();
+                leave_screen();
             }
             match act(&mut app, actions, step) {
                 Some(ended) => return ended,
-                None if fixing => terminal = ratatui::try_init()?,
+                None if fixing => terminal = enter_screen()?,
                 None => {}
             }
         }
     })();
-    ratatui::restore();
+    leave_screen();
     ended
 }
 
@@ -705,7 +725,7 @@ mod tests {
         press(&mut app, KeyCode::Char('d'));
         typed(&mut app, "patchedq");
         assert_eq!(press(&mut app, KeyCode::Backspace), Step::Stay);
-        typed(&mut app, "\u{1b}\u{7}");
+        typed(&mut app, "\u{1b}\u{7}\u{202e}\u{200b}");
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             Step::Dismiss(key(2), "patched".to_owned())

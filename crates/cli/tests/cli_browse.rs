@@ -32,6 +32,9 @@ impl Screen {
     fn start(command: &Command, dir: &Path) -> Self {
         let shown = dir.join("screen.out");
         let code = dir.join("screen.code");
+        for left in [&shown, &code] {
+            drop(fs::remove_file(left));
+        }
         let mut script = Command::new("/usr/bin/script");
         script
             // -t 0: the transcript is written as it comes, not every 30 seconds.
@@ -87,7 +90,7 @@ impl Screen {
     }
 
     /// The exit code once it has ended.
-    fn ended(mut self) -> i32 {
+    fn ended(&mut self) -> i32 {
         let deadline = Instant::now() + Duration::from_secs(60);
         let code = loop {
             if let Ok(text) = fs::read_to_string(&self.code) {
@@ -142,6 +145,51 @@ fn keys_dismiss_an_item_and_a_fix_still_asks_first() {
     let dismissals = fs::read_to_string(sandbox.path().join("data/state/dismissals.json"))
         .expect("the dismissal was saved");
     assert!(dismissals.contains("patched upstream"), "{dismissals}");
+}
+
+/// What switches the terminal back from the alternate screen.
+const LEAVE_SCREEN: &str = "\u{1b}[?1049l";
+
+#[test]
+fn ctrl_c_after_a_fix_still_quits_and_puts_the_terminal_back() {
+    let sandbox =
+        Sandbox::new("agent = \"claude\"\n\n[[servers]]\nname = \"web\"\nssh = \"web\"\n");
+    assert!(sandbox.sweep("server-issues").status.success());
+
+    let mut screen = Screen::start(sandbox.command("ok").arg("browse"), sandbox.path());
+    screen.wait_for("quit", 0);
+    screen.press("m");
+    screen.wait_for("What", 0);
+    screen.press("upgraded by hand\r");
+    screen.wait_for("marked", 0);
+    // A fix declined, then another asked: Ctrl-C at its question ends the program, as no job
+    // runs, instead of cancelling the one that ended.
+    screen.press("f");
+    screen.wait_for("[y/N]", 0);
+    screen.press("n\r");
+    screen.wait_for("press Enter to return", 0);
+    screen.press("\r");
+    screen.wait_for(ENTER_SCREEN, 1);
+    screen.press("f");
+    screen.wait_for("[y/N]", 1);
+    screen.press("\u{3}");
+    assert_eq!(screen.ended(), 130);
+    let shown = screen.shown();
+    assert!(!shown.contains("stopping"), "{shown}");
+    let fixes = fs::read_to_string(sandbox.path().join("data/state/fixes.jsonl"))
+        .expect("the mark was saved");
+    assert!(fixes.contains("upgraded by hand"), "{fixes}");
+
+    // Ctrl-C while the screen is up is a key: it quits and puts the terminal back.
+    let mut screen = Screen::start(sandbox.command("ok").arg("browse"), sandbox.path());
+    screen.wait_for("quit", 0);
+    screen.press("\u{3}");
+    assert_eq!(screen.ended(), 0);
+    let shown = screen.shown();
+    assert!(
+        shown.rfind(LEAVE_SCREEN) > shown.rfind(ENTER_SCREEN),
+        "the terminal is back: {shown:?}"
+    );
 }
 
 #[test]

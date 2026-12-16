@@ -496,15 +496,10 @@ fn cancelled(what: &str) -> anyhow::Error {
 /// The cancel request of the job running now, which Ctrl-C makes: none between jobs.
 static RUNNING: std::sync::Mutex<Option<Cancel>> = std::sync::Mutex::new(None);
 
-/// A cancel request that Ctrl-C makes, for the job about to run. The agent runs in its own
-/// process group, so the terminal's Ctrl-C reaches only this process, which then stops the
-/// agent and everything it started and cleans up: a few seconds at most. `kill` and a closed
-/// terminal cancel it too. A second one exits at once; the core's watchdog then stops the
-/// agent within a few seconds, and the next sweep removes the unfinished folder.
-///
-/// The handler is installed once, as it can be, and each call gives it a fresh request: `vigil
-/// browse` runs one fix after another.
-fn cancel_on_ctrl_c() -> anyhow::Result<Cancel> {
+/// Ctrl-C's handler, installed once, as it can be. With a job running it cancels the job;
+/// with none it exits 130, as the default handler would, putting the terminal back first when
+/// `vigil browse` has it full screen.
+fn handle_ctrl_c() -> anyhow::Result<()> {
     static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     INSTALLED
         .get_or_init(|| {
@@ -515,20 +510,53 @@ fn cancel_on_ctrl_c() -> anyhow::Result<Cancel> {
                         status("stopping; Ctrl-C again to quit at once");
                         cancel.cancel();
                     }
-                    // 128 + SIGINT, the shell's code for a command stopped by Ctrl-C.
-                    _ => std::process::exit(130),
+                    _ => {
+                        browse::leave_screen();
+                        // 128 + SIGINT, the shell's code for a command stopped by Ctrl-C.
+                        std::process::exit(130);
+                    }
                 }
             })
             .map_err(|e| e.to_string())
         })
         .clone()
         .map_err(anyhow::Error::msg)
-        .context("handle Ctrl-C")?;
+        .context("handle Ctrl-C")
+}
+
+/// A cancel request that Ctrl-C makes, for the job about to run, until it is dropped. The
+/// agent runs in its own process group, so the terminal's Ctrl-C reaches only this process,
+/// which then stops the agent and everything it started and cleans up: a few seconds at most.
+/// `kill` and a closed terminal cancel it too. A second one exits at once; the core's watchdog
+/// then stops the agent within a few seconds, and the next sweep removes the unfinished folder.
+fn cancel_on_ctrl_c() -> anyhow::Result<Armed> {
+    handle_ctrl_c()?;
     let cancel = Cancel::new();
     *RUNNING
         .lock()
         .map_err(|_| anyhow::anyhow!("handle Ctrl-C"))? = Some(cancel.clone());
-    Ok(cancel)
+    Ok(Armed(cancel))
+}
+
+/// The cancel request Ctrl-C makes while it lives; once it is dropped, Ctrl-C exits again, so
+/// one job's request never swallows a Ctrl-C meant for what follows (`vigil browse` runs one
+/// fix after another).
+struct Armed(Cancel);
+
+impl std::ops::Deref for Armed {
+    type Target = Cancel;
+
+    fn deref(&self) -> &Cancel {
+        &self.0
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        if let Ok(mut running) = RUNNING.lock() {
+            *running = None;
+        }
+    }
 }
 
 /// `vigil browse`, in colour as the styled output is.
@@ -538,6 +566,8 @@ fn show_browse(data_dir: &DataDir, out: &mut Out) -> anyhow::Result<()> {
         "vigil browse has no JSON; `vigil status --json` gives the view it shows"
     );
     let colour = style::colour(false);
+    // Before the screen is up: a signal then puts the terminal back before it exits.
+    handle_ctrl_c()?;
     browse::run(&mut Browsing { data_dir, out }, colour)
 }
 
@@ -777,7 +807,7 @@ fn apply(
             } => status(&format!("fix run {index} of {count}: {target}")),
             ApplyProgress::Fix(_) => {}
         },
-        &cancel_on_ctrl_c()?,
+        &*cancel_on_ctrl_c()?,
     ) {
         Err(ApplyError::Cancelled) => return Err(cancelled("applying the plan")),
         Err(error @ ApplyError::Unattended { .. }) => {
