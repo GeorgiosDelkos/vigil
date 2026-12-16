@@ -287,6 +287,22 @@ Settings, add project folders, repositories and servers (this Mac is always swep
 
 ### Only the command-line tool
 
+**With a coding agent.** Point the agent at the guide that comes with each release:
+
+> Read https://github.com/GeorgiosDelkos/vigil/releases/latest/download/vigil-agent-guide.md and set up Vigil for me.
+
+The guide takes the agent through each step:
+- installing Vigil
+- choosing the coding agent and the targets
+- the first sweep
+- explaining what it found
+- the plan
+- confirming the fixes
+- a schedule
+
+The agent asks you about each choice. It leaves every fix, and every login, for you to run
+yourself. Once Vigil is installed, `vigil agent-guide` prints the same guide.
+
 Vigil also works without the menu-bar app: the `vigil` command does everything the app does,
 from a terminal or for a coding agent you point at it, with the same data folder and the same
 safety model. Each release from 0.8.0 on carries it as a universal binary, signed with the
