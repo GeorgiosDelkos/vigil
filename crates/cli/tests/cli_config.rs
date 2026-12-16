@@ -99,7 +99,7 @@ fn default_config_summary() {
     let out = run(tmp.path(), &["config"]);
     assert_eq!(
         text(&out.stdout),
-        "agent: none (set `agent` in config.toml)\nschedule: manual\nhistory: all\n"
+        "agent: none (`vigil set agent <AGENT>` chooses one)\nschedule: manual\nhistory: all\n"
     );
 }
 

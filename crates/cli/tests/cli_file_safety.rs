@@ -308,6 +308,30 @@ fn steps(key: &str, other: &str) -> Vec<Step> {
         step("ok", &["undismiss", other], None, ""),
         step("ok", &["fixed", other, "--note", "by hand"], None, ""),
         step("ok", &["sweep", "--target", "server:web"], None, ""),
+        step("ok", &["set", "schedule", "6"], None, ""),
+        step(
+            "ok",
+            &["set", "model", "claude", "claude-opus-5-5"],
+            None,
+            "",
+        ),
+        step("ok", &["set", "history", "2025-01-31"], None, ""),
+        step("ok", &["set", "history", "yesterday"], None, "history"),
+        step("ok", &["target", "add", "repo", "o/r"], None, ""),
+        step("ok", &["target", "remove", "repo", "o/r"], None, ""),
+        step("ok", &["target", "add", "folder", "~/code"], None, ""),
+        step("ok", &["target", "remove", "folder", "~/code"], None, ""),
+        step("ok", &["set", "schedule", "manual"], None, ""),
+        step("ok", &["set", "agent", "claude"], None, ""),
+        step("ok", &["set", "review", "off"], None, ""),
+        step(
+            "ok",
+            &["set", "job", "fix", "claude", "--effort", "high"],
+            None,
+            "",
+        ),
+        step("ok", &["target", "add", "server", "extra"], None, ""),
+        step("ok", &["target", "remove", "server", "extra"], None, ""),
     ]
 }
 

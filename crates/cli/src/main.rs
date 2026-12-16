@@ -1,5 +1,6 @@
 //! Command-line interface to Vigil.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io::IsTerminal as _;
 use std::path::Path;
@@ -38,10 +39,12 @@ use vigil_core::Product;
 use vigil_core::Report;
 use vigil_core::ReviewError;
 use vigil_core::RunView;
+use vigil_core::Setting;
 use vigil_core::SshConn;
 use vigil_core::SweepError;
 use vigil_core::SweepsLock;
 use vigil_core::Targets;
+use vigil_core::Unattended;
 use vigil_core::UsageSummary;
 use vigil_core::alert_notification;
 use vigil_core::alerts;
@@ -65,6 +68,7 @@ use vigil_core::review;
 use vigil_core::run_apply;
 use vigil_core::run_fix;
 use vigil_core::run_fix_all;
+use vigil_core::save_setting;
 use vigil_core::sweep;
 use vigil_core::undismiss;
 use vigil_core::usage_summary;
@@ -80,6 +84,7 @@ use crate::output::warn;
 mod exit;
 mod output;
 mod schedule;
+mod settings;
 mod style;
 mod views;
 
@@ -165,6 +170,19 @@ enum Command {
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
+    },
+    /// Change a setting in config.toml, as the app's settings do, and print the config as it
+    /// now is. The file keeps its comments and layout; a change that would make it invalid is
+    /// refused, and nothing is written.
+    Set {
+        #[command(subcommand)]
+        setting: settings::SetAction,
+    },
+    /// Add or remove a target to sweep, a folder, a repository or a server, as the app's
+    /// settings do, and print the config as it now is.
+    Target {
+        #[command(subcommand)]
+        action: settings::TargetAction,
     },
     /// What needs you: open items by severity, each target, fixes waiting for a sweep to
     /// confirm them, and a plan waiting to be applied.
@@ -342,6 +360,8 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
             every_verdict(&run_sweep(&data_dir, &config, targets, &cancel, out)?)?;
         }
         Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
+        Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
+        Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -1134,6 +1154,35 @@ fn home() -> anyhow::Result<PathBuf> {
     std::env::home_dir().context("cannot find the home directory; set HOME")
 }
 
+/// Makes the change `change` gives for the config as it is, when it is valid, in the config of
+/// `data_dir`, and prints the config as it now is.
+fn save(
+    data_dir: &DataDir,
+    change: impl FnOnce(Option<&Config>) -> Setting,
+    out: &mut Out,
+) -> anyhow::Result<()> {
+    // The core would write a default config with the change, through a link that points at
+    // nothing too; `vigil init` makes it, so the data folder is one place, as for every other
+    // command.
+    let file = data_dir.config_file();
+    match std::fs::symlink_metadata(&file) {
+        Err(_) => anyhow::bail!("{} does not exist; run `vigil init` first", file.display()),
+        Ok(link) if link.is_symlink() && !file.exists() => anyhow::bail!(
+            "{} is a link to a file that does not exist; fix or remove it first",
+            file.display()
+        ),
+        Ok(_) => {}
+    }
+    let before = load_config(data_dir).ok();
+    let config = save_setting(data_dir, &home()?, &change(before.as_ref()))?;
+    if before.as_ref() == Some(&config) {
+        status("nothing changed: config.toml said so already");
+    }
+    out.text(&summary(&config));
+    out.set("config", config_json(&config))?;
+    Ok(())
+}
+
 fn load_config(data_dir: &DataDir) -> anyhow::Result<Config> {
     Config::load(&data_dir.config_file(), &home()?).map_err(|e| match e {
         LoadConfigError::Missing { .. } => anyhow::Error::new(e).context("run `vigil init` first"),
@@ -1144,7 +1193,7 @@ fn load_config(data_dir: &DataDir) -> anyhow::Result<Config> {
 /// Renders the parts of `config` a sweep acts on, one line each.
 fn summary(config: &Config) -> String {
     let agent = config.agent.map_or_else(
-        || "none (set `agent` in config.toml)".to_owned(),
+        || "none (`vigil set agent <AGENT>` chooses one)".to_owned(),
         |a| a.to_string(),
     );
     let schedule = config.schedule.to_string();
@@ -1157,7 +1206,24 @@ fn summary(config: &Config) -> String {
     if let Some(agent) = config.agent {
         out.push_str(&models(config, agent));
     }
-    out.push_str(&format!("schedule: {schedule}\nhistory: {history}\n"));
+    out.push_str(&format!("schedule: {schedule}\n"));
+    // Each only when it is not the default.
+    if !config.review_after_sweep {
+        out.push_str("review after a scheduled sweep: off\n");
+    }
+    match &config.unattended {
+        Unattended::Off => {}
+        Unattended::All => out.push_str("unattended fixes: every target\n"),
+        Unattended::Targets(targets) => out.push_str(&format!(
+            "unattended fixes: {}\n",
+            if targets.is_empty() {
+                "none".to_owned()
+            } else {
+                targets.iter().cloned().collect::<Vec<_>>().join(", ")
+            }
+        )),
+    }
+    out.push_str(&format!("history: {history}\n"));
     for dir in &config.project_dirs {
         out.push_str(&format!("mac project dir: {}\n", dir.display()));
     }
@@ -1212,7 +1278,22 @@ fn config_json(config: &Config) -> serde_json::Value {
         "agent": config.agent.map(AgentKind::binary),
         "model": config.agent.and_then(|agent| config.models.get(&agent)).map(ToString::to_string),
         "schedule": config.schedule.to_string(),
+        "review_after_sweep": config.review_after_sweep,
         "history": history,
+        "models": config.models.iter()
+            .map(|(agent, model)| (agent.binary(), model.to_string()))
+            .collect::<BTreeMap<_, _>>(),
+        "jobs": config.jobs.iter().map(|((job, agent), own)| serde_json::json!({
+            "job": job.name(),
+            "agent": agent.binary(),
+            "model": own.model.as_ref().map(ToString::to_string),
+            "effort": own.effort.as_ref().map(ToString::to_string),
+        })).collect::<Vec<_>>(),
+        "unattended": match &config.unattended {
+            Unattended::Off => serde_json::json!({"fixes": false, "targets": null}),
+            Unattended::All => serde_json::json!({"fixes": true, "targets": null}),
+            Unattended::Targets(targets) => serde_json::json!({"fixes": true, "targets": targets}),
+        },
         "project_dirs": config.project_dirs,
         "repos": config.repos.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "servers": config.servers.iter().map(|server| serde_json::json!({
@@ -1252,6 +1333,11 @@ fn models(config: &Config, agent: AgentKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_is_defined_as_clap_expects() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+    }
 
     #[test]
     fn any_failure_makes_the_output_incomplete() {
