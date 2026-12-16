@@ -50,7 +50,7 @@ Every `--json` document has these fields:
 |---|---|---|
 | `vigil init` | `config_file` | Creates the data folder and a default `config.toml` |
 | `vigil config` | `config` | What a sweep covers: agent, schedule, folders, repositories, servers, models |
-| `vigil set ...` | `config` | `set agent claude`, `set schedule 6` (or `manual`), `set review off`, `set history 2025-01-31`, `set model <agent> <model>` (or `default`), `set job fix <agent> --effort max` |
+| `vigil set ...` | `config` | Changes one setting: `set agent claude`, `set schedule 6` (or `manual`), `set review off`, `set history 2025-01-31`, `set model <agent> <model>` (or `default`), `set job fix <agent> --effort max` |
 | `vigil target add\|remove folder\|repo\|server <value>` | `config` | A folder searched for lockfiles, `owner/name`, or an alias from `~/.ssh/config` |
 | `vigil inventory` | (JSON Lines) | What is installed on this Mac, one package per line |
 | `vigil advisories --package <ecosystem:name> --product <[vendor:]name>` | (JSON Lines) | Advisories for packages and NVD products, one per line |

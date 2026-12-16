@@ -366,12 +366,17 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
             every_verdict(&run_sweep(&data_dir, &config, targets, &cancel, out)?)?;
         }
         Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
+<<<<<<< HEAD
         Command::Set { setting } => save(&data_dir, &setting.setting(), out)?,
         Command::Target { action } => save(&data_dir, &action.setting(), out)?,
         Command::AgentGuide => {
             out.text(GUIDE.trim_end());
             out.set("guide", GUIDE)?;
         }
+=======
+        Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
+        Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
+>>>>>>> origin/cli-settings
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -1164,16 +1169,30 @@ fn home() -> anyhow::Result<PathBuf> {
     std::env::home_dir().context("cannot find the home directory; set HOME")
 }
 
-/// Changes `setting` in the config of `data_dir` and prints the config as it now is.
-fn save(data_dir: &DataDir, setting: &Setting, out: &mut Out) -> anyhow::Result<()> {
-    // The core would write a default config with the change; `vigil init` makes it, so the
-    // data folder is one place, as for every other command.
-    anyhow::ensure!(
-        data_dir.config_file().exists(),
-        "{} does not exist; run `vigil init` first",
-        data_dir.config_file().display()
-    );
-    let config = save_setting(data_dir, &home()?, setting)?;
+/// Makes the change `change` gives for the config as it is, when it is valid, in the config of
+/// `data_dir`, and prints the config as it now is.
+fn save(
+    data_dir: &DataDir,
+    change: impl FnOnce(Option<&Config>) -> Setting,
+    out: &mut Out,
+) -> anyhow::Result<()> {
+    // The core would write a default config with the change, through a link that points at
+    // nothing too; `vigil init` makes it, so the data folder is one place, as for every other
+    // command.
+    let file = data_dir.config_file();
+    match std::fs::symlink_metadata(&file) {
+        Err(_) => anyhow::bail!("{} does not exist; run `vigil init` first", file.display()),
+        Ok(link) if link.is_symlink() && !file.exists() => anyhow::bail!(
+            "{} is a link to a file that does not exist; fix or remove it first",
+            file.display()
+        ),
+        Ok(_) => {}
+    }
+    let before = load_config(data_dir).ok();
+    let config = save_setting(data_dir, &home()?, &change(before.as_ref()))?;
+    if before.as_ref() == Some(&config) {
+        status("nothing changed: config.toml said so already");
+    }
     out.text(&summary(&config));
     out.set("config", config_json(&config))?;
     Ok(())
@@ -1286,9 +1305,9 @@ fn config_json(config: &Config) -> serde_json::Value {
             "effort": own.effort.as_ref().map(ToString::to_string),
         })).collect::<Vec<_>>(),
         "unattended": match &config.unattended {
-            Unattended::Off => serde_json::json!(false),
-            Unattended::All => serde_json::json!(true),
-            Unattended::Targets(targets) => serde_json::json!(targets),
+            Unattended::Off => serde_json::json!({"fixes": false, "targets": null}),
+            Unattended::All => serde_json::json!({"fixes": true, "targets": null}),
+            Unattended::Targets(targets) => serde_json::json!({"fixes": true, "targets": targets}),
         },
         "project_dirs": config.project_dirs,
         "repos": config.repos.iter().map(ToString::to_string).collect::<Vec<_>>(),

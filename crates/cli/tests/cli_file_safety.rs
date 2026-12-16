@@ -322,6 +322,16 @@ fn steps(key: &str, other: &str) -> Vec<Step> {
         step("ok", &["target", "add", "folder", "~/code"], None, ""),
         step("ok", &["target", "remove", "folder", "~/code"], None, ""),
         step("ok", &["set", "schedule", "manual"], None, ""),
+        step("ok", &["set", "agent", "claude"], None, ""),
+        step("ok", &["set", "review", "off"], None, ""),
+        step(
+            "ok",
+            &["set", "job", "fix", "claude", "--effort", "high"],
+            None,
+            "",
+        ),
+        step("ok", &["target", "add", "server", "extra"], None, ""),
+        step("ok", &["target", "remove", "server", "extra"], None, ""),
     ]
 }
 
