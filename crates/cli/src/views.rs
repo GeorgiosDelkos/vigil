@@ -430,11 +430,7 @@ pub(crate) fn fix_one(s: &mut Styled, plan: &FixPlan) {
 pub(crate) fn fix_all(s: &mut Styled, plan: &FixAllPlan) {
     s.paint(
         Paint::Heading,
-        &format!(
-            "Fix all {} on {}",
-            plan.items().len(),
-            plan.destination()
-        ),
+        &format!("Fix all {} on {}", plan.items().len(), plan.destination()),
     )
     .add(&format!(
         " (found by the sweep of {}), in order, in one run:\n",
@@ -466,14 +462,11 @@ pub(crate) fn show(s: &mut Styled, item: &Listed, reported: Option<&ReportedFix>
     s.paint(Paint::Dim, &place).add("\n");
     if let Some(reported) = reported {
         s.add("\n")
-            .paint(
-                Paint::Command,
-                &format!("Fix reported ({}) at {}:", reported.status, reported.fixed_at),
-            )
+            .paint(Paint::Command, &reported.status)
             .add(" ")
+            .paint(Paint::Dim, &format!("(reported at {})", reported.fixed_at))
+            .add("\n  ")
             .wrapped(&reported.summary, 2, WIDTH)
-            .add("\n")
-            .paint(Paint::Dim, "The next sweep checks it.")
             .add("\n");
     }
     if item.others.is_empty() {
@@ -572,7 +565,7 @@ fn row(s: &mut Styled, label: &str, value: &str) {
 
 /// When a sweep first found it, and whether that was the newest sweep. For a component,
 /// `new` may come from a later finding than the date, so the note does not mark the date.
-fn seen(first_seen: Option<vigil_core::Timestamp>, new: bool, component: bool) -> String {
+fn seen(first_seen: Option<impl std::fmt::Display>, new: bool, component: bool) -> String {
     let seen = first_seen.map_or("not recorded".to_owned(), |at| at.to_string());
     match (new, component) {
         (false, _) => seen,
@@ -606,5 +599,249 @@ fn fix_part(s: &mut Styled, open: &Open) {
             .add(" ")
             .paint(Paint::Command, command)
             .add("\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vigil_core::Fixed;
+
+    use super::*;
+
+    /// What `view` lays out, without colour.
+    fn plain(view: impl FnOnce(&mut Styled)) -> String {
+        let mut styled = Styled::new(false);
+        view(&mut styled);
+        styled.into_string()
+    }
+
+    /// The fix line of `state`, without its line break.
+    fn line(state: &FixState) -> String {
+        plain(|s| fix_line(s, state)).trim_end().to_owned()
+    }
+
+    #[test]
+    fn status_counts_any_severity_and_says_what_is_exploited() {
+        let mut view = vigil_core::popover_view(Vec::new());
+        assert!(!plain(|s| status(s, &view, None)).contains("critical"));
+        for (critical, high, medium, low) in
+            [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)]
+        {
+            view.counts.critical = critical;
+            view.counts.high = high;
+            view.counts.medium = medium;
+            view.counts.low = low;
+            let text = plain(|s| status(s, &view, None));
+            assert!(
+                text.contains(&format!(
+                    "critical {critical}, high {high}, medium {medium}, low {low}\n"
+                )),
+                "{text}"
+            );
+        }
+        view.exploited = 2;
+        assert!(plain(|s| status(s, &view, None)).contains("low 1; 2 exploited in the wild\n"));
+    }
+
+    #[test]
+    fn findings_mark_a_reported_fix_and_lists_confirmed_ones() {
+        let at = "2026-11-05T11:00:00Z".parse().unwrap();
+        let key: FindingKey = "0000000000000001".parse().unwrap();
+        let open = Open {
+            key,
+            severity: Severity::High,
+            title: "curl is old".to_owned(),
+            name: "curl".to_owned(),
+            version: Some("8.0.0".to_owned()),
+            component: None,
+            advisories: Vec::new(),
+            place: String::new(),
+            known_exploited: false,
+            confidence: None,
+            evidence: String::new(),
+            explanation: String::new(),
+            fix: "upgrade curl".to_owned(),
+            steps: Vec::new(),
+            commands: vec!["brew upgrade curl".to_owned()],
+            fix_kind: FixKind::Run,
+            first_seen: None,
+            new: false,
+            fix_state: Some(FixState::Reported {
+                at,
+                summary: "upgraded".to_owned(),
+                pull_request: None,
+            }),
+        };
+        let fixed = Fixed {
+            key: "0000000000000002".parse().unwrap(),
+            title: "zlib is old".to_owned(),
+            fixed_at: at,
+            summary: "upgraded zlib".to_owned(),
+            pull_request: None,
+        };
+        let latest = Latest {
+            target: "mac".to_owned(),
+            swept: Some(at),
+            components: 3,
+            open: vec![open],
+            fixed: vec![fixed],
+            dismissed: 0,
+            unchecked: vigil_core::Unchecked::default(),
+            problem: None,
+        };
+        let text = plain(|s| findings(s, vec![latest]));
+        assert!(
+            text.contains("mac (swept 2026-11-05T11:00:00Z): 0 open, 1 fix reported, 1 fixed"),
+            "a reported fix is not open: {text}"
+        );
+        assert!(
+            text.contains("high     0000000000000001  curl is old"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fix reported at 2026-11-05T11:00:00Z"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fixed    0000000000000002  zlib is old"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_component_with_several_findings_shows_its_fix_once_and_each_key() {
+        let at = "2026-11-05T11:00:00Z".parse().unwrap();
+        let finding = |key: &str, severity, advisory: &str| Open {
+            key: key.parse().unwrap(),
+            severity,
+            title: format!("{advisory} in ffmpeg 8.1.2, Homebrew formula ffmpeg"),
+            name: "ffmpeg".to_owned(),
+            version: Some("8.1.2".to_owned()),
+            component: None,
+            advisories: vec![advisory.to_owned()],
+            place: "Homebrew formula ffmpeg".to_owned(),
+            known_exploited: false,
+            confidence: None,
+            evidence: String::new(),
+            explanation: String::new(),
+            fix: "Upgrade ffmpeg.".to_owned(),
+            steps: Vec::new(),
+            commands: vec!["brew upgrade ffmpeg".to_owned()],
+            fix_kind: FixKind::Run,
+            first_seen: None,
+            new: false,
+            fix_state: None,
+        };
+        let mut lead = finding("0000000000000001", Severity::Critical, "CVE-1");
+        lead.fix_state = Some(FixState::NotHeld { at });
+        let item = Listed {
+            id: "00000000000000ff".to_owned(),
+            target: "This Mac".to_owned(),
+            target_key: "mac".to_owned(),
+            name: "ffmpeg".to_owned(),
+            lead,
+            others: vec![finding("0000000000000002", Severity::Low, "CVE-2")],
+            severity: Severity::Critical,
+            known_exploited: false,
+            needs_you: true,
+            first_seen: None,
+            new: false,
+            advisory_count: Some("2 advisories".to_owned()),
+            fix_scope: None,
+            pending_fix: None,
+        };
+        assert_eq!(
+            plain(|s| super::item(s, &item)),
+            "  critical ffmpeg 8.1.2, Homebrew formula ffmpeg: 2 advisories\n\
+             \x20          fix: Upgrade ffmpeg.\n\
+             \x20          critical 0000000000000001  CVE-1\n\
+             \x20                   still found after a fix at 2026-11-05T11:00:00Z\n\
+             \x20          low      0000000000000002  CVE-2\n"
+        );
+    }
+
+    #[test]
+    fn a_fix_vigil_cannot_run_says_so_on_its_line() {
+        let item = |fix_kind| {
+            let lead = Open {
+                key: "0000000000000001".parse().unwrap(),
+                severity: Severity::High,
+                title: "CVE-1 in sqlite 3.54.1".to_owned(),
+                name: "sqlite".to_owned(),
+                version: Some("3.54.1".to_owned()),
+                component: None,
+                advisories: vec!["CVE-1".to_owned()],
+                place: String::new(),
+                known_exploited: false,
+                confidence: None,
+                evidence: String::new(),
+                explanation: String::new(),
+                fix: "Do not recover untrusted databases.".to_owned(),
+                steps: Vec::new(),
+                commands: Vec::new(),
+                fix_kind,
+                first_seen: None,
+                new: false,
+                fix_state: None,
+            };
+            Listed {
+                id: "0000000000000001".to_owned(),
+                target: "This Mac".to_owned(),
+                target_key: "mac".to_owned(),
+                name: "sqlite".to_owned(),
+                lead,
+                others: Vec::new(),
+                severity: Severity::High,
+                known_exploited: false,
+                needs_you: true,
+                first_seen: None,
+                new: false,
+                advisory_count: None,
+                fix_scope: None,
+                pending_fix: None,
+            }
+        };
+        let second = |kind| {
+            plain(|s| super::item(s, &item(kind)))
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            second(FixKind::NoRelease),
+            "           no fix released yet: Do not recover untrusted databases."
+        );
+        assert_eq!(
+            second(FixKind::Manual),
+            "           manual fix: Do not recover untrusted databases."
+        );
+        assert_eq!(
+            second(FixKind::Run),
+            "           fix: Do not recover untrusted databases."
+        );
+    }
+
+    #[test]
+    fn a_fix_line_names_an_open_pull_request_and_a_fix_that_did_not_hold() {
+        let at = "2026-11-05T11:00:00Z".parse().unwrap();
+        let url = "https://github.com/o/r/pull/9".to_owned();
+        let reported = |pull_request| FixState::Reported {
+            at,
+            summary: String::new(),
+            pull_request,
+        };
+        assert_eq!(
+            line(&reported(Some(url))),
+            "pull request open: https://github.com/o/r/pull/9"
+        );
+        assert_eq!(
+            line(&reported(None)),
+            "fix reported at 2026-11-05T11:00:00Z; the next sweep checks it"
+        );
+        assert_eq!(
+            line(&FixState::NotHeld { at }),
+            "still found after a fix at 2026-11-05T11:00:00Z"
+        );
     }
 }

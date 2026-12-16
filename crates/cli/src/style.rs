@@ -50,16 +50,14 @@ impl Paint {
     /// Its SGR parameters: 256 colours, which Terminal.app shows too, near the app's colours.
     fn sgr(self) -> &'static str {
         match self {
-            Self::Critical => "1;38;5;203",
+            Self::Critical | Self::Exploited => "1;38;5;203",
             Self::High => "38;5;209",
-            Self::Medium => "38;5;221",
+            Self::Medium | Self::Warning => "38;5;221",
             Self::Low => "38;5;146",
-            Self::Exploited => "1;38;5;203",
             Self::Done => "38;5;78",
             Self::Command => "38;5;75",
             Self::Heading => "1",
             Self::Dim => "2",
-            Self::Warning => "38;5;221",
         }
     }
 }
@@ -130,7 +128,8 @@ pub(crate) fn safe(text: &str) -> String {
     text.split('\n').map(plain).collect::<Vec<_>>().join("\n")
 }
 
-/// `text` wrapped at spaces to `width` columns (counted in characters), every line after the
+/// `text` wrapped at spaces to `width` columns (counted in characters, the first line too
+/// starting at `indent`, where the caller has written what comes before), every line after the
 /// first indented by `indent` spaces. Its own line breaks stay, each starting an indented
 /// line; a word longer than the width stays whole on its own line.
 pub(crate) fn wrap(text: &str, indent: usize, width: usize) -> String {
@@ -197,16 +196,15 @@ mod tests {
             "\u{1b}[38;5;209mcurl\u{fffd}]52;c;aGk=\u{fffd}\u{1b}[0m on \u{fffd}[2Jmac\n"
         );
         let mut plain = Styled::new(false);
-        plain.paint(Paint::Critical, "a\u{202e}b").paint(Paint::Dim, "");
+        plain
+            .paint(Paint::Critical, "a\u{202e}b")
+            .paint(Paint::Dim, "");
         assert_eq!(plain.into_string(), "a\u{fffd}b");
     }
 
     #[test]
     fn wrap_breaks_at_spaces_and_keeps_line_breaks() {
-        assert_eq!(
-            wrap("one two three four", 2, 11),
-            "one two\n  three four"
-        );
+        assert_eq!(wrap("one two three four", 2, 12), "one two\n  three four");
         assert_eq!(wrap("a\nb  c", 4, 80), "a\n    b c");
         assert_eq!(
             wrap("https://example.com/a/very/long/path x", 2, 10),

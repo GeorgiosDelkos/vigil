@@ -15,6 +15,8 @@ use serde_json::Value;
 use vigil_core::plain;
 
 use crate::exit::Kind;
+use crate::style;
+use crate::style::Styled;
 
 /// The version of the JSON documents' shape. A field may be added without changing it; one
 /// renamed, removed or changed in meaning changes it.
@@ -24,6 +26,8 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 #[derive(Debug)]
 pub(crate) struct Out {
     json: bool,
+    /// Whether stdout gets colour, as [`style::colour`] says.
+    colour: bool,
     /// Prints JSON Lines as it goes, so no document at the end.
     streaming: bool,
     doc: Map<String, Value>,
@@ -34,6 +38,7 @@ impl Out {
     pub(crate) fn new(json: bool) -> Self {
         Self {
             json,
+            colour: style::colour(json),
             streaming: false,
             doc: Map::new(),
         }
@@ -44,20 +49,33 @@ impl Out {
         self.streaming = true;
     }
 
-    /// Prints `text` on stdout, unless the result is a JSON document.
+    /// Prints `text` on stdout, made safe, unless the result is a JSON document.
     pub(crate) fn text(&self, text: &str) {
         if !self.json {
-            print(text);
+            print(&terminal_safe(text));
         }
     }
 
-    /// Prints `text`, what a person is about to confirm, where they can read it: on stdout as
-    /// [`Self::text`] does, and on stderr too when stdout is not a terminal (a JSON document,
-    /// or output sent to a file), so nobody confirms a fix they cannot see.
-    pub(crate) fn preview(&self, text: &str) {
-        self.text(text);
+    /// Prints what `view` lays out on stdout, in colour when [`style::colour`] allows it,
+    /// unless the result is a JSON document.
+    pub(crate) fn view(&self, view: impl FnOnce(&mut Styled)) {
+        if !self.json {
+            let mut styled = Styled::new(self.colour);
+            view(&mut styled);
+            print(&styled.into_string());
+        }
+    }
+
+    /// Prints what `view` lays out, what a person is about to confirm, where they can read it:
+    /// on stdout as [`Self::view`] does, and on stderr too, without colour, when stdout is not
+    /// a terminal (a JSON document, or output sent to a file), so nobody confirms a fix they
+    /// cannot see.
+    pub(crate) fn preview(&self, view: impl Fn(&mut Styled)) {
+        self.view(&view);
         if self.json || !std::io::stdout().is_terminal() {
-            status(text);
+            let mut plain = Styled::new(false);
+            view(&mut plain);
+            status(&plain.into_string());
         }
     }
 
