@@ -366,17 +366,12 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
             every_verdict(&run_sweep(&data_dir, &config, targets, &cancel, out)?)?;
         }
         Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
-<<<<<<< HEAD
-        Command::Set { setting } => save(&data_dir, &setting.setting(), out)?,
-        Command::Target { action } => save(&data_dir, &action.setting(), out)?,
+        Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
+        Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
         Command::AgentGuide => {
             out.text(GUIDE.trim_end());
             out.set("guide", GUIDE)?;
         }
-=======
-        Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
-        Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
->>>>>>> origin/cli-settings
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
