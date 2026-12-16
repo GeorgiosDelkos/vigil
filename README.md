@@ -292,11 +292,11 @@ from a terminal or for a coding agent you point at it, with the same data folder
 safety model. Each release from 0.8.0 on carries it as a universal binary, signed with the
 Developer ID and notarized, which needs neither Node.js nor the app.
 
-With Homebrew, which also updates it:
+With Homebrew, which also updates it (from 0.8.0 on, once its formula is in this repository):
 
 ```sh
 brew tap georgiosdelkos/vigil https://github.com/GeorgiosDelkos/vigil
-brew install vigil
+brew install georgiosdelkos/vigil/vigil
 ```
 
 Or by hand, checking the archive against its SHA-256 first:
@@ -307,6 +307,7 @@ curl -LO https://github.com/GeorgiosDelkos/vigil/releases/download/v$v/vigil-$v-
 curl -LO https://github.com/GeorgiosDelkos/vigil/releases/download/v$v/vigil-$v-macos-universal.tar.gz.sha256
 shasum -a 256 -c vigil-$v-macos-universal.tar.gz.sha256
 tar -xzf vigil-$v-macos-universal.tar.gz vigil
+sudo mkdir -p /usr/local/bin
 sudo install -m 755 vigil /usr/local/bin/vigil
 ```
 

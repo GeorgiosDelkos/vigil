@@ -49,7 +49,8 @@ jobs:
     environment: release
     permissions:
       contents: write # creates the draft release, uploads to it and publishes it
-    timeout-minutes: 120
+    # Three notarizations (the app, the .dmg and the command-line tool), each allowed an hour.
+    timeout-minutes: 240
     env:
       # The tag to release, or empty on a dry run.
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
@@ -119,6 +120,18 @@ jobs:
       - name: pnpm install --frozen-lockfile
         working-directory: app/ui
         run: pnpm install --frozen-lockfile
+
+      # The command-line tool, built and joined before any secret is in an environment or on disk,
+      # so no dependency's build script or macro can read one. Signed after the app, below.
+      - name: Build the command-line tool for both architectures
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release -p vigil --target "${target}"
+          done
+          mkdir -p "${RUNNER_TEMP}/cli"
+          lipo -create -output "${RUNNER_TEMP}/cli/vigil" \
+            target/aarch64-apple-darwin/release/vigil target/x86_64-apple-darwin/release/vigil
 
       # Tauri reads APPLE_API_KEY as the key id and APPLE_API_KEY_PATH as the .p8 file. Written
       # after the dependency installs and removed after notarization, so the steps without a
@@ -258,7 +271,7 @@ jobs:
       # tar.gz with its SHA-256. A bare binary cannot be stapled, so Gatekeeper checks its
       # notarization online when a quarantined copy first runs. The certificate goes into a
       # keychain of this step's own, which the cleanup step below deletes.
-      - name: Build, sign and notarize the command-line tool (fail-closed)
+      - name: Sign and notarize the command-line tool (fail-closed)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -271,13 +284,7 @@ jobs:
           set -euo pipefail
           version="$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "vigil") | .version')"
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --locked --release -p vigil --target "${target}"
-          done
           out="${RUNNER_TEMP}/cli"
-          mkdir -p "${out}"
-          lipo -create -output "${out}/vigil" \
-            target/aarch64-apple-darwin/release/vigil target/x86_64-apple-darwin/release/vigil
 
           keychain="${RUNNER_TEMP}/cli-signing.keychain-db"
           keychain_password="$(openssl rand -hex 24)"
@@ -337,7 +344,8 @@ jobs:
           # The archive holds the binary at its top, as Homebrew and `tar -x` expect.
           name="vigil-${version}-macos-universal.tar.gz"
           cp LICENSE "${out}/LICENSE"
-          tar -czf "${out}/${name}" -C "${out}" vigil LICENSE
+          # COPYFILE_DISABLE: no ._ entries for extended attributes.
+          COPYFILE_DISABLE=1 tar -czf "${out}/${name}" -C "${out}" vigil LICENSE
           (cd "${out}" && shasum -a 256 "${name}" > "${name}.sha256")
           cat "${out}/${name}.sha256"
 

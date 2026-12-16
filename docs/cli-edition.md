@@ -73,7 +73,7 @@ fix runs, and untrusted text cannot act on the terminal.
 
 ## Pull requests, in order
 
-1. **Release the CLI.** A `release.yml` job builds, signs and notarizes the universal binary
+1. **Release the CLI.** `release.yml` builds, signs and notarizes the universal binary
    and attaches `vigil-<version>-macos-universal.tar.gz` with its SHA-256; a Homebrew tap; a
    "CLI only" install section in the README.
 2. **The file-safety harness.** The canary home, the snapshot check and the `sandbox-exec`
@@ -93,4 +93,4 @@ fix runs, and untrusted text cannot act on the terminal.
 10. **Agent guide.** `vigil agent-guide`, also attached to each release.
 11. **`vigil browse`.**
 
-A CI check builds the CLI alone and fails if Tauri enters its dependency tree.
+A CI check fails if Tauri enters the CLI's dependency tree.

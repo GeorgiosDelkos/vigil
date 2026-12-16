@@ -101,8 +101,10 @@ jobs:
       # enter it.
       - name: The command-line tool does not depend on Tauri
         run: |
-          if cargo tree --locked -p vigil -e normal,build --prefix none \
-              | grep -Ei '^(tauri|wry|tao|webkit)'; then
+          set -euo pipefail
+          # Into a file first: a failing cargo tree must fail the step, not leave grep nothing.
+          cargo tree --locked -p vigil -e normal,build --prefix none > cli-tree.txt
+          if grep -Ei '^(tauri|wry|tao|webkit)' cli-tree.txt; then
             echo "::error::the vigil crate depends on the app's crates above"
             exit 1
           fi
