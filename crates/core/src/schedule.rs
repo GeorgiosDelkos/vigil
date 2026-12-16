@@ -15,10 +15,11 @@ use crate::review::Plan;
 /// macOS notification without being cut.
 const ALERT_LINES: usize = 3;
 
-/// The targets a scheduled sweep takes at `now` ([`Schedule::due_targets`]), each dated by its
-/// own last sweep, on disk (`on_disk`, [`last_swept`](crate::last_swept)) or started by the caller but not on disk yet (`started`),
-/// whichever is later, in sweep order. A target swept on its own (`vigil sweep --target`, the
-/// sweep after an applied plan) moves only its own next sweep.
+/// The targets a scheduled sweep takes at `now`: [`Schedule::due_targets`], with each target
+/// dated by its own last sweep, on disk (`on_disk`, [`last_swept`](crate::last_swept)) or
+/// started by the caller but not on disk yet (`started`), whichever is later, in sweep order.
+/// A target swept on its own (`vigil sweep --target`, the sweep after an applied plan) moves
+/// only its own next sweep.
 pub fn due_targets(
     schedule: &Schedule,
     on_disk: Vec<(String, Option<Timestamp>)>,
@@ -131,7 +132,7 @@ mod tests {
             ("server:web".to_owned(), None),
             ("server:db".to_owned(), Some(at("2026-12-15T05:00:00Z"))),
         ];
-        // The app started a sweep of the database server that wrote no folder for it.
+        // The caller started a sweep of the database server that wrote no folder for it yet.
         let started = BTreeMap::from([
             ("server:db".to_owned(), at("2026-12-15T10:00:00Z")),
             ("mac".to_owned(), at("2026-12-15T01:00:00Z")),
@@ -140,7 +141,7 @@ mod tests {
         assert_eq!(
             due_targets(&every, on_disk.clone(), &started, now),
             ["github:o/r", "server:web"],
-            "the database server, started 2 hours ago by the app, waits"
+            "the database server, started 2 hours ago by the caller, waits"
         );
         // Half an interval after their last sweeps, the Mac and the database server go with
         // the others.
