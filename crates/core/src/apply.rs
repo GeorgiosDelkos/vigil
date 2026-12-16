@@ -713,6 +713,42 @@ mod tests {
     }
 
     #[test]
+    fn only_yes_is_refused_where_unattended_fixes_are_not_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let key = FindingKey::new(&["a"]);
+        let report = crate::fix::tests::save_report_of(
+            &data_dir,
+            "20261105T000000Z",
+            "2026-11-05T00:00:00Z",
+            &[key],
+        );
+        let batch = Batch::All(crate::fix::tests::fix_all_of(&[key], &report));
+        assert!(!batch.unattended());
+        // Swept at a time no sweep of mac has, so a plan that gets past the check stops as
+        // stale, before anything runs.
+        let plan = ApplyPlan {
+            dir: tmp.path().join("review"),
+            swept: vec![(
+                "mac".to_owned(),
+                "mac".to_owned(),
+                "2026-01-01T00:00:00Z".parse().unwrap(),
+            )],
+            dismissals: Vec::new(),
+            batches: vec![batch],
+            skipped: Vec::new(),
+        };
+        let run = |confirmed| run_apply(&data_dir, &plan, confirmed, &mut |_| {}, &Cancel::new());
+        let err = run(Confirmed::YesFlag).unwrap_err();
+        assert!(matches!(err, ApplyError::Unattended { .. }), "{err:?}");
+        let err = run(Confirmed::Asked).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::Stale { .. }),
+            "a person confirmed: {err:?}"
+        );
+    }
+
+    #[test]
     fn the_latest_plan_is_the_newest_review_with_one() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = DataDir::new(tmp.path());

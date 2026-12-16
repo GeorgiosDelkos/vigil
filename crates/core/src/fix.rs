@@ -1971,7 +1971,7 @@ impl FixError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -2180,7 +2180,7 @@ mod tests {
     }
 
     /// A Mac report of `keys`, started at `started`, in the sweep folder `stamp`.
-    fn save_report_of(
+    pub(crate) fn save_report_of(
         data_dir: &DataDir,
         stamp: &str,
         started: &str,
@@ -2239,7 +2239,7 @@ mod tests {
     }
 
     /// A Fix all of `keys`, all found by the sweep in `report`.
-    fn fix_all_of(keys: &[FindingKey], report: &Path) -> FixAllPlan {
+    pub(crate) fn fix_all_of(keys: &[FindingKey], report: &Path) -> FixAllPlan {
         FixAllPlan {
             target: "mac".to_owned(),
             dir_name: "mac".to_owned(),
@@ -2323,7 +2323,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FixError::Unattended { .. }), "{err:?}");
         assert!(
-            err.to_string().contains("under [unattended] in config.toml"),
+            err.to_string()
+                .contains("under [unattended] in config.toml"),
             "{err}"
         );
         assert_eq!(steps, 0, "nothing started");

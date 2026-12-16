@@ -405,6 +405,13 @@ fn fix_error(error: FixError, cancel: &Cancel) -> anyhow::Error {
     if cancel.is_cancelled() || matches!(error, FixError::Sweep(SweepError::Cancelled)) {
         return cancelled("the fix");
     }
+    // The core's own check, should the CLI's ever miss a case: still nothing ran.
+    if matches!(error, FixError::Unattended { .. }) {
+        return Failure::error(
+            Kind::NotConfirmed,
+            format!("not confirmed; nothing was run: {error}"),
+        );
+    }
     error.into()
 }
 
@@ -565,6 +572,12 @@ fn apply(
         &cancel_on_ctrl_c()?,
     ) {
         Err(ApplyError::Cancelled) => return Err(cancelled("applying the plan")),
+        Err(error @ ApplyError::Unattended { .. }) => {
+            return Err(Failure::error(
+                Kind::NotConfirmed,
+                format!("not confirmed; nothing was run: {error}"),
+            ));
+        }
         applied => applied?.0,
     };
     let mut text = String::new();

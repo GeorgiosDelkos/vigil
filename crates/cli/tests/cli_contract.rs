@@ -362,8 +362,16 @@ fn yes_runs_a_fix_only_where_unattended_fixes_are_allowed() {
     let config = sandbox.path().join("data/config.toml");
     let only_mac = format!("{WEB}\n[unattended]\nfixes = true\ntargets = [\"mac\"]\n");
     std::fs::write(&config, only_mac).unwrap();
-    let out = piped(&sandbox, "fix", &["fix", key, "--yes"], "");
-    assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
+    for args in [vec!["fix", key.as_str(), "--yes"], vec!["apply", "--yes"]] {
+        let out = piped(&sandbox, "fix", &args, "");
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    assert!(!sandbox.path().join("data/state/dismissals.json").exists());
     assert_eq!(sandbox.runs(), runs, "no agent ran");
 
     // Allowed for this target: it runs, as the record says.
