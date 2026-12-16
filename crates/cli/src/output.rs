@@ -6,6 +6,7 @@
 //! `inventory` and `advisories` are the exception: they always print JSON Lines, one object per
 //! component or advisory, as they find them.
 
+use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -47,6 +48,16 @@ impl Out {
     pub(crate) fn text(&self, text: &str) {
         if !self.json {
             print(text);
+        }
+    }
+
+    /// Prints `text`, what a person is about to confirm, where they can read it: on stdout as
+    /// [`Self::text`] does, and on stderr too when stdout is not a terminal (a JSON document,
+    /// or output sent to a file), so nobody confirms a fix they cannot see.
+    pub(crate) fn preview(&self, text: &str) {
+        self.text(text);
+        if self.json || !std::io::stdout().is_terminal() {
+            status(text);
         }
     }
 

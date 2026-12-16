@@ -487,11 +487,13 @@ pub(crate) fn at_terminal(command: &Command, dir: &Path, answer: &str) -> Output
                 .expect("script reads the answer");
             typed = true;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the command never ended: {}",
-            fs::read_to_string(&stderr).unwrap_or_default()
-        );
+        if Instant::now() > deadline {
+            drop(child.kill());
+            panic!(
+                "the command never ended: {}",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            );
+        }
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(input);

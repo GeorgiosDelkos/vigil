@@ -25,6 +25,7 @@ use vigil_core::Decision;
 use vigil_core::Feeds;
 use vigil_core::FindingKey;
 use vigil_core::Fix;
+use vigil_core::FixError;
 use vigil_core::FixKind;
 use vigil_core::FixProgress;
 use vigil_core::FixState;
@@ -399,6 +400,14 @@ fn fixed(
     )
 }
 
+/// A fix's error, as the kind it is: a run that `cancel` stopped was cancelled.
+fn fix_error(error: FixError, cancel: &Cancel) -> anyhow::Error {
+    if cancel.is_cancelled() || matches!(error, FixError::Sweep(SweepError::Cancelled)) {
+        return cancelled("the fix");
+    }
+    error.into()
+}
+
 /// The error a cancelled sweep, review or apply ends with: everything it started is stopped
 /// and cleaned up.
 fn cancelled(what: &str) -> anyhow::Error {
@@ -522,7 +531,7 @@ fn apply(
 ) -> anyhow::Result<()> {
     let saved = latest_plan(data_dir)?.ok_or(ApplyError::NoPlan)?;
     let apply = plan_apply(data_dir, config, &saved, skip)?;
-    out.text(&apply_text(saved.plan(), &apply, skip));
+    out.preview(&apply_text(saved.plan(), &apply, skip));
     out.set("apply", ApplyView::of(&apply))?;
     let refused = apply
         .batches()
@@ -667,8 +676,10 @@ fn apply_text(plan: &Plan, apply: &ApplyPlan, skip: &BTreeSet<FindingKey>) -> St
 
 /// Opens `path` with the default app for its type, as Finder would.
 fn open_in_browser(path: &Path) -> anyhow::Result<()> {
+    // Its output, if any, must not join the JSON document on stdout.
     let status = std::process::Command::new("/usr/bin/open")
         .arg(path)
+        .stdout(std::process::Stdio::null())
         .status()
         .context("run /usr/bin/open")?;
     anyhow::ensure!(status.success(), "/usr/bin/open {} failed", path.display());
@@ -864,7 +875,7 @@ fn fix(
     for note in plan.notes() {
         text.push_str(&format!("{note}\n"));
     }
-    out.text(&text);
+    out.preview(&text);
     let confirmed = confirm(
         yes,
         (!plan.unattended()).then(|| plan.target()),
@@ -873,6 +884,7 @@ fn fix(
             plan.agent_and_model()
         ),
     )?;
+    let cancel = cancel_on_ctrl_c()?;
     let (record, log) = run_fix(
         data_dir,
         &plan,
@@ -881,8 +893,9 @@ fn fix(
             let labels = FixProgress::labels(plan.agent());
             status(&labels[p.step(&labels)]);
         },
-        &cancel_on_ctrl_c()?,
-    )?;
+        &cancel,
+    )
+    .map_err(|e| fix_error(e, &cancel))?;
     let pull_request = record
         .pull_request
         .as_ref()
@@ -894,6 +907,9 @@ fn fix(
     out.set("record", &record)?;
     if !record.succeeded() {
         print_log(&log);
+        if cancel.is_cancelled() {
+            return Err(cancelled("the fix"));
+        }
         let exit = record
             .exit_code
             .map_or("no exit code".to_owned(), |c| format!("exit code {c}"));
@@ -1000,7 +1016,7 @@ fn fix_all(
     for note in plan.notes() {
         text.push_str(&format!("{note}\n"));
     }
-    out.text(&text);
+    out.preview(&text);
     let confirmed = confirm(
         yes,
         (!plan.unattended()).then(|| plan.target()),
@@ -1011,6 +1027,7 @@ fn fix_all(
         ),
     )?;
     let labels = plan.labels();
+    let cancel = cancel_on_ctrl_c()?;
     let (records, log) = run_fix_all(
         data_dir,
         &plan,
@@ -1020,8 +1037,9 @@ fn fix_all(
             FixProgress::Agent { .. } => status(&plan.title()),
             FixProgress::Preparing | FixProgress::Recording => status(&labels[p.step(&labels)]),
         },
-        &cancel_on_ctrl_c()?,
-    )?;
+        &cancel,
+    )
+    .map_err(|e| fix_error(e, &cancel))?;
     let mut text = String::new();
     for (item, record) in plan.items().iter().zip(&records) {
         text.push_str(&format!(
@@ -1037,6 +1055,9 @@ fn fix_all(
     let (outcome, summary) = fix_all_outcome(&records);
     if outcome != Outcome::Fixed {
         print_log(&log);
+        if cancel.is_cancelled() {
+            return Err(cancelled("the fixes"));
+        }
         anyhow::bail!("not every fix finished: {summary}");
     }
     Ok(())
