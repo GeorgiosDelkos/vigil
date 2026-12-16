@@ -150,7 +150,7 @@ struct Overview {
     /// Disk Access, which no app can grant itself.
     needs_full_disk_access: bool,
     /// The newest review's plan, while it is not applied.
-    plan: Option<plan::PlanView>,
+    plan: Option<vigil_core::PlanView>,
 }
 
 /// The status as the popover shows it: targets by their labels, and where the sweep is.

@@ -398,18 +398,44 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil inventory` | List what is installed on this Mac, one JSON object per line |
 | `vigil advisories --package npm:lodash --product openssl` | Fetch advisories for packages and NVD products |
 | `vigil sweep [--target mac \| github:<owner>/<name> \| server:<name>]` | Sweep every target, or one |
-| `vigil findings [--json]` | Each target's open findings, with their keys |
+| `vigil status` | What needs you, as the app's main view shows it: open items by severity, each target, fixes to confirm, and a plan ready to apply |
+| `vigil findings` | Each target's open findings, with their keys |
 | `vigil report [--open]` | Write `report.html`, a dark page with every finding in full, print its path, and open it in the browser |
 | `vigil dismiss <key> --reason <text>` | Hide a finding or issue, for a reason; a finding returns if its advisory changes |
 | `vigil fixed <key> [--note <text>]` | Mark a finding fixed by hand, with every advisory of its component; the next sweep confirms it, or shows it again as still found |
 | `vigil undismiss <key>` | Show a dismissed finding or issue again |
 | `vigil fix <key> [--yes]` | Show a finding's fix, ask to confirm, and have the agent apply it |
-| `vigil review [--json]` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
-| `vigil usage [--days 30] [--json]` | What the agent's runs cost, by job and model, as Claude Code reported it |
+| `vigil review` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
+| `vigil usage [--days 30]` | What the agent's runs cost, by job and model, as Claude Code reported it |
 | `vigil apply [--skip <key>]... [--yes]` | Show the newest plan with every fix's exact commands, ask once, then dismiss and fix as it says; `--skip` leaves an item out. A plan is applied once, and refused after a newer sweep |
 
 Every command takes `--data-dir <dir>` to use another data folder. Ctrl-C cancels a sweep
 cleanly (exit code 130); a second Ctrl-C exits at once.
+
+### For scripts and agents
+
+Every command takes `--json`: stdout then holds exactly one JSON object when the command ends,
+with `schema_version` (1), the command's fields (`status` gives the app's whole main view, `fix`
+and `apply` the exact commands they would run), and `error` with its `kind` and `message` when it
+failed. `inventory` and `advisories` always print JSON Lines instead. Progress and warnings go
+to stderr. The exit code says how it ended:
+
+| Code | `error.kind` | Meaning |
+|---|---|---|
+| 0 | | Done |
+| 1 | `error` | Failed |
+| 2 | | The command line is wrong |
+| 3 | `incomplete` | Done, but part of the result is missing: a target got no verdict, a feed or inventory source failed |
+| 4 | `not_confirmed` | A fix or plan needs a person to confirm it; nothing ran |
+| 130 | `cancelled` | Stopped by Ctrl-C |
+
+Only a person at a terminal answers the question before a fix: with stdin not a terminal,
+`fix`, `fix all` and `apply` refuse at once (exit 4) instead of asking, so a program never hangs
+on it, and piping `y` confirms nothing. What they would run is printed on stderr too whenever
+stdout is not a terminal, so nobody confirms a fix they cannot see. This keeps a fix from
+running by accident; it is no boundary against a program set on running one, which can make
+itself a terminal. An agent can sweep, review, read the findings and show you the fix; you run
+`vigil fix <key>` or `vigil apply` yourself.
 
 ## Advisory sources
 
