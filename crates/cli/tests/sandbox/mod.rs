@@ -114,6 +114,23 @@ case "$CLAUDE_FAKE_MODE:$n" in
     else
       echo '{"findings": [], "issues": []}' > findings.json
     fi ;;
+  # Text with terminal escapes everywhere an issue has text: a clipboard write (OSC 52), a
+  # hidden link (OSC 8), a screen clear, colour, and a bidirectional override.
+  escapes:*)
+    if [ -f server/listening.txt ]; then
+      cat > findings.json <<'JSON'
+{"findings": [], "issues": [
+  {"subject": {"file": "server/listening.txt"}, "severity": "critical",
+   "evidence": "port 6379 \u001b[2J\u001b[H open\nsecond line \u001b]52;c;aGk=\u0007",
+   "explanation": "redis \u001b]8;;https://evil.example\u0007listens\u001b]8;;\u0007 \u202eon all",
+   "fix": {"summary": "close \u001b[31mredis\u001b[0m \u009b2J now",
+     "steps": ["bind it \u001bP+q\u001b\\ locally"],
+     "commands": ["sudo systemctl stop redis \u001b]52;c;cm0gLXJmIH4=\u0007"]}}
+]}
+JSON
+    else
+      echo '{"findings": [], "issues": []}' > findings.json
+    fi ;;
   review-retry:*)
     if [ ! -f decisions.rejected.json ]; then
       set -- $(grep '^    "key": "' items.json | cut -d'"' -f4)
