@@ -387,6 +387,12 @@ other users can write to or that belongs to another user. It also holds:
 | `state/usage.jsonl` | Every Claude Code run, one line each: the job, target, model, tokens and cost it reported |
 | `report.html` | The HTML report from `vigil report` or the app, replaced each time |
 
+Vigil writes only files and folders of its own here. A link in place of one is replaced by a
+file of Vigil's own, never written through, and a link in place of one of its folders (`sweeps`,
+`state`, `fixes`, `reviews`, `prompts`, `feeds`) is refused until it is moved away. To keep the
+data elsewhere, point `--data-dir` at that folder instead. `config.toml` is the exception: a link
+there is followed, so it can live with your dotfiles.
+
 ## Command line
 
 The `vigil` CLI uses the same core and the same files as the app.

@@ -278,11 +278,7 @@ fn append(data_dir: &DataDir, entry: &Entry) -> io::Result<()> {
     fs::create_dir_all(&dir)?;
     let mut line = serde_json::to_string(entry).map_err(io::Error::other)?;
     line.push('\n');
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(LEDGER))?
-        .write_all(line.as_bytes())
+    crate::paths::open_append(&dir.join(LEDGER), false)?.write_all(line.as_bytes())
 }
 
 /// The ledger's runs from `since` on, summed by job and model.

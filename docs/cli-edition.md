@@ -73,6 +73,8 @@ fix runs, and untrusted text cannot act on the terminal.
 
 ## Pull requests, in order
 
+All eleven are merged: #139 to #149, with the remaining safety tests in a twelfth.
+
 1. **Release the CLI.** `release.yml` builds, signs and notarizes the universal binary
    and attaches `vigil-<version>-macos-universal.tar.gz` with its SHA-256; a Homebrew tap; a
    "CLI only" install section in the README.

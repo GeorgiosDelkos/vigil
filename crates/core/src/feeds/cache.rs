@@ -71,7 +71,13 @@ impl Cache {
         let tmp = path.with_extension("json.tmp");
         // Streamed, so a large value is never held as text as well.
         let write = || {
-            let mut file = BufWriter::new(File::create(&tmp)?);
+            // Removed, then made new: a link left in its place is replaced, never written
+            // through.
+            match fs::remove_file(&tmp) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            let mut file = BufWriter::new(File::create_new(&tmp)?);
             serde_json::to_writer(&mut file, value)?;
             file.into_inner().map_err(io::IntoInnerError::into_error)?;
             Ok(())
@@ -100,6 +106,14 @@ mod tests {
             cache.read::<Vec<u32>>("osv", "A-1").unwrap(),
             Some(vec![1, 2])
         );
+
+        // A link in place of the temporary file is replaced, never written through.
+        let mine = tmp.path().join("mine.txt");
+        fs::write(&mine, "mine\n").unwrap();
+        std::os::unix::fs::symlink(&mine, tmp.path().join("osv/A-1.json.tmp")).unwrap();
+        cache.write("osv", "A-1", &vec![3]).unwrap();
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine\n");
+        assert_eq!(cache.read::<Vec<u32>>("osv", "A-1").unwrap(), Some(vec![3]));
 
         fs::write(tmp.path().join("osv/A-1.json"), "[1, 2").unwrap();
         assert_eq!(cache.read::<Vec<u32>>("osv", "A-1").unwrap(), None);
