@@ -187,7 +187,8 @@ enum Command {
         /// Leave this item out, by its key; may be given more than once.
         #[arg(long, value_name = "KEY")]
         skip: Vec<FindingKey>,
-        /// Apply without asking; for scripts that already showed the plan to the user.
+        /// Apply without asking; for scripts that already showed the plan to the user. Only
+        /// where `[unattended]` in config.toml allows every fix of the plan to run unattended.
         #[arg(long)]
         yes: bool,
     },
@@ -232,7 +233,8 @@ enum Command {
         /// The finding's key, as shown in the report.
         #[arg(required = true)]
         key: Option<FindingKey>,
-        /// Run without asking; for scripts that already showed the fix to the user.
+        /// Run without asking; for scripts that already showed the fix to the user. Only where
+        /// `[unattended]` in config.toml allows the target's fixes to run unattended.
         #[arg(long)]
         yes: bool,
         #[command(subcommand)]
@@ -248,7 +250,8 @@ enum FixAll {
     All {
         /// The target: mac or server:<name>.
         target: String,
-        /// Run without asking; for scripts that already showed the fixes to the user.
+        /// Run without asking; for scripts that already showed the fixes to the user. Only
+        /// where `[unattended]` in config.toml allows the target's fixes to run unattended.
         #[arg(long)]
         yes: bool,
     },
@@ -521,8 +524,14 @@ fn apply(
     let apply = plan_apply(data_dir, config, &saved, skip)?;
     out.text(&apply_text(saved.plan(), &apply, skip));
     out.set("apply", ApplyView::of(&apply))?;
+    let refused = apply
+        .batches()
+        .iter()
+        .find(|batch| !batch.unattended())
+        .map(Batch::target);
     let confirmed = confirm(
         yes,
+        refused,
         &format!(
             "Apply the plan: dismiss {} and run {} with full access? [y/N]",
             plural(apply.dismissals().len(), "item"),
@@ -858,6 +867,7 @@ fn fix(
     out.text(&text);
     let confirmed = confirm(
         yes,
+        (!plan.unattended()).then(|| plan.target()),
         &format!(
             "Run this fix now with {}, with full access? [y/N]",
             plan.agent_and_model()
@@ -923,9 +933,20 @@ fn print_log(log: &LogTail) {
 ///
 /// Only a person at a terminal answers: with stdin not a terminal it fails at once, without
 /// reading. So a program that runs the CLI, such as an agent, never hangs on the question, and
-/// cannot confirm a fix by piping "y".
-fn confirm(yes: bool, question: &str) -> anyhow::Result<Confirmed> {
+/// cannot confirm a fix by piping "y". `--yes` skips the question only where `[unattended]`
+/// allows it: `refused` is the first target it does not allow.
+fn confirm(yes: bool, refused: Option<&str>, question: &str) -> anyhow::Result<Confirmed> {
     if yes {
+        if let Some(target) = refused {
+            return Err(Failure::error(
+                Kind::NotConfirmed,
+                format!(
+                    "not confirmed; nothing was run: --yes runs the fixes of {target} with nobody \
+                     to confirm them only when [unattended] in config.toml allows it; confirm at \
+                     a terminal instead"
+                ),
+            ));
+        }
         return Ok(Confirmed::YesFlag);
     }
     if !std::io::stdin().is_terminal() {
@@ -982,6 +1003,7 @@ fn fix_all(
     out.text(&text);
     let confirmed = confirm(
         yes,
+        (!plan.unattended()).then(|| plan.target()),
         &format!(
             "Run these {} fixes now with {}, with full access, in one run? [y/N]",
             plan.items().len(),

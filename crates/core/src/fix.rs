@@ -128,6 +128,11 @@ impl FixPlan {
         &self.finding.target
     }
 
+    /// Whether `[unattended]` lets it run with nobody to confirm it, as `--yes` asks.
+    pub fn unattended(&self) -> bool {
+        self.setup.unattended
+    }
+
     /// Where the agent will work, as the user should read it before confirming.
     pub fn destination(&self) -> &str {
         &self.setup.destination
@@ -201,6 +206,8 @@ struct Setup {
     kind: Prompt,
     /// That prompt's template as read when planned, with `{{access}}` in it.
     template: Template,
+    /// Whether `[unattended]` lets it run with nobody to confirm it ([`Confirmed::YesFlag`]).
+    unattended: bool,
 }
 
 impl Setup {
@@ -330,6 +337,7 @@ fn setup(
         located,
         kind,
         template,
+        unattended: config.unattended.allows(target),
     })
 }
 
@@ -539,6 +547,16 @@ pub enum Confirmed {
     Marked,
 }
 
+/// Refuses a fix of `target` that nobody confirmed unless `[unattended]` allows it.
+fn check_confirmed(setup: &Setup, target: &str, confirmed: Confirmed) -> Result<(), FixError> {
+    if confirmed == Confirmed::YesFlag && !setup.unattended {
+        return Err(FixError::Unattended {
+            target: target.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// What a fix is doing, for a progress display. The steps come in this order.
 #[derive(Debug, Clone)]
 pub enum FixProgress {
@@ -645,6 +663,7 @@ pub fn run_fix(
     progress: &mut dyn FnMut(FixProgress),
     cancel: &Cancel,
 ) -> Result<(FixRecord, LogTail), FixError> {
+    check_confirmed(&plan.setup, &plan.finding.target, confirmed)?;
     // One agent at a time (the owner's rule, 2026-11-11): no sweep, fix or Fix all runs while
     // this one changes the target.
     let _lock = Lock::acquire(&data_dir.sweeps_dir())?;
@@ -867,6 +886,11 @@ impl FixAllPlan {
     /// The target it fixes: `mac` or `server:name`.
     pub fn target(&self) -> &str {
         &self.target
+    }
+
+    /// Whether `[unattended]` lets it run with nobody to confirm it, as `--yes` asks.
+    pub fn unattended(&self) -> bool {
+        self.setup.unattended
     }
 
     /// Where the agent will work, as the user should read it before confirming.
@@ -1155,6 +1179,7 @@ pub fn run_fix_all(
     progress: &mut dyn FnMut(FixProgress),
     cancel: &Cancel,
 ) -> Result<(Vec<FixRecord>, LogTail), FixError> {
+    check_confirmed(&plan.setup, &plan.target, confirmed)?;
     // One agent at a time (the owner's rule, 2026-11-11): the whole batch is one agent run
     // under the sweeps lock, so no sweep, fix or other Fix all runs beside it.
     let _lock = Lock::acquire(&data_dir.sweeps_dir())?;
@@ -1720,6 +1745,16 @@ pub(crate) fn append(data_dir: &DataDir, records: &[FixRecord]) -> Result<(), Fi
 /// Error from planning or running a fix.
 #[derive(Debug, thiserror::Error)]
 pub enum FixError {
+    /// `--yes` asked to run a fix with nobody to confirm it, and `[unattended]` does not allow
+    /// it on the target.
+    #[error(
+        "the fixes of {target} may not run unattended: confirm this at a terminal, or allow it \
+         with fixes = true under [unattended] in config.toml"
+    )]
+    Unattended {
+        /// The target.
+        target: String,
+    },
     /// A newer sweep of the target no longer has the finding.
     #[error("a sweep at {since} no longer found {key}; nothing to fix")]
     Stale {
@@ -1901,7 +1936,8 @@ impl FixError {
     /// the target may have changed.
     pub fn nothing_ran(&self) -> bool {
         match self {
-            Self::Stale { .. }
+            Self::Unattended { .. }
+            | Self::Stale { .. }
             | Self::Changed { .. }
             | Self::Dismissed { .. }
             | Self::Malformed { .. }
@@ -2191,6 +2227,7 @@ mod tests {
             located: Located::at(Path::new("/no/such/agent")),
             kind: Prompt::Fix,
             template: Template::BuiltIn("{{target}}: {{access}}"),
+            unattended: false,
         }
     }
 

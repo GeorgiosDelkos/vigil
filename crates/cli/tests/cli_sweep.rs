@@ -1072,7 +1072,7 @@ fn assert_hooks_and_scripts_off(env: &str) {
 
 #[test]
 fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
-    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    let sandbox = Sandbox::new(REPO);
     assert!(sandbox.sweep("issue").status.success());
     let report = sandbox.newest_report("github-o--r");
     let key = sandbox.issue_key("github-o--r");
@@ -1179,7 +1179,7 @@ fn a_fix_runs_only_after_it_is_confirmed_and_is_recorded() {
 
 #[test]
 fn an_agent_that_pushed_to_the_default_branch_did_not_fix_it() {
-    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    let sandbox = Sandbox::new(REPO);
     assert!(sandbox.sweep("issue").status.success());
     let key = sandbox.issue_key("github-o--r");
     let pushed = sandbox.cli("push-main", &["fix", &key, "--yes"]);
@@ -1218,7 +1218,7 @@ fn an_agent_that_pushed_to_the_default_branch_did_not_fix_it() {
 
 #[test]
 fn an_edited_fix_prompt_is_named_and_one_without_its_rules_refused() {
-    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    let sandbox = Sandbox::new(REPO);
     assert!(sandbox.sweep("issue").status.success());
     let key = sandbox.issue_key("github-o--r");
     let prompts = sandbox.path().join("data/prompts");
@@ -1246,7 +1246,7 @@ fn an_edited_fix_prompt_is_named_and_one_without_its_rules_refused() {
 
 #[test]
 fn only_a_current_undismissed_finding_is_fixed_and_a_silent_agent_fails() {
-    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    let sandbox = Sandbox::new(REPO);
     assert!(sandbox.sweep("issue").status.success());
     let key = sandbox.issue_key("github-o--r");
 
@@ -1331,8 +1331,12 @@ fn only_a_current_undismissed_finding_is_fixed_and_a_silent_agent_fails() {
     );
 }
 
+/// A Mac, a repository and a server, whose fixes `--yes` may run unattended.
 const WEB: &str = "agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n\n[[servers]]\nname = \
-                   \"web\"\nssh = \"web\"\n";
+                   \"web\"\nssh = \"web\"\n\n[unattended]\nfixes = true\n";
+
+/// A Mac and a repository, whose fixes `--yes` may run unattended.
+const REPO: &str = "agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n\n[unattended]\nfixes = true\n";
 
 /// The keys of `server:web`'s issues in its newest report, in report order.
 fn web_keys(sandbox: &Sandbox) -> Vec<String> {
@@ -2177,7 +2181,7 @@ fn apply_leaves_out_skipped_items() {
 
 #[test]
 fn apply_fixes_a_repository_item_as_its_own_pull_request() {
-    let sandbox = Sandbox::new("agent = \"claude\"\n\n[github]\nrepos = [\"o/r\"]\n");
+    let sandbox = Sandbox::new(REPO);
     assert!(sandbox.sweep("issue").status.success());
     let key = sandbox.issue_key("github-o--r");
     assert!(

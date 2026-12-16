@@ -5,6 +5,7 @@
 //! fixes them all. [`Config::load`] returns only valid targets with unique names.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -49,6 +50,34 @@ pub struct Config {
     /// Per job and agent, a model that replaces the one in `models` and an effort level, from
     /// `[jobs.<job>.<agent>]`. Only what the user set is here.
     pub jobs: BTreeMap<(AgentJob, AgentKind), JobSetting>,
+    /// Which targets' fixes `--yes` may run with nobody to confirm them, from `[unattended]`.
+    pub unattended: Unattended,
+}
+
+/// Which targets' fixes may run with nobody to confirm them, as `--yes` asks: none unless the
+/// user sets `[unattended] fixes = true` (decided with the owner, 2026-12-16), so an agent
+/// that drives the CLI cannot run a fix the user did not allow. A person at a terminal
+/// confirms any fix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Unattended {
+    /// None: the default.
+    #[default]
+    Off,
+    /// Every target's.
+    All,
+    /// Only these targets': `mac`, `github:owner/name`, `server:name`.
+    Targets(BTreeSet<String>),
+}
+
+impl Unattended {
+    /// Whether a fix of `target` may run with nobody to confirm it.
+    pub fn allows(&self, target: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Targets(targets) => targets.contains(target),
+        }
+    }
 }
 
 impl Config {
@@ -65,6 +94,7 @@ impl Config {
             servers: Vec::new(),
             models: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            unattended: Unattended::Off,
         }
     }
 
@@ -587,6 +617,23 @@ fn join_problems(problems: &[ConfigProblem]) -> String {
 /// One invalid value in `config.toml`. Each message names the key and how to fix it.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigProblem {
+    /// `unattended.targets` is set but `unattended.fixes` is not true.
+    #[error(
+        "unattended.targets is set, but unattended.fixes is not true: set fixes = true to let \
+         --yes run those targets' fixes, or remove targets"
+    )]
+    UnattendedTargetsWithoutFixes,
+    /// `unattended.targets` names a target this config does not sweep.
+    #[error(
+        "unattended.targets[{index}] = {value:?}: use \"mac\", \"github:<owner>/<name>\" of a \
+         repository in github.repos, or \"server:<name>\" of a server in [[servers]]"
+    )]
+    UnattendedTarget {
+        /// Position in the list.
+        index: usize,
+        /// The value found.
+        value: String,
+    },
     /// `history.since` is neither `"all"` nor a date.
     #[error("history.since = {value:?}: use \"all\" or a date like \"2025-01-31\"")]
     Since {
@@ -738,6 +785,16 @@ struct RawConfig {
     models: BTreeMap<AgentKind, String>,
     #[serde(default)]
     jobs: BTreeMap<AgentJob, BTreeMap<AgentKind, RawJob>>,
+    #[serde(default)]
+    unattended: RawUnattended,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUnattended {
+    #[serde(default)]
+    fixes: bool,
+    targets: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -802,6 +859,7 @@ impl RawConfig {
         let servers = resolve_servers(self.servers, home, &mut problems);
         let models = resolve_models(self.models, &mut problems);
         let jobs = resolve_jobs(self.jobs, &mut problems);
+        let unattended = resolve_unattended(self.unattended, &repos, &servers, &mut problems);
 
         if !problems.is_empty() {
             return Err(problems);
@@ -816,8 +874,48 @@ impl RawConfig {
             servers,
             models,
             jobs,
+            unattended,
         })
     }
+}
+
+/// `[unattended]`: off unless `fixes = true`; then every target's fixes, or only those of the
+/// `targets` listed, each of which must be one this config sweeps.
+fn resolve_unattended(
+    raw: RawUnattended,
+    repos: &[RepoSlug],
+    servers: &[Server],
+    problems: &mut Vec<ConfigProblem>,
+) -> Unattended {
+    let Some(listed) = raw.targets else {
+        return if raw.fixes {
+            Unattended::All
+        } else {
+            Unattended::Off
+        };
+    };
+    if !raw.fixes {
+        problems.push(ConfigProblem::UnattendedTargetsWithoutFixes);
+        return Unattended::Off;
+    }
+    let known = |target: &str| {
+        target == "mac"
+            || target
+                .strip_prefix("github:")
+                .is_some_and(|repo| repos.iter().any(|r| r.to_string() == repo))
+            || target
+                .strip_prefix("server:")
+                .is_some_and(|name| servers.iter().any(|s| s.name.to_string() == name))
+    };
+    let mut targets = BTreeSet::new();
+    for (index, value) in listed.into_iter().enumerate() {
+        if known(&value) {
+            targets.insert(value);
+        } else {
+            problems.push(ConfigProblem::UnattendedTarget { index, value });
+        }
+    }
+    Unattended::Targets(targets)
 }
 
 fn resolve_jobs(
