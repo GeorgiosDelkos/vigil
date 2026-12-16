@@ -259,6 +259,14 @@ pub enum Batch {
 }
 
 impl Batch {
+    /// Whether `[unattended]` lets it run with nobody to confirm it.
+    pub fn unattended(&self) -> bool {
+        match self {
+            Self::All(plan) => plan.unattended(),
+            Self::One(plan) => plan.unattended(),
+        }
+    }
+
     /// Its target.
     pub fn target(&self) -> &str {
         match self {
@@ -494,6 +502,15 @@ pub fn run_apply(
     if read_applied(&apply.dir)?.is_some() {
         return Err(ApplyError::Applied);
     }
+    // Before anything changes: a plan whose fixes may not all run unattended dismisses nothing
+    // either.
+    if confirmed == Confirmed::YesFlag
+        && let Some(batch) = apply.batches.iter().find(|batch| !batch.unattended())
+    {
+        return Err(ApplyError::Unattended {
+            target: batch.target().to_owned(),
+        });
+    }
     for (target, dir_name, swept) in &apply.swept {
         if lifecycle::latest_of(data_dir, target, dir_name)?.swept != Some(*swept) {
             return Err(ApplyError::Stale {
@@ -597,6 +614,16 @@ fn write_applied(dir: &Path, applied: &Applied) -> Result<(), ApplyError> {
 /// Error that stops applying a plan.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
+    /// `--yes` asked to apply a plan with nobody to confirm it, and `[unattended]` does not
+    /// allow a fix of `target`.
+    #[error(
+        "the fixes of {target} may not run unattended: confirm the plan at a terminal, or allow \
+         it with fixes = true under [unattended] in config.toml"
+    )]
+    Unattended {
+        /// The first target it does not allow.
+        target: String,
+    },
     /// No review has written a plan.
     #[error("there is no plan; run a review first")]
     NoPlan,
@@ -682,6 +709,42 @@ mod tests {
         assert_eq!(
             plan(vec![item(1), item(2)]).labels(),
             ["dismissing 2 items"]
+        );
+    }
+
+    #[test]
+    fn only_yes_is_refused_where_unattended_fixes_are_not_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::new(tmp.path());
+        let key = FindingKey::new(&["a"]);
+        let report = crate::fix::tests::save_report_of(
+            &data_dir,
+            "20261105T000000Z",
+            "2026-11-05T00:00:00Z",
+            &[key],
+        );
+        let batch = Batch::All(crate::fix::tests::fix_all_of(&[key], &report));
+        assert!(!batch.unattended());
+        // Swept at a time no sweep of mac has, so a plan that gets past the check stops as
+        // stale, before anything runs.
+        let plan = ApplyPlan {
+            dir: tmp.path().join("review"),
+            swept: vec![(
+                "mac".to_owned(),
+                "mac".to_owned(),
+                "2026-01-01T00:00:00Z".parse().unwrap(),
+            )],
+            dismissals: Vec::new(),
+            batches: vec![batch],
+            skipped: Vec::new(),
+        };
+        let run = |confirmed| run_apply(&data_dir, &plan, confirmed, &mut |_| {}, &Cancel::new());
+        let err = run(Confirmed::YesFlag).unwrap_err();
+        assert!(matches!(err, ApplyError::Unattended { .. }), "{err:?}");
+        let err = run(Confirmed::Asked).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::Stale { .. }),
+            "a person confirmed: {err:?}"
         );
     }
 

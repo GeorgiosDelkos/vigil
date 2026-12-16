@@ -34,6 +34,15 @@ project_dirs = []
 [github]
 repos = []
 
+# Fixes that may run with nobody at a terminal to confirm them, when a script or an agent
+# passes --yes to `vigil fix` or `vigil apply`. Off unless fixes = true; targets limits it to
+# some: "mac", "github:owner/name" or "server:name" (an empty list allows none). A person at a
+# terminal confirms any fix.
+#
+# [unattended]
+# fixes = true
+# targets = ["mac"]
+
 # Servers to sweep over SSH. The app runs a fixed, read-only script on each (OS release and
 # packages, kernel, listening sockets, docker containers and images, lockfiles under `dirs`),
 # never with sudo. The host key must already be in ~/.ssh/known_hosts and login must not

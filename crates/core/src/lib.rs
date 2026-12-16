@@ -79,6 +79,7 @@ pub use crate::config::ServerName;
 pub use crate::config::Since;
 pub use crate::config::SshConn;
 pub use crate::config::SshWord;
+pub use crate::config::Unattended;
 pub use crate::detect::Detected;
 pub use crate::detect::detect;
 pub use crate::disk::Disk;

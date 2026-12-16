@@ -323,3 +323,64 @@ fn a_person_sees_the_fix_before_confirming_it_even_with_json() {
     let doc = document(&out);
     assert_eq!(doc["error"]["message"], "not confirmed; nothing was run");
 }
+
+#[test]
+fn yes_runs_a_fix_only_where_unattended_fixes_are_allowed() {
+    let sandbox = Sandbox::new(WEB);
+    assert!(sandbox.sweep("server-issues").status.success());
+    let key = &web_keys(&sandbox)[0];
+    let runs = sandbox.runs();
+
+    // Not allowed: refused before anything runs, and nothing waits for an answer.
+    for args in [
+        vec!["fix", key.as_str(), "--yes"],
+        vec!["fix", "all", "server:web", "--yes"],
+    ] {
+        let out = piped(&sandbox, "fix", &args, "");
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "--yes runs the fixes of server:web with nobody to confirm them only when \
+                 [unattended] in config.toml allows it"
+            ),
+            "{stderr}"
+        );
+    }
+    assert_eq!(sandbox.runs(), runs, "no agent ran");
+    assert!(sandbox.cli("review", &["review"]).status.success());
+    let runs = sandbox.runs();
+    let out = piped(&sandbox, "fix", &["apply", "--yes"], "");
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
+    assert!(
+        !sandbox.path().join("data/state/dismissals.json").exists(),
+        "a refused plan dismisses nothing either"
+    );
+    assert_eq!(sandbox.runs(), runs, "no agent ran");
+
+    // Allowed for another target only: still refused.
+    let config = sandbox.path().join("data/config.toml");
+    let only_mac = format!("{WEB}\n[unattended]\nfixes = true\ntargets = [\"mac\"]\n");
+    std::fs::write(&config, only_mac).unwrap();
+    for args in [vec!["fix", key.as_str(), "--yes"], vec!["apply", "--yes"]] {
+        let out = piped(&sandbox, "fix", &args, "");
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    assert!(!sandbox.path().join("data/state/dismissals.json").exists());
+    assert_eq!(sandbox.runs(), runs, "no agent ran");
+
+    // Allowed for this target: it runs, as the record says.
+    let web = format!("{WEB}\n[unattended]\nfixes = true\ntargets = [\"server:web\"]\n");
+    std::fs::write(&config, web).unwrap();
+    let out = piped(&sandbox, "fix", &["--json", "fix", key, "--yes"], "");
+    assert_ne!(out.status.code(), Some(4), "{}", text(&out.stderr));
+    assert_ne!(sandbox.runs(), runs, "the agent ran");
+    assert_eq!(sandbox.fixes()[0]["confirmed"], "yes_flag");
+    let doc = document(&out);
+    assert_eq!(doc["record"]["key"], key.as_str(), "{doc}");
+}

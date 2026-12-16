@@ -5,6 +5,7 @@
 //! fixes them all. [`Config::load`] returns only valid targets with unique names.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -49,6 +50,34 @@ pub struct Config {
     /// Per job and agent, a model that replaces the one in `models` and an effort level, from
     /// `[jobs.<job>.<agent>]`. Only what the user set is here.
     pub jobs: BTreeMap<(AgentJob, AgentKind), JobSetting>,
+    /// Which targets' fixes `--yes` may run with nobody to confirm them, from `[unattended]`.
+    pub unattended: Unattended,
+}
+
+/// Which targets' fixes may run with nobody to confirm them, as `--yes` asks: none unless the
+/// user sets `[unattended] fixes = true` (decided with the owner, 2026-12-16), so an agent
+/// that drives the CLI cannot run a fix the user did not allow. A person at a terminal
+/// confirms any fix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Unattended {
+    /// None: the default.
+    #[default]
+    Off,
+    /// Every target's.
+    All,
+    /// Only these targets': `mac`, `github:owner/name`, `server:name`.
+    Targets(BTreeSet<String>),
+}
+
+impl Unattended {
+    /// Whether a fix of `target` may run with nobody to confirm it.
+    pub fn allows(&self, target: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Targets(targets) => targets.contains(target),
+        }
+    }
 }
 
 impl Config {
@@ -65,6 +94,7 @@ impl Config {
             servers: Vec::new(),
             models: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            unattended: Unattended::Off,
         }
     }
 
@@ -587,6 +617,23 @@ fn join_problems(problems: &[ConfigProblem]) -> String {
 /// One invalid value in `config.toml`. Each message names the key and how to fix it.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigProblem {
+    /// `unattended.targets` is set but `unattended.fixes` is not true.
+    #[error(
+        "unattended.targets is set, but unattended.fixes is not true: set fixes = true to let \
+         --yes run those targets' fixes, or remove targets"
+    )]
+    UnattendedTargetsWithoutFixes,
+    /// `unattended.targets` names a target this config does not sweep.
+    #[error(
+        "unattended.targets[{index}] = {value:?}: use \"mac\", \"github:<owner>/<name>\" of a \
+         repository in github.repos, or \"server:<name>\" of a server in [[servers]]"
+    )]
+    UnattendedTarget {
+        /// Position in the list.
+        index: usize,
+        /// The value found.
+        value: String,
+    },
     /// `history.since` is neither `"all"` nor a date.
     #[error("history.since = {value:?}: use \"all\" or a date like \"2025-01-31\"")]
     Since {
@@ -738,6 +785,16 @@ struct RawConfig {
     models: BTreeMap<AgentKind, String>,
     #[serde(default)]
     jobs: BTreeMap<AgentJob, BTreeMap<AgentKind, RawJob>>,
+    #[serde(default)]
+    unattended: RawUnattended,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUnattended {
+    #[serde(default)]
+    fixes: bool,
+    targets: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -802,6 +859,7 @@ impl RawConfig {
         let servers = resolve_servers(self.servers, home, &mut problems);
         let models = resolve_models(self.models, &mut problems);
         let jobs = resolve_jobs(self.jobs, &mut problems);
+        let unattended = resolve_unattended(self.unattended, &repos, &servers, &mut problems);
 
         if !problems.is_empty() {
             return Err(problems);
@@ -816,8 +874,59 @@ impl RawConfig {
             servers,
             models,
             jobs,
+            unattended,
         })
     }
+}
+
+/// `[unattended]`: off unless `fixes = true`; then every target's fixes, or only those of the
+/// `targets` listed, each of which must be one this config sweeps.
+fn resolve_unattended(
+    raw: RawUnattended,
+    repos: &[RepoSlug],
+    servers: &[Server],
+    problems: &mut Vec<ConfigProblem>,
+) -> Unattended {
+    let Some(listed) = raw.targets else {
+        return if raw.fixes {
+            Unattended::All
+        } else {
+            Unattended::Off
+        };
+    };
+    if !raw.fixes {
+        problems.push(ConfigProblem::UnattendedTargetsWithoutFixes);
+        return Unattended::Off;
+    }
+    // As the sweep spells the target, so `allows` matches its key: GitHub and the servers'
+    // unique names ignore case.
+    let known = |target: &str| -> Option<String> {
+        if target == "mac" {
+            return Some("mac".to_owned());
+        }
+        if let Some(repo) = target.strip_prefix("github:") {
+            return repos
+                .iter()
+                .find(|r| r.to_string().eq_ignore_ascii_case(repo))
+                .map(|r| format!("github:{r}"));
+        }
+        let name = target.strip_prefix("server:")?;
+        servers
+            .iter()
+            .find(|s| s.name.to_string().eq_ignore_ascii_case(name))
+            .map(|s| format!("server:{}", s.name))
+    };
+    // An empty list allows no target: removing the last one in the app's settings leaves it so.
+    let mut targets = BTreeSet::new();
+    for (index, value) in listed.into_iter().enumerate() {
+        match known(&value) {
+            Some(target) => {
+                targets.insert(target);
+            }
+            None => problems.push(ConfigProblem::UnattendedTarget { index, value }),
+        }
+    }
+    Unattended::Targets(targets)
 }
 
 fn resolve_jobs(
@@ -1090,6 +1199,92 @@ mod tests {
         assert_eq!(
             resolve(DEFAULT_CONFIG).unwrap(),
             Config::default_for_tests()
+        );
+    }
+
+    #[test]
+    fn fixes_run_unattended_only_where_the_user_allows_it() {
+        assert_eq!(resolve("").unwrap().unattended, Unattended::Off);
+        assert_eq!(
+            resolve("[unattended]\nfixes = false").unwrap().unattended,
+            Unattended::Off
+        );
+        let all = resolve("[unattended]\nfixes = true").unwrap().unattended;
+        assert_eq!(all, Unattended::All);
+        assert!(all.allows("mac") && all.allows("server:web"));
+
+        let some = resolve(
+            r#"
+            github.repos = ["o/r"]
+            [[servers]]
+            name = "web"
+            ssh = "web"
+            [unattended]
+            fixes = true
+            targets = ["mac", "server:web", "github:o/r"]
+            "#,
+        )
+        .unwrap()
+        .unattended;
+        for target in ["mac", "server:web", "github:o/r"] {
+            assert!(some.allows(target), "{target}");
+        }
+        assert!(!some.allows("server:db"));
+        assert!(!some.allows("github:o/other"));
+        assert!(!Unattended::Off.allows("mac"));
+
+        // Spelled as the sweep spells the target, whatever the case in the list.
+        let cased = resolve(
+            r#"
+            github.repos = ["O/R"]
+            [[servers]]
+            name = "Web"
+            ssh = "web"
+            [unattended]
+            fixes = true
+            targets = ["github:o/r", "server:WEB"]
+            "#,
+        )
+        .unwrap()
+        .unattended;
+        assert!(cased.allows("github:O/R") && cased.allows("server:Web"));
+        assert!(!cased.allows("mac"));
+
+        let none = resolve("[unattended]\nfixes = true\ntargets = []")
+            .unwrap()
+            .unattended;
+        assert_eq!(none, Unattended::Targets(BTreeSet::new()));
+        assert!(!none.allows("mac"), "an empty list allows nothing");
+
+        let problems = resolve(
+            r#"
+            [[servers]]
+            name = "web"
+            ssh = "web"
+            [unattended]
+            fixes = true
+            targets = ["mac", "server:db", "github:o/r", "web"]
+            "#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [1, 2, 3].map(|index| {
+                let value = ["", "server:db", "github:o/r", "web"][index];
+                format!(
+                    "unattended.targets[{index}] = {value:?}: use \"mac\", \
+                     \"github:<owner>/<name>\" of a repository in github.repos, or \
+                     \"server:<name>\" of a server in [[servers]]"
+                )
+            })
+        );
+        assert_eq!(
+            resolve("[unattended]\ntargets = [\"mac\"]").unwrap_err(),
+            [ConfigProblem::UnattendedTargetsWithoutFixes]
+        );
+        assert!(
+            toml::from_str::<RawConfig>("[unattended]\nfix = true").is_err(),
+            "only known keys"
         );
     }
 

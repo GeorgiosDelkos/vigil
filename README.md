@@ -404,7 +404,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil dismiss <key> --reason <text>` | Hide a finding or issue, for a reason; a finding returns if its advisory changes |
 | `vigil fixed <key> [--note <text>]` | Mark a finding fixed by hand, with every advisory of its component; the next sweep confirms it, or shows it again as still found |
 | `vigil undismiss <key>` | Show a dismissed finding or issue again |
-| `vigil fix <key> [--yes]` | Show a finding's fix, ask to confirm, and have the agent apply it |
+| `vigil fix <key> [--yes]` | Show a finding's fix, ask to confirm, and have the agent apply it; `--yes` only where `[unattended]` allows it |
 | `vigil review` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
 | `vigil usage [--days 30]` | What the agent's runs cost, by job and model, as Claude Code reported it |
 | `vigil apply [--skip <key>]... [--yes]` | Show the newest plan with every fix's exact commands, ask once, then dismiss and fix as it says; `--skip` leaves an item out. A plan is applied once, and refused after a newer sweep |
@@ -436,6 +436,19 @@ stdout is not a terminal, so nobody confirms a fix they cannot see. This keeps a
 running by accident; it is no boundary against a program set on running one, which can make
 itself a terminal. An agent can sweep, review, read the findings and show you the fix; you run
 `vigil fix <key>` or `vigil apply` yourself.
+
+`--yes` skips the question only where you allowed it in `config.toml`. Without `[unattended]`
+it is refused (exit 4) and nothing runs:
+
+```toml
+[unattended]
+fixes = true                     # --yes may run fixes with nobody to confirm them
+targets = ["mac", "server:web"]  # optional: only on these targets; every target otherwise
+```
+
+`apply --yes` runs nothing, and dismisses nothing, when any fix in the plan is on a target that
+is not allowed. An empty `targets` list allows none; removing a repository or server in the
+app's settings drops it from the list too.
 
 ## Advisory sources
 
