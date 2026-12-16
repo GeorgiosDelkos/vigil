@@ -261,3 +261,42 @@ fn installing_for_another_data_folder_says_which_it_replaces() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn a_due_sweep_that_cannot_start_fails() {
+    let sandbox = Sandbox::new("[schedule]\nevery_hours = 6\n");
+    let out = sandbox.cli("ok", &["sweep", "--due"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("no agent chosen"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn a_log_at_its_limit_is_kept() {
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    let log = sandbox.path().join("data/scheduled-sweep.log");
+    std::fs::write(&log, vec![b'x'; 1 << 20]).unwrap();
+    assert!(sandbox.cli("ok", &["sweep", "--due"]).status.success());
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 1 << 20);
+}
+
+#[test]
+fn a_launch_agent_that_cannot_be_removed_is_a_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    assert!(sandbox.cli("ok", &["schedule", "install"]).status.success());
+    let agents = sandbox.path().join("Library/LaunchAgents");
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = sandbox.cli("ok", &["schedule", "uninstall"]);
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("remove "),
+        "{}",
+        text(&out.stderr)
+    );
+}
