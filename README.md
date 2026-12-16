@@ -412,6 +412,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil fix <key> [--yes]` | Show a finding's fix, ask to confirm, and have the agent apply it; `--yes` only where `[unattended]` allows it |
 | `vigil review` | Have the agent review every open item on every target, and print its plan: what to fix, what to dismiss and what to leave for you, each with a reason |
 | `vigil usage [--days 30]` | What the agent's runs cost, by job and model, as Claude Code reported it |
+| `vigil agent-guide` | Print how a coding agent or a script drives Vigil |
 | `vigil apply [--skip <key>]... [--yes]` | Show the newest plan with every fix's exact commands, ask once, then dismiss and fix as it says; `--skip` leaves an item out. A plan is applied once, and refused after a newer sweep |
 
 At a terminal the output is in colour, severities as in the app; it is plain text with
@@ -423,6 +424,10 @@ Every command takes `--data-dir <dir>` to use another data folder. Ctrl-C cancel
 cleanly (exit code 130); a second Ctrl-C exits at once.
 
 ### For scripts and agents
+
+`vigil agent-guide` prints a guide written for a coding agent that drives Vigil for you: the
+rules it must keep, each command's JSON fields, the exit codes and a session. Each release has it
+attached as `vigil-agent-guide.md`; point your agent at it.
 
 Every command takes `--json`: stdout then holds exactly one JSON object when the command ends,
 with `schema_version` (1), the command's fields (`status` gives the app's whole main view, `fix`

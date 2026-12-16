@@ -88,6 +88,9 @@ mod settings;
 mod style;
 mod views;
 
+/// How an agent drives Vigil, printed by `vigil agent-guide`.
+const GUIDE: &str = include_str!("../agent-guide.md");
+
 /// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
 #[derive(Debug, Parser)]
 #[command(version, after_help = EXIT_CODES)]
@@ -184,6 +187,9 @@ enum Command {
         #[command(subcommand)]
         action: settings::TargetAction,
     },
+    /// Print how a coding agent or a script drives Vigil: the rules, the JSON documents, the
+    /// exit codes and a session. The same guide is attached to each release.
+    AgentGuide,
     /// What needs you: open items by severity, each target, fixes waiting for a sweep to
     /// confirm them, and a plan waiting to be applied.
     ///
@@ -322,6 +328,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
+    if matches!(cli.command, Command::AgentGuide) {
+        // Reads no data, so it makes no data folder.
+        out.text(GUIDE.trim_end());
+        return out.set("guide", GUIDE);
+    }
     let data_dir = match cli.data_dir {
         Some(dir) => DataDir::new(dir),
         None => DataDir::for_home(&home()?),
@@ -362,6 +373,7 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
         Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
         Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
+        Command::AgentGuide => unreachable!("printed before the data folder is made"),
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -1333,6 +1345,39 @@ fn models(config: &Config, agent: AgentKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_guide_names_every_command_and_exit_code() {
+        // Each command, and each of its own subcommands, as the guide's table starts a row with
+        // it: a whole word.
+        fn named(command: &clap::Command, path: &str) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let row = format!("| `{path}");
+                assert!(
+                    GUIDE
+                        .match_indices(&row)
+                        .any(|(at, _)| { GUIDE[at + row.len()..].starts_with([' ', '`']) }),
+                    "no row of the guide starts with {path}"
+                );
+                if path.split(' ').count() < 3 {
+                    named(sub, &path);
+                }
+            }
+        }
+        named(&<Cli as clap::CommandFactory>::command(), "vigil");
+        for kind in [
+            Kind::Error,
+            Kind::Incomplete,
+            Kind::NotConfirmed,
+            Kind::Cancelled,
+        ] {
+            let row = format!("| {} | `{}` |", kind.code(), kind.name());
+            assert!(GUIDE.contains(&row), "{row} is not in the guide");
+        }
+        let version = format!("`schema_version`: `{}`", output::SCHEMA_VERSION);
+        assert!(GUIDE.contains(&version), "{version} is not in the guide");
+    }
 
     #[test]
     fn every_command_is_defined_as_clap_expects() {
