@@ -111,6 +111,11 @@ impl Out {
         }
     }
 
+    /// Whether the command prints one JSON document.
+    pub(crate) fn json(&self) -> bool {
+        self.json
+    }
+
     /// Sets `key` in the JSON document; nothing without `--json`.
     ///
     /// # Errors

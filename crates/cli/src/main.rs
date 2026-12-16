@@ -81,6 +81,7 @@ use crate::output::print_json;
 use crate::output::status;
 use crate::output::warn;
 
+mod browse;
 mod exit;
 mod output;
 mod schedule;
@@ -187,6 +188,10 @@ enum Command {
         #[command(subcommand)]
         action: settings::TargetAction,
     },
+    /// Browse what needs you full screen: the open items, the fixes waiting for a sweep, each
+    /// target, and the one selected in full. Keys dismiss an item, mark it fixed, or start its
+    /// fix, which asks to confirm it as `vigil fix` does. Needs a terminal.
+    Browse,
     /// Print how a coding agent or a script drives Vigil: the rules, the JSON documents, the
     /// exit codes and a session. The same guide is attached to each release.
     AgentGuide,
@@ -374,6 +379,7 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
         Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
         Command::AgentGuide => unreachable!("printed before the data folder is made"),
+        Command::Browse => show_browse(&data_dir, out)?,
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -487,24 +493,119 @@ fn cancelled(what: &str) -> anyhow::Error {
     Failure::error(Kind::Cancelled, format!("{what} was cancelled"))
 }
 
-/// A cancel request that Ctrl-C makes. The agent runs in its own process group, so the
-/// terminal's Ctrl-C reaches only this process, which then stops the agent and everything it
-/// started and cleans up: a few seconds at most. A second Ctrl-C exits at once, and so does a
-/// closed terminal or `kill`; the core's watchdog then stops the agent within a few seconds,
-/// and the next sweep removes the unfinished folder.
-fn cancel_on_ctrl_c() -> anyhow::Result<Cancel> {
+/// The cancel request of the job running now, which Ctrl-C makes: none between jobs.
+static RUNNING: std::sync::Mutex<Option<Cancel>> = std::sync::Mutex::new(None);
+
+/// Ctrl-C's handler, installed once, as it can be. With a job running it cancels the job;
+/// with none it exits 130, as the default handler would, putting the terminal back first when
+/// `vigil browse` has it full screen.
+fn handle_ctrl_c() -> anyhow::Result<()> {
+    static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            ctrlc::set_handler(|| {
+                let running = RUNNING.lock().ok().and_then(|running| running.clone());
+                match running {
+                    Some(cancel) if !cancel.is_cancelled() => {
+                        status("stopping; Ctrl-C again to quit at once");
+                        cancel.cancel();
+                    }
+                    _ => {
+                        browse::leave_screen();
+                        // 128 + SIGINT, the shell's code for a command stopped by Ctrl-C.
+                        std::process::exit(130);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+        .context("handle Ctrl-C")
+}
+
+/// A cancel request that Ctrl-C makes, for the job about to run, until it is dropped. The
+/// agent runs in its own process group, so the terminal's Ctrl-C reaches only this process,
+/// which then stops the agent and everything it started and cleans up: a few seconds at most.
+/// `kill` and a closed terminal cancel it too. A second one exits at once; the core's watchdog
+/// then stops the agent within a few seconds, and the next sweep removes the unfinished folder.
+fn cancel_on_ctrl_c() -> anyhow::Result<Armed> {
+    handle_ctrl_c()?;
     let cancel = Cancel::new();
-    let handler = cancel.clone();
-    ctrlc::set_handler(move || {
-        if handler.is_cancelled() {
-            // 128 + SIGINT, the shell's code for a command stopped by Ctrl-C.
-            std::process::exit(130);
+    *RUNNING
+        .lock()
+        .map_err(|_| anyhow::anyhow!("handle Ctrl-C"))? = Some(cancel.clone());
+    Ok(Armed(cancel))
+}
+
+/// The cancel request Ctrl-C makes while it lives; once it is dropped, Ctrl-C exits again, so
+/// one job's request never swallows a Ctrl-C meant for what follows (`vigil browse` runs one
+/// fix after another).
+struct Armed(Cancel);
+
+impl std::ops::Deref for Armed {
+    type Target = Cancel;
+
+    fn deref(&self) -> &Cancel {
+        &self.0
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        if let Ok(mut running) = RUNNING.lock() {
+            *running = None;
         }
-        status("stopping; Ctrl-C again to quit at once");
-        handler.cancel();
-    })
-    .context("handle Ctrl-C")?;
-    Ok(cancel)
+    }
+}
+
+/// `vigil browse`, in colour as the styled output is.
+fn show_browse(data_dir: &DataDir, out: &mut Out) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !out.json(),
+        "vigil browse has no JSON; `vigil status --json` gives the view it shows"
+    );
+    let colour = style::colour(false);
+    // Before the screen is up: a signal then puts the terminal back before it exits.
+    handle_ctrl_c()?;
+    browse::run(&mut Browsing { data_dir, out }, colour)
+}
+
+/// What the keys of `vigil browse` do: the same as the commands.
+struct Browsing<'a> {
+    data_dir: &'a DataDir,
+    out: &'a mut Out,
+}
+
+impl browse::Actions for Browsing<'_> {
+    fn view(&mut self) -> anyhow::Result<vigil_core::PopoverView> {
+        let config = load_config(self.data_dir)?;
+        Ok(popover_view(latest(self.data_dir, &config)))
+    }
+
+    fn dismiss(&mut self, key: FindingKey, reason: &str) -> anyhow::Result<String> {
+        dismiss(self.data_dir, key, reason)?;
+        Ok(format!("dismissed {key}"))
+    }
+
+    fn mark_fixed(&mut self, key: FindingKey, note: &str) -> anyhow::Result<String> {
+        let config = load_config(self.data_dir)?;
+        let marked = mark_fixed(self.data_dir, &config, key, note)?;
+        Ok(format!(
+            "marked {} on {} fixed; the next sweep confirms it",
+            marked.name, marked.target
+        ))
+    }
+
+    fn fix(&mut self, key: FindingKey) -> anyhow::Result<()> {
+        let config = load_config(self.data_dir)?;
+        fix(self.data_dir, &config, key, false, self.out)
+    }
+
+    fn fix_all(&mut self, target: &str) -> anyhow::Result<()> {
+        let config = load_config(self.data_dir)?;
+        fix_all(self.data_dir, &config, target, false, self.out)
+    }
 }
 
 /// Sweeps `targets` and prints each report; fails when any target swept has no valid verdict.
@@ -706,7 +807,7 @@ fn apply(
             } => status(&format!("fix run {index} of {count}: {target}")),
             ApplyProgress::Fix(_) => {}
         },
-        &cancel_on_ctrl_c()?,
+        &*cancel_on_ctrl_c()?,
     ) {
         Err(ApplyError::Cancelled) => return Err(cancelled("applying the plan")),
         Err(error @ ApplyError::Unattended { .. }) => {

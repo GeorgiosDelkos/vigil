@@ -403,6 +403,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil sweep --due` | Sweep only the targets the schedule in `config.toml` says are due, as the app does; post a notification for new critical or high findings, then review (unless `[schedule] review = false`) and post one for a new plan |
 | `vigil schedule install \| uninstall` | Have launchd run `vigil sweep --due` every 15 minutes without the app: writes, or removes, `~/Library/LaunchAgents/io.github.georgiosdelkos.vigil.cli.sweep.plist`, its output in the data folder's `scheduled-sweep.log` |
 | `vigil status` | What needs you, as the app's main view shows it: open items by severity, each target, fixes to confirm, and a plan ready to apply |
+| `vigil browse` | What needs you full screen: the open items, the fixes waiting for a sweep and each target, beside the selected one in full; `d` dismisses, `m` marks fixed, `f` shows the fix and asks to run it, `Tab` switches, `q` quits |
 | `vigil findings` | Each target's open findings, with their keys |
 | `vigil show <key>` | One finding or issue in full: what is affected and where, why it matters, the evidence, its advisories with their pages, and the fix with its exact commands |
 | `vigil report [--open \| --terminal]` | Write `report.html`, a dark page with every finding in full, print its path, and open it in the browser; `--terminal` shows the same report here instead, through `$PAGER` (`less`) when it is longer than the screen |
