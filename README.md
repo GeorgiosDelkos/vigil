@@ -308,7 +308,7 @@ from a terminal or for a coding agent you point at it, with the same data folder
 safety model. Each release from 0.8.0 on carries it as a universal binary, signed with the
 Developer ID and notarized, which needs neither Node.js nor the app.
 
-With Homebrew, which also updates it (from 0.8.0 on, once its formula is in this repository):
+With Homebrew, which also updates it:
 
 ```sh
 brew tap georgiosdelkos/vigil https://github.com/GeorgiosDelkos/vigil
