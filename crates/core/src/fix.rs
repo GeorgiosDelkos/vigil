@@ -1716,27 +1716,22 @@ pub(crate) fn append(data_dir: &DataDir, records: &[FixRecord]) -> Result<(), Fi
         .collect();
     lifecycle::locked(data_dir, |state| {
         let path = state.join(FIXES_FILE);
-        let written = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut file| {
-                let torn = if file.metadata()?.len() > 0 {
-                    let mut last = [0];
-                    file.seek(SeekFrom::End(-1))?;
-                    file.read_exact(&mut last)?;
-                    last[0] != b'\n'
-                } else {
-                    false
-                };
-                let start = if torn { "\n" } else { "" };
-                file.write_all(format!("{start}{lines}").as_bytes())?;
-                file.sync_data()?;
-                // Always, not only when the file is new: fixes are rare, and a test cannot
-                // tell the two apart, so the cheaper rule would go unchecked.
-                fs::File::open(state)?.sync_all()
-            });
+        let written = paths::open_append(&path, true).and_then(|mut file| {
+            let torn = if file.metadata()?.len() > 0 {
+                let mut last = [0];
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+                last[0] != b'\n'
+            } else {
+                false
+            };
+            let start = if torn { "\n" } else { "" };
+            file.write_all(format!("{start}{lines}").as_bytes())?;
+            file.sync_data()?;
+            // Always, not only when the file is new: fixes are rare, and a test cannot
+            // tell the two apart, so the cheaper rule would go unchecked.
+            fs::File::open(state)?.sync_all()
+        });
         Ok(written.map_err(paths::writing(path))?)
     })?;
     Ok(())

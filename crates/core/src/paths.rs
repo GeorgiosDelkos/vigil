@@ -315,7 +315,15 @@ pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         .expect("the path names a file")
         .to_string_lossy();
     let partial = path.with_file_name(format!(".{name}.partial"));
-    fs::File::create(&partial)
+    // Removed, then made new: a link left in its place is replaced, never written through.
+    match fs::remove_file(&partial) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;
             file.sync_data()
@@ -329,6 +337,21 @@ pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         .parent()
         .expect("a path that names a file has a parent");
     fs::File::open(folder)?.sync_all()
+}
+
+/// Opens `path` to append to it, made when it is not there. A link in its place is removed
+/// first, so a line is never written through it to a file outside the data folder; one put
+/// back meanwhile makes the open fail rather than follow it.
+pub(crate) fn open_append(path: &Path, read: bool) -> io::Result<fs::File> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(path)?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .read(read)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
 }
 
 /// Opens `path` for reading only when it is a regular file, not a link: every file an agent
@@ -463,6 +486,38 @@ pub(crate) fn release_fifo(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appending_and_replacing_never_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mine = tmp.path().join("mine.txt");
+        fs::write(&mine, "mine\n").unwrap();
+
+        let ledger = tmp.path().join("usage.jsonl");
+        std::os::unix::fs::symlink(&mine, &ledger).unwrap();
+        open_append(&ledger, false)
+            .unwrap()
+            .write_all(b"line\n")
+            .unwrap();
+        open_append(&ledger, false)
+            .unwrap()
+            .write_all(b"two\n")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), "line\ntwo\n");
+        assert!(
+            !fs::symlink_metadata(&ledger)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let state = tmp.path().join("dismissals.json");
+        std::os::unix::fs::symlink(&mine, tmp.path().join(".dismissals.json.partial")).unwrap();
+        replace_file(&state, "{}\n").unwrap();
+        assert_eq!(fs::read_to_string(&state).unwrap(), "{}\n");
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine\n");
+        assert!(!tmp.path().join(".dismissals.json.partial").exists());
+    }
 
     #[test]
     fn overwrite_regular_replaces_a_file_and_refuses_a_link_or_fifo() {

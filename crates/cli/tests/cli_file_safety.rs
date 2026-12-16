@@ -428,6 +428,98 @@ fn a_link_in_the_data_folder_does_not_carry_a_write_out_of_it() {
     assert_eq!(changes(&before, &snapshot(sandbox.path())), "");
 }
 
+/// Links in place of the files Vigil writes in its data folder, each to a file of the user's
+/// outside it: the state files the commands append to or replace, a replace's temporary file,
+/// and an older sweep's folder. Every write goes to the data folder, never through a link.
+#[test]
+fn links_in_the_state_and_sweeps_folders_carry_no_write_out_of_the_data_folder() {
+    let sandbox = home();
+    let out = run(&sandbox, "server-issues", &["sweep"], None);
+    let keys = issue_keys(&sandbox, "server-web");
+    assert_eq!(keys.len(), 2, "{}", text(&out.stderr));
+
+    let state = sandbox.path().join("data/state");
+    fs::create_dir_all(&state).expect("writable");
+    let mut planted = Vec::new();
+    for name in [
+        "fixes.jsonl",
+        "usage.jsonl",
+        "dismissals.json",
+        ".dismissals.json.partial",
+        ".lock",
+    ] {
+        let target = sandbox.path().join(format!("Documents/{name}.mine"));
+        // What each would hold of Vigil's, so it is read as Vigil's own.
+        let mine = if name == "dismissals.json" {
+            "{}\n"
+        } else {
+            "\n"
+        };
+        fs::write(&target, mine).expect("writable");
+        drop(fs::remove_file(state.join(name)));
+        symlink(&target, state.join(name)).expect("writable");
+        planted.push((target, mine));
+    }
+    // An older sweep's folder that is a link to a folder of the user's: retention removes the
+    // link, never what it points at.
+    let mine = sandbox.path().join("Documents/old-sweep");
+    fs::create_dir_all(&mine).expect("writable");
+    fs::write(mine.join("kept.txt"), "kept\n").expect("writable");
+    symlink(
+        &mine,
+        sandbox.path().join("data/sweeps/2000-01-01T00-00-00Z"),
+    )
+    .expect("writable");
+    let before = snapshot(sandbox.path());
+
+    for args in [
+        &["dismiss", &keys[1], "--reason", "patched"][..],
+        &["fixed", &keys[0], "--note", "by hand"],
+        &["undismiss", &keys[1]],
+        &["sweep"],
+        &["review"],
+        &["usage"],
+    ] {
+        let mode = if args[0] == "review" {
+            "review"
+        } else {
+            "server-issues"
+        };
+        let out = run(&sandbox, mode, args, None);
+        // Each did its work, so a refusal cannot pass for safety; the sweep is incomplete
+        // only for server:down.
+        let expected = if args[0] == "sweep" { 3 } else { 0 };
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "`vigil {}`: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+        for (target, mine) in &planted {
+            assert_eq!(
+                fs::read_to_string(target).expect("still there"),
+                *mine,
+                "`vigil {}` wrote through a link to {}: {}",
+                args.join(" "),
+                target.display(),
+                text(&out.stderr)
+            );
+        }
+        assert_eq!(
+            changes(&before, &snapshot(sandbox.path())),
+            "",
+            "`vigil {}`: {}",
+            args.join(" "),
+            text(&out.stderr)
+        );
+    }
+    assert!(
+        mine.join("kept.txt").is_file(),
+        "the user's folder is there"
+    );
+}
+
 /// Fails unless `out` is how `step` ends: success, or a failure whose error names
 /// [`Step::error`].
 fn ended_as_expected(step: &Step, out: &Output) {

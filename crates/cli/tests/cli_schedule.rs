@@ -77,6 +77,30 @@ fn a_due_sweep_reviews_after_it_and_notifies_a_new_plan() {
             "A plan is ready: fix 1, dismiss 1"
         ]
     );
+
+    // Scheduled, the agent runs as restricted as when asked: each sweep reads and writes only
+    // its findings, and the review only its decisions.
+    let mut logs = Vec::new();
+    for sweep in std::fs::read_dir(sandbox.path().join("data/sweeps")).unwrap() {
+        for target in std::fs::read_dir(sweep.unwrap().path())
+            .into_iter()
+            .flatten()
+        {
+            let log = target.unwrap().path().join("agent-1.log");
+            if log.is_file() {
+                logs.push(std::fs::read_to_string(log).unwrap());
+            }
+        }
+    }
+    assert_eq!(logs.len(), 2, "the Mac and server:web");
+    for log in &logs {
+        assert!(log.contains("--permission-mode dontAsk"), "{log}");
+        assert!(log.contains("Edit(./findings.json)"), "{log}");
+        assert!(!log.contains("bypassPermissions"), "{log}");
+    }
+    let review = sandbox.seen("args");
+    assert!(review.contains("Edit(./decisions.json)"), "{review}");
+    assert!(!review.contains("bypassPermissions"), "{review}");
 }
 
 #[test]
