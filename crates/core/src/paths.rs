@@ -82,8 +82,8 @@ impl DataDir {
     /// since only the owner may change a folder's mode. So the inventory, reports and agent
     /// logs inside stay private, and no other user can plant a symlink where a sweep deletes.
     ///
-    /// Only the root is checked: what is inside it was created by Vigil, and its parent
-    /// folders are the user's to keep.
+    /// Inside it, Vigil's own folders must be real folders too, when they are there; what is
+    /// in them was created by Vigil. Its parent folders are the user's to keep.
     ///
     /// # Errors
     ///
@@ -114,7 +114,22 @@ impl DataDir {
             });
         }
         fs::set_permissions(root, fs::Permissions::from_mode(mode & 0o700))
-            .map_err(|e| chmod_error(root, e))
+            .map_err(|e| chmod_error(root, e))?;
+        // Vigil's own folders inside are made by it, so a link in place of one was put there:
+        // what is written in it would land in a folder of the user's. Refused, as for the root.
+        for folder in [
+            self.sweeps_dir(),
+            self.state_dir(),
+            self.fixes_dir(),
+            self.reviews_dir(),
+            self.prompts_dir(),
+            self.feeds_dir(),
+        ] {
+            if fs::symlink_metadata(&folder).is_ok_and(|meta| !meta.is_dir()) {
+                return Err(DataDirError::NotItsFolder { path: folder });
+            }
+        }
+        Ok(())
     }
 
     /// Creates the data directory (see [`DataDir::ensure_private`]) and writes the default
@@ -214,6 +229,17 @@ pub enum DataDirError {
     )]
     NotAFolder {
         /// The data folder.
+        path: PathBuf,
+    },
+    /// One of Vigil's own folders inside it is a link or not a folder: Vigil makes them, so
+    /// something else put it there.
+    #[error(
+        "{} is a link or a file, not the folder Vigil makes there; move it away, and Vigil \
+         makes the folder again",
+        path.display()
+    )]
+    NotItsFolder {
+        /// The folder.
         path: PathBuf,
     },
     /// Other users can write to the folder, so they could have changed what is in it.
@@ -342,16 +368,47 @@ pub(crate) fn replace_file(path: &Path, text: &str) -> io::Result<()> {
 /// Opens `path` to append to it, made when it is not there. A link in its place is removed
 /// first, so a line is never written through it to a file outside the data folder; one put
 /// back meanwhile makes the open fail rather than follow it.
+///
+/// Refused, with nothing written, when what is there is not a plain file of its own: a FIFO
+/// (opened without waiting, so it cannot hang a writer that holds a lock) or a file with other
+/// hard links, whose writes would land in a file of the user's too.
 pub(crate) fn open_append(path: &Path, read: bool) -> io::Result<fs::File> {
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        fs::remove_file(path)?;
-    }
-    fs::OpenOptions::new()
+    unlink_link(path)?;
+    let file = fs::OpenOptions::new()
         .create(true)
         .read(read)
         .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    plain_file(&file, path)?;
+    Ok(file)
+}
+
+/// Removes `path` when it is a link, so what is made there next is a file of its own. Gone
+/// already, as when another process removed it first, is no failure.
+fn unlink_link(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless `file`, opened at `path`, is a regular file with no other hard link.
+fn plain_file(file: &fs::File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() > 1 {
+        return Err(io::Error::other(format!(
+            "{} is not a file of Vigil's own (a FIFO, a device or a file with other hard \
+             links); move it away",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Opens `path` for reading only when it is a regular file, not a link: every file an agent
@@ -414,10 +471,16 @@ pub(crate) fn open_lock(
 ) -> Result<(fs::File, PathBuf), (PathBuf, io::Error)> {
     fs::create_dir_all(dir).map_err(|e| (dir.to_owned(), e))?;
     let path = dir.join(name);
+    // A link in its place would make or open a file of the user's; a lock needs no content,
+    // so one of its own replaces it.
+    if let Err(e) = unlink_link(&path) {
+        return Err((path, e));
+    }
     match fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
     {
         Ok(file) => Ok((file, path)),
@@ -517,6 +580,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&state).unwrap(), "{}\n");
         assert_eq!(fs::read_to_string(&mine).unwrap(), "mine\n");
         assert!(!tmp.path().join(".dismissals.json.partial").exists());
+
+        // A hard link to a file of the user's, and a FIFO, are refused rather than written.
+        let hard = tmp.path().join("fixes.jsonl");
+        fs::hard_link(&mine, &hard).unwrap();
+        let error = open_append(&hard, true).unwrap_err();
+        assert!(error.to_string().contains("hard"), "{error}");
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine\n");
+        let fifo = tmp.path().join("fifo.jsonl");
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(
+            open_append(&fifo, false).is_err(),
+            "refused without waiting"
+        );
+
+        // A lock in a link's place is a file of its own; the link's target is not made.
+        let nowhere = tmp.path().join("made-by-the-lock");
+        std::os::unix::fs::symlink(&nowhere, tmp.path().join(".lock")).unwrap();
+        let (_lock, path) = open_lock(tmp.path(), ".lock").unwrap();
+        assert!(!nowhere.exists());
+        assert!(fs::symlink_metadata(path).unwrap().is_file());
     }
 
     #[test]
@@ -650,6 +737,21 @@ mod tests {
         std::os::unix::fs::symlink(&shared, &link).unwrap();
         let err = DataDir::new(&link).ensure_private().unwrap_err();
         assert!(matches!(err, DataDirError::NotAFolder { .. }), "{err:?}");
+
+        // A link in place of one of Vigil's own folders inside.
+        let data = tmp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let mine = tmp.path().join("mine");
+        fs::create_dir(&mine).unwrap();
+        std::os::unix::fs::symlink(&mine, data.join("state")).unwrap();
+        let err = DataDir::new(&data).ensure_private().unwrap_err();
+        assert!(
+            matches!(&err, DataDirError::NotItsFolder { path } if path.ends_with("state")),
+            "{err:?}"
+        );
+        fs::remove_file(data.join("state")).unwrap();
+        fs::create_dir(data.join("state")).unwrap();
+        DataDir::new(&data).ensure_private().unwrap();
         let file = tmp.path().join("file");
         fs::write(&file, "").unwrap();
         let err = DataDir::new(&file).ensure_private().unwrap_err();

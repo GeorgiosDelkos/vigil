@@ -299,6 +299,16 @@ fn a_due_sweep_that_cannot_start_fails() {
 }
 
 #[test]
+fn a_link_in_place_of_the_log_empties_nothing() {
+    let sandbox = Sandbox::new(EVERY_6_HOURS);
+    let mine = sandbox.path().join("mine.txt");
+    std::fs::write(&mine, vec![b'x'; (1 << 20) + 1]).unwrap();
+    std::os::unix::fs::symlink(&mine, sandbox.path().join("data/scheduled-sweep.log")).unwrap();
+    assert!(sandbox.cli("ok", &["sweep", "--due"]).status.success());
+    assert_eq!(std::fs::metadata(&mine).unwrap().len(), (1 << 20) + 1);
+}
+
+#[test]
 fn a_log_at_its_limit_is_kept() {
     let sandbox = Sandbox::new(EVERY_6_HOURS);
     let log = sandbox.path().join("data/scheduled-sweep.log");

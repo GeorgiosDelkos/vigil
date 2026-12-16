@@ -518,6 +518,26 @@ fn links_in_the_state_and_sweeps_folders_carry_no_write_out_of_the_data_folder()
         mine.join("kept.txt").is_file(),
         "the user's folder is there"
     );
+
+    // A link in place of a whole folder of Vigil's is refused before anything is written.
+    let state = sandbox.path().join("data/state");
+    fs::remove_dir_all(&state).expect("writable");
+    let elsewhere = sandbox.path().join("Documents");
+    symlink(&elsewhere, &state).expect("writable");
+    let before = snapshot(sandbox.path());
+    let out = run(
+        &sandbox,
+        "ok",
+        &["dismiss", &keys[1], "--reason", "patched"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("not the folder Vigil makes there"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(changes(&before, &snapshot(sandbox.path())), "");
 }
 
 /// Fails unless `out` is how `step` ends: success, or a failure whose error names

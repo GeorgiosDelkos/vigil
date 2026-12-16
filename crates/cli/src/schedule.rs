@@ -71,12 +71,13 @@ pub(crate) fn trim_log(data_dir: &DataDir) {
         return;
     };
     let log = root.join(LOG);
-    if fs::metadata(&log).is_ok_and(|m| m.len() > LOG_LIMIT) {
+    // Only the log itself, never a file a link in its place points at.
+    if fs::symlink_metadata(&log).is_ok_and(|m| m.is_file() && m.len() > LOG_LIMIT) {
         drop(
             fs::OpenOptions::new()
                 .write(true)
                 .open(&log)
-                .map(|f| f.set_len(0)),
+                .and_then(|f| f.set_len(0)),
         );
     }
 }
