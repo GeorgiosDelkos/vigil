@@ -89,6 +89,9 @@ mod style;
 mod views;
 
 /// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
+/// How an agent drives Vigil, printed by `vigil agent-guide`.
+const GUIDE: &str = include_str!("../agent-guide.md");
+
 #[derive(Debug, Parser)]
 #[command(version, after_help = EXIT_CODES)]
 struct Cli {
@@ -184,6 +187,9 @@ enum Command {
         #[command(subcommand)]
         action: settings::TargetAction,
     },
+    /// Print how a coding agent or a script drives Vigil: the rules, the JSON documents, the
+    /// exit codes and a session. The same guide is attached to each release.
+    AgentGuide,
     /// What needs you: open items by severity, each target, fixes waiting for a sweep to
     /// confirm them, and a plan waiting to be applied.
     ///
@@ -362,6 +368,10 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
         Command::Set { setting } => save(&data_dir, &setting.setting(), out)?,
         Command::Target { action } => save(&data_dir, &action.setting(), out)?,
+        Command::AgentGuide => {
+            out.text(GUIDE.trim_end());
+            out.set("guide", GUIDE)?;
+        }
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -1319,6 +1329,29 @@ fn models(config: &Config, agent: AgentKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_guide_names_every_command_and_exit_code() {
+        let command = <Cli as clap::CommandFactory>::command();
+        for sub in command.get_subcommands() {
+            let name = sub.get_name();
+            assert!(
+                GUIDE.contains(&format!("vigil {name}")),
+                "{name} is not in the guide"
+            );
+        }
+        for kind in [
+            Kind::Error,
+            Kind::Incomplete,
+            Kind::NotConfirmed,
+            Kind::Cancelled,
+        ] {
+            let row = format!("| {} | `{}` |", kind.code(), kind.name());
+            assert!(GUIDE.contains(&row), "{row} is not in the guide");
+        }
+        let version = format!("`schema_version`: `{}`", output::SCHEMA_VERSION);
+        assert!(GUIDE.contains(&version), "{version} is not in the guide");
+    }
 
     #[test]
     fn every_command_is_defined_as_clap_expects() {

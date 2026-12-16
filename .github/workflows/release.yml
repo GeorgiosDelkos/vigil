@@ -355,9 +355,14 @@ jobs:
           sed -e "s/@VERSION@/${version}/g" -e "s/@SHA256@/${sha}/g" \
             packaging/vigil.rb.in > "${out}/vigil.rb"
           cat "${out}/vigil.rb"
+
+          # How an agent drives this version, as `vigil agent-guide` prints it.
+          "${out}/vigil" agent-guide > "${out}/vigil-agent-guide.md"
+          test -s "${out}/vigil-agent-guide.md"
           if [ -n "${RELEASE_TAG}" ]; then
             gh release upload "${RELEASE_TAG}" "${out}/${name}" "${out}/${name}.sha256" \
-              "${out}/vigil.rb" --repo "${GITHUB_REPOSITORY}" --clobber
+              "${out}/vigil.rb" "${out}/vigil-agent-guide.md" --repo "${GITHUB_REPOSITORY}" \
+              --clobber
           fi
 
       - name: Remove the App Store Connect key file and the signing keychain
