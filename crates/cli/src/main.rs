@@ -88,10 +88,10 @@ mod settings;
 mod style;
 mod views;
 
-/// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
 /// How an agent drives Vigil, printed by `vigil agent-guide`.
 const GUIDE: &str = include_str!("../agent-guide.md");
 
+/// Sweep this Mac, GitHub repos and servers for known vulnerabilities.
 #[derive(Debug, Parser)]
 #[command(version, after_help = EXIT_CODES)]
 struct Cli {
@@ -328,6 +328,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
+    if matches!(cli.command, Command::AgentGuide) {
+        // Reads no data, so it makes no data folder.
+        out.text(GUIDE.trim_end());
+        return out.set("guide", GUIDE);
+    }
     let data_dir = match cli.data_dir {
         Some(dir) => DataDir::new(dir),
         None => DataDir::for_home(&home()?),
@@ -368,10 +373,7 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
         Command::Schedule { action } => schedule_action(&action, &data_dir, out)?,
         Command::Set { setting } => save(&data_dir, |now| setting.setting(now), out)?,
         Command::Target { action } => save(&data_dir, |_| action.setting(), out)?,
-        Command::AgentGuide => {
-            out.text(GUIDE.trim_end());
-            out.set("guide", GUIDE)?;
-        }
+        Command::AgentGuide => unreachable!("printed before the data folder is made"),
         Command::Status => show_status(&data_dir, &load_config(&data_dir)?, out)?,
         Command::Findings => {
             let all = latest(&data_dir, &load_config(&data_dir)?);
@@ -1346,14 +1348,24 @@ mod tests {
 
     #[test]
     fn the_agent_guide_names_every_command_and_exit_code() {
-        let command = <Cli as clap::CommandFactory>::command();
-        for sub in command.get_subcommands() {
-            let name = sub.get_name();
-            assert!(
-                GUIDE.contains(&format!("vigil {name}")),
-                "{name} is not in the guide"
-            );
+        // Each command, and each of its own subcommands, as the guide's table starts a row with
+        // it: a whole word.
+        fn named(command: &clap::Command, path: &str) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                let row = format!("| `{path}");
+                assert!(
+                    GUIDE
+                        .match_indices(&row)
+                        .any(|(at, _)| { GUIDE[at + row.len()..].starts_with([' ', '`']) }),
+                    "no row of the guide starts with {path}"
+                );
+                if path.split(' ').count() < 3 {
+                    named(sub, &path);
+                }
+            }
         }
+        named(&<Cli as clap::CommandFactory>::command(), "vigil");
         for kind in [
             Kind::Error,
             Kind::Incomplete,

@@ -282,3 +282,26 @@ fn usage_sums_the_ledger_by_job_and_model() {
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["usage"]["jobs"]["review"]["runs"], 1);
 }
+
+#[test]
+fn the_agent_guide_needs_no_data_folder_and_help_says_what_vigil_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("none");
+    let out = run(&data, &["--json", "agent-guide"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        doc["guide"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Driving Vigil from an agent\n")
+    );
+    assert!(!data.exists(), "no data folder made");
+
+    let help = run(&data, &["--help"]);
+    assert!(
+        text(&help.stdout).starts_with("Sweep this Mac, GitHub repos and servers"),
+        "{}",
+        text(&help.stdout)
+    );
+}
