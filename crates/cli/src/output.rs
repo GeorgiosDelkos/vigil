@@ -7,6 +7,7 @@
 //! component or advisory, as they find them.
 
 use std::io::IsTerminal as _;
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -82,6 +83,21 @@ impl Out {
         }
     }
 
+    /// Shows what `view` lays out as [`Self::view`] does, through the user's pager when stdout
+    /// is a terminal ([`page`]).
+    pub(crate) fn page(&self, view: impl FnOnce(&mut Styled)) {
+        if self.json {
+            return;
+        }
+        if !std::io::stdout().is_terminal() {
+            self.view(view);
+            return;
+        }
+        let mut styled = Styled::new(self.colour);
+        view(&mut styled);
+        page(&styled.into_string());
+    }
+
     /// Prints what `view` lays out, what a person is about to confirm, where they can read it:
     /// on stdout as [`Self::view`] does, and on stderr too, without colour, when stdout is not
     /// a terminal (a JSON document, or output sent to a file), so nobody confirms a fix they
@@ -146,6 +162,74 @@ fn document(fields: Map<String, Value>, error: Option<&(Kind, String)>) -> Value
 )]
 pub(crate) fn print(text: &str) {
     println!("{}", text.trim_end());
+}
+
+/// Shows `text` through the user's pager ([`pager`]). Prints it instead when there is none,
+/// when the pager cannot start, or when the shell could not find or run it (exit code 126 or
+/// 127), so a mistyped `PAGER` loses no report.
+fn page(text: &str) {
+    let Some(mut command) = pager(|name| std::env::var(name).ok()) else {
+        print(text);
+        return;
+    };
+    // Ctrl-C is the pager's while it runs: the CLI waits for it rather than leave it behind
+    // on a closed pipe. Set first, so no Ctrl-C falls between. Fails only when a handler is
+    // set already, which leaves Ctrl-C as that handler has it.
+    drop(ctrlc::set_handler(|| {}));
+    let Ok(mut child) = command.spawn() else {
+        print(text);
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // A pager quit before the end closes the pipe: nothing more to show.
+        drop(writeln!(stdin, "{}", text.trim_end()));
+    }
+    if child
+        .wait()
+        .is_ok_and(|status| matches!(status.code(), Some(126 | 127)))
+    {
+        print(text);
+    }
+}
+
+/// The user's pager, run as git runs it, with the environment variables `env` gives: `$PAGER`
+/// by `/bin/sh`, or `less` when it is unset; `None`, for no pager, when `PAGER` is set but
+/// blank, or `TERM` is `dumb` (less would ask for RETURN). For `less`:
+/// - `LESS=FRX` unless `LESS` is set, so it keeps the colour and quits at once when the text
+///   fits on the screen; `-R` is added to a `LESS` without it.
+/// - `LESSHISTFILE=-` unless set, so it writes no history file in the home folder.
+/// - `LESSSECURE=1` when the CLI chose `less` itself, so its commands that write a file or
+///   start a shell are off: the CLI changes nothing outside its data folder.
+fn pager(env: impl Fn(&str) -> Option<String>) -> Option<std::process::Command> {
+    if env("TERM").as_deref() == Some("dumb") {
+        return None;
+    }
+    let (pager, chosen) = match env("PAGER") {
+        Some(pager) if pager.trim().is_empty() => return None,
+        Some(pager) => (pager, false),
+        None => ("less".to_owned(), true),
+    };
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(pager)
+        .stdin(std::process::Stdio::piped());
+    match env("LESS") {
+        None => {
+            command.env("LESS", "FRX");
+        }
+        Some(less) if !less.contains('R') => {
+            command.env("LESS", format!("{less} -R"));
+        }
+        Some(_) => {}
+    }
+    if env("LESSHISTFILE").is_none() {
+        command.env("LESSHISTFILE", "-");
+    }
+    if chosen {
+        command.env("LESSSECURE", "1");
+    }
+    Some(command)
 }
 
 /// Prints the JSON `json` on stdout, as [`json_safe`] makes it.
@@ -216,6 +300,42 @@ mod tests {
             terminal_safe(text),
             "line 1 | \u{fffd}]52;c;aGk=\u{fffd}\nline 2 \u{fffd}txt.exe "
         );
+    }
+
+    #[test]
+    fn the_pager_is_less_unless_set_and_none_where_it_cannot_work() {
+        let pager_with = |vars: &'static [(&'static str, &'static str)]| {
+            pager(move |name: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        let envs = |command: &std::process::Command| -> Vec<(String, String)> {
+            command
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+                .collect()
+        };
+        let less = pager_with(&[]).unwrap();
+        assert_eq!(
+            less.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("-c"), std::ffi::OsStr::new("less")]
+        );
+        let mut set = envs(&less);
+        set.sort();
+        let expected = [("LESS", "FRX"), ("LESSHISTFILE", "-"), ("LESSSECURE", "1")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(set, expected);
+
+        let theirs = pager_with(&[("PAGER", "less -i"), ("LESS", "-i"), ("LESSHISTFILE", "/h")]);
+        let set = envs(&theirs.unwrap());
+        assert_eq!(set, [("LESS".to_owned(), "-i -R".to_owned())], "{set:?}");
+        let kept = pager_with(&[("PAGER", "most"), ("LESS", "R")]).unwrap();
+        assert_eq!(envs(&kept), [("LESSHISTFILE".to_owned(), "-".to_owned())]);
+
+        assert!(pager_with(&[("PAGER", " ")]).is_none());
+        assert!(pager_with(&[("TERM", "dumb")]).is_none());
     }
 
     #[test]

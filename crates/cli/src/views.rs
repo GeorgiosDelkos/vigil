@@ -8,6 +8,7 @@ use vigil_core::ApplyPlan;
 use vigil_core::Batch;
 use vigil_core::Decision;
 use vigil_core::FindingKey;
+use vigil_core::FirstFix;
 use vigil_core::Fix;
 use vigil_core::FixAllPlan;
 use vigil_core::FixKind;
@@ -22,7 +23,11 @@ use vigil_core::PopoverView;
 use vigil_core::ReportedFix;
 use vigil_core::Severity;
 use vigil_core::advisory_url;
+use vigil_core::first_fix;
 use vigil_core::items;
+use vigil_core::nothing_open;
+use vigil_core::plural;
+use vigil_core::report_time;
 
 use crate::style::Paint;
 use crate::style::Styled;
@@ -609,6 +614,267 @@ fn fix_part(s: &mut Styled, open: &Open) {
     }
 }
 
+/// What `report.html` holds, for the terminal: the headline and key numbers, what could not
+/// be checked, what attackers are using now and what to run first, every open item in full
+/// (those that need you first), the targets, and the fixes reported and confirmed. `generated`
+/// is when, as the report writes times; `components` how many the sweeps checked.
+pub(crate) fn report(s: &mut Styled, view: &PopoverView, components: usize, generated: &str) {
+    report_head(s, view, components, generated);
+    exploited_callout(s, view);
+    if let Some(text) = nothing_open(view) {
+        s.add("\n").wrapped(&text, 0, WIDTH).add("\n");
+    }
+    let (need, lower): (Vec<&Listed>, Vec<&Listed>) =
+        view.items.iter().partition(|item| item.needs_you);
+    for (title, group) in [("Needs you", need), ("Lower", lower)] {
+        if group.is_empty() {
+            continue;
+        }
+        section(s, &format!("{title} ({})", group.len()));
+        for (n, item) in group.into_iter().enumerate() {
+            if n > 0 {
+                s.paint(Paint::Dim, &"·".repeat(WIDTH.min(40))).add("\n\n");
+            }
+            show(s, item, None);
+            s.add("\n");
+        }
+    }
+    targets(s, view);
+    fixes(s, view);
+    s.add("\n")
+        .paint(
+            Paint::Dim,
+            "Sources: OSV.dev (with the GitHub Advisory Database), NVD and the CISA KEV catalog,",
+        )
+        .add("\n")
+        .paint(Paint::Dim, "as of each target's sweep.");
+    s.add("\n");
+}
+
+/// The report's head: when it was made, the headline, what was checked, the key numbers, and
+/// what could not be checked.
+fn report_head(s: &mut Styled, view: &PopoverView, components: usize, generated: &str) {
+    s.paint(Paint::Heading, "Vigil report")
+        .add("  ")
+        .paint(Paint::Dim, &format!("generated {generated}"))
+        .add("\n\n")
+        .paint(Paint::Heading, &view.headline)
+        .add("\n");
+    let sub = match &view.first_sweep_hint {
+        Some(hint) => hint.clone(),
+        None => format!(
+            "{} · {} checked",
+            view.target_count,
+            plural(components, "component")
+        ),
+    };
+    s.paint(Paint::Dim, &sub).add("\n");
+    if let Some(at) = view.last_swept {
+        s.paint(Paint::Dim, &format!("last sweep {}", report_time(at)))
+            .add("\n");
+    }
+    s.add("\n");
+    for (n, (count, label, hot)) in [
+        (view.needs_you, "need you", true),
+        (view.exploited, "exploited in the wild", true),
+        (view.items.len(), "open in all", false),
+        (view.fixed.len(), "fixed in 30 days", false),
+        (view.dismissed, "dismissed", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if n > 0 {
+            s.paint(Paint::Dim, " · ");
+        }
+        let paint = if hot && count > 0 {
+            Paint::Exploited
+        } else {
+            Paint::Heading
+        };
+        s.paint(paint, &count.to_string()).add(&format!(" {label}"));
+    }
+    s.add("\n");
+    if let Some(warning) = &view.warning {
+        s.add("\n")
+            .paint(Paint::Warning, "Not fully checked.")
+            .add(" ")
+            .wrapped(warning, 0, WIDTH)
+            .add("\n");
+    }
+}
+
+/// The fixes the agent reported, which the next sweep confirms, and those a sweep confirmed in
+/// the last 30 days.
+fn fixes(s: &mut Styled, view: &PopoverView) {
+    if let Some(first) = view.reported.first() {
+        // Every one's status is the same line, so it heads the list once.
+        section(s, &first.status);
+        for reported in &view.reported {
+            let mut name = reported.item.name.clone();
+            if let Some(version) = &reported.item.lead.version {
+                name.push_str(&format!(" {version}"));
+            }
+            if let Some(count) = &reported.item.advisory_count {
+                name.push_str(&format!(" · {count}"));
+            }
+            s.add("  ")
+                .paint(Paint::Heading, &name)
+                .add(" ")
+                .paint(
+                    Paint::Dim,
+                    &format!(
+                        "on {}, {}",
+                        reported.item.target,
+                        report_time(reported.fixed_at)
+                    ),
+                )
+                .add("\n    ")
+                .wrapped(&reported.summary, 4, WIDTH)
+                .add("\n");
+        }
+    }
+    if !view.fixed.is_empty() {
+        section(s, "Fixed in the last 30 days");
+        for fixed in &view.fixed {
+            s.add("  ")
+                .paint(Paint::Done, &fixed.fixed.title)
+                .add(" ")
+                .paint(
+                    Paint::Dim,
+                    &format!("on {}, {}", fixed.target, report_time(fixed.fixed.fixed_at)),
+                )
+                .add("\n    ")
+                .wrapped(&fixed.fixed.summary, 4, WIDTH)
+                .add("\n");
+            if let Some(url) = &fixed.fixed.pull_request {
+                s.add("    ").paint(Paint::Command, url).add("\n");
+            }
+        }
+    }
+}
+
+/// A section's heading, after a blank line, with a rule under it.
+fn section(s: &mut Styled, title: &str) {
+    let rule = "─".repeat(one(title).chars().count());
+    s.add("\n")
+        .paint(Paint::Heading, title)
+        .add("\n")
+        .paint(Paint::Dim, &rule)
+        .add("\n\n");
+}
+
+/// A line per item exploited in the wild: its advisories that are, and what to run first.
+fn exploited_callout(s: &mut Styled, view: &PopoverView) {
+    for item in view.items.iter().filter(|item| item.known_exploited) {
+        let mut name = item.name.clone();
+        if let Some(version) = &item.lead.version {
+            name.push_str(&format!(" {version}"));
+        }
+        let advisories: Vec<&str> = item
+            .findings()
+            .filter(|f| f.known_exploited)
+            .flat_map(|f| f.advisories.iter().map(String::as_str))
+            .collect();
+        s.add("\n")
+            .paint(Paint::Exploited, "Exploited")
+            .add(" ")
+            .paint(Paint::Heading, &format!("{name} on {}", item.target))
+            .add(&format!(
+                " is affected by {}, which attackers are using now.",
+                one(&advisories.join(", "))
+            ));
+        match first_fix(&item.lead) {
+            Some(FirstFix::NotReleased(until)) => {
+                s.add(&format!(
+                    " No fix is released yet; until then: {}.",
+                    one(until)
+                ));
+            }
+            Some(FirstFix::Command(command)) => {
+                s.add(" Fix it first: ").paint(Paint::Command, command);
+            }
+            Some(FirstFix::Summary(summary)) => {
+                s.add(&format!(" Fix it first: {}.", one(summary)));
+            }
+            None => {}
+        }
+        s.add("\n");
+    }
+}
+
+/// The targets as a table: what each checked, its open items by severity, its dismissed
+/// ones, and when it was swept.
+fn targets(s: &mut Styled, view: &PopoverView) {
+    section(s, "Targets");
+    let head = [
+        "Target",
+        "Checked",
+        "Open",
+        "Critical",
+        "High",
+        "Medium",
+        "Low",
+        "Dismissed",
+        "Swept",
+    ];
+    let rows: Vec<[String; 9]> = view
+        .targets
+        .iter()
+        .map(|t| {
+            [
+                one(&t.label),
+                one(t.checked.as_deref().unwrap_or("not swept yet")),
+                t.open.to_string(),
+                t.counts.critical.to_string(),
+                t.counts.high.to_string(),
+                t.counts.medium.to_string(),
+                t.counts.low.to_string(),
+                t.dismissed.to_string(),
+                t.swept.map_or("never".to_owned(), report_time),
+            ]
+        })
+        .collect();
+    let mut widths = head.map(|h| h.chars().count());
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    // Numbers line up on the right, as in the report's table.
+    let right = |column: usize| (2..8).contains(&column);
+    let cell = |column: usize, text: &str| {
+        let width = widths[column];
+        if column + 1 == head.len() {
+            text.to_owned()
+        } else if right(column) {
+            format!("{text:>width$}  ")
+        } else {
+            format!("{text:<width$}  ")
+        }
+    };
+    s.add("  ");
+    for (column, title) in head.iter().enumerate() {
+        s.paint(Paint::Dim, &cell(column, title));
+    }
+    s.add("\n");
+    for row in &rows {
+        s.add("  ");
+        for (column, text) in row.iter().enumerate() {
+            let text = cell(column, text);
+            match column {
+                0 => s.paint(Paint::Heading, &text),
+                3 if row[3] != "0" => s.paint(Paint::Critical, &text),
+                4 if row[4] != "0" => s.paint(Paint::High, &text),
+                5 if row[5] != "0" => s.paint(Paint::Medium, &text),
+                6 if row[6] != "0" => s.paint(Paint::Low, &text),
+                _ => s.add(&text),
+            };
+        }
+        s.add("\n");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use vigil_core::Fixed;
@@ -869,6 +1135,73 @@ mod tests {
             line(&FixState::NotHeld { at }),
             "still found after a fix at 2026-11-05T11:00:00Z"
         );
+    }
+
+    #[test]
+    fn the_report_says_what_attackers_use_and_what_waits_for_a_sweep() {
+        let at = "2026-11-05T11:00:00Z".parse().unwrap();
+        let open = |key: &str, exploited, commands: Vec<String>| Open {
+            key: key.parse().unwrap(),
+            severity: Severity::Critical,
+            title: "CVE-2024-3094 in xz 5.6.0".to_owned(),
+            name: "xz".to_owned(),
+            version: Some("5.6.0".to_owned()),
+            component: None,
+            advisories: vec!["CVE-2024-3094".to_owned()],
+            place: "Homebrew formula xz".to_owned(),
+            known_exploited: exploited,
+            confidence: None,
+            evidence: String::new(),
+            explanation: "A backdoor.".to_owned(),
+            fix: "Upgrade xz.".to_owned(),
+            steps: Vec::new(),
+            commands,
+            fix_kind: FixKind::Run,
+            first_seen: Some(at),
+            new: true,
+            fix_state: None,
+        };
+        let listed = |lead: Open| Listed {
+            id: lead.key.to_string(),
+            target: "This Mac".to_owned(),
+            target_key: "mac".to_owned(),
+            name: "xz".to_owned(),
+            severity: lead.severity,
+            known_exploited: lead.known_exploited,
+            lead,
+            others: Vec::new(),
+            needs_you: true,
+            first_seen: Some(at),
+            new: true,
+            advisory_count: None,
+            fix_scope: None,
+            pending_fix: None,
+        };
+        let mut view = vigil_core::popover_view(Vec::new());
+        view.items = vec![listed(open(
+            "0000000000000001",
+            true,
+            vec!["brew upgrade xz".to_owned()],
+        ))];
+        view.reported = vec![ReportedFix {
+            item: listed(open("0000000000000002", false, Vec::new())),
+            status: "Fixed · the next sweep confirms it".to_owned(),
+            summary: "upgraded\nzlib".to_owned(),
+            fixed_at: at,
+        }];
+        let text = plain(|s| report(s, &view, 7, "5 Nov 2026, 12:00 UTC"));
+        for part in [
+            "Vigil report  generated 5 Nov 2026, 12:00 UTC\n",
+            "\nExploited xz 5.6.0 on This Mac is affected by CVE-2024-3094, which attackers are \
+             using now. Fix it first: brew upgrade xz\n",
+            "\nNeeds you (1)\n",
+            "A backdoor. CISA lists it in its Known Exploited Vulnerabilities catalog.\n",
+            "\nFixed · the next sweep confirms it\n──────────────────────────────────\n\n  \
+             xz 5.6.0 on This Mac, 5 Nov 2026, 11:00 UTC\n    upgraded\n    zlib\n",
+        ] {
+            assert!(text.contains(part), "{part:?} in:\n{text}");
+        }
+        assert!(!text.contains("Nothing is open"), "{text}");
     }
 
     /// A finding of `ffmpeg 8.1.2` with `advisories`, its fix `fix`.

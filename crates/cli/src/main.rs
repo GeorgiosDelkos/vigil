@@ -55,6 +55,7 @@ use vigil_core::plan_fix_all;
 use vigil_core::plural;
 use vigil_core::popover_view;
 use vigil_core::report_markdown;
+use vigil_core::report_time;
 use vigil_core::review;
 use vigil_core::run_apply;
 use vigil_core::run_fix;
@@ -169,6 +170,10 @@ enum Command {
         /// Open the page in the default browser.
         #[arg(long)]
         open: bool,
+        /// Show the report here instead, through $PAGER (`less` when unset) when it is longer
+        /// than the screen; no page is written. With --json, the overview it shows.
+        #[arg(long, conflicts_with = "open")]
+        terminal: bool,
     },
     /// Have the agent review every open item on every target and plan which to fix, which to
     /// dismiss, and which to leave for you, each with a reason; print the plan.
@@ -316,7 +321,16 @@ fn run(cli: Cli, out: &mut Out) -> anyhow::Result<()> {
             out.text(&usage_text(&summary, days));
             out.set("usage", &summary)?;
         }
-        Command::Report { open } => {
+        Command::Report { terminal: true, .. } => {
+            let all = latest(&data_dir, &load_config(&data_dir)?);
+            let components: usize = all.iter().map(|target| target.components).sum();
+            let view = popover_view(all);
+            out.set("overview", &view)?;
+            out.set("components", components)?;
+            let generated = report_time(jiff::Timestamp::now());
+            out.page(|s| views::report(s, &view, components, &generated));
+        }
+        Command::Report { open, .. } => {
             let path = write_html_report(&data_dir, &load_config(&data_dir)?)?;
             out.path(&path);
             out.set("path", &path)?;

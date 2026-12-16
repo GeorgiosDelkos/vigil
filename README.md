@@ -401,7 +401,7 @@ The `vigil` CLI uses the same core and the same files as the app.
 | `vigil status` | What needs you, as the app's main view shows it: open items by severity, each target, fixes to confirm, and a plan ready to apply |
 | `vigil findings` | Each target's open findings, with their keys |
 | `vigil show <key>` | One finding or issue in full: what is affected and where, why it matters, the evidence, its advisories with their pages, and the fix with its exact commands |
-| `vigil report [--open]` | Write `report.html`, a dark page with every finding in full, print its path, and open it in the browser |
+| `vigil report [--open \| --terminal]` | Write `report.html`, a dark page with every finding in full, print its path, and open it in the browser; `--terminal` shows the same report here instead, through `$PAGER` (`less`) when it is longer than the screen |
 | `vigil dismiss <key> --reason <text>` | Hide a finding or issue, for a reason; a finding returns if its advisory changes |
 | `vigil fixed <key> [--note <text>]` | Mark a finding fixed by hand, with every advisory of its component; the next sweep confirms it, or shows it again as still found |
 | `vigil undismiss <key>` | Show a dismissed finding or issue again |

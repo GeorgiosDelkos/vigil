@@ -82,7 +82,7 @@ fn render(latest: Vec<Latest>, now: Timestamp) -> String {
          Database), NVD and the CISA KEV catalog, as of each target's sweep.</span>\
          <span>Agent text is shown as plain text; links go only to NVD and OSV.dev. Generated \
          by Vigil on {}.</span></footer>\n",
-        when(now)
+        report_time(now)
     ));
     out.push_str(&format!(
         "</main>\n<script>{COPY_SCRIPT}</script>\n</body>\n</html>\n"
@@ -100,15 +100,15 @@ fn head(view: &PopoverView, components: usize, now: Timestamp) -> String {
             plural(components, "component")
         ),
     };
-    let swept = view
-        .last_swept
-        .map_or(String::new(), |at| format!("<br>last sweep {}", when(at)));
+    let swept = view.last_swept.map_or(String::new(), |at| {
+        format!("<br>last sweep {}", report_time(at))
+    });
     format!(
         "<header class=\"rep-head\">{}<div><h1>{}</h1><p>{sub}</p></div>\
          <div class=\"stamp\">generated {}{swept}</div></header>\n",
         MARK,
         esc(&view.headline),
-        when(now)
+        report_time(now)
     )
 }
 
@@ -141,15 +141,16 @@ fn exploited_callout(view: &PopoverView) -> String {
         .iter()
         .filter(|item| item.known_exploited)
         .map(|item| {
-            let lead = &item.lead;
             // A command reads as code; a manual fix's summary reads as prose.
-            let first = match (lead.fix_kind, lead.commands.first()) {
-                (FixKind::NoRelease, _) => {
-                    format!(" No fix is released yet; until then: {}.", esc(&lead.fix))
+            let first = match first_fix(&item.lead) {
+                Some(FirstFix::NotReleased(until)) => {
+                    format!(" No fix is released yet; until then: {}.", esc(until))
                 }
-                (_, Some(command)) => format!(" Fix it first: <code>{}</code>", esc(command)),
-                (_, None) if !lead.fix.is_empty() => format!(" Fix it first: {}.", esc(&lead.fix)),
-                (_, None) => String::new(),
+                Some(FirstFix::Command(command)) => {
+                    format!(" Fix it first: <code>{}</code>", esc(command))
+                }
+                Some(FirstFix::Summary(summary)) => format!(" Fix it first: {}.", esc(summary)),
+                None => String::new(),
             };
             let exploited = item
                 .findings()
@@ -173,6 +174,28 @@ fn exploited_callout(view: &PopoverView) -> String {
     )
 }
 
+/// What to do first about an item exploited in the wild, from its lead's fix.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FirstFix<'a> {
+    /// No fix is released; what to do until then.
+    NotReleased(&'a str),
+    /// The fix's first command.
+    Command(&'a str),
+    /// The fix's summary, when it has no command.
+    Summary(&'a str),
+}
+
+/// What to do first about `lead`'s item, as the report's exploited callout says; `None` when
+/// its fix says nothing.
+pub fn first_fix(lead: &Open) -> Option<FirstFix<'_>> {
+    match (lead.fix_kind, lead.commands.first()) {
+        (FixKind::NoRelease, _) => Some(FirstFix::NotReleased(&lead.fix)),
+        (_, Some(command)) => Some(FirstFix::Command(command)),
+        (_, None) if !lead.fix.is_empty() => Some(FirstFix::Summary(&lead.fix)),
+        (_, None) => None,
+    }
+}
+
 /// What the targets with a warning could not check or read; nothing when none has one.
 fn warning(view: &PopoverView) -> String {
     view.warning.as_deref().map_or_else(String::new, |w| {
@@ -183,33 +206,40 @@ fn warning(view: &PopoverView) -> String {
     })
 }
 
+/// What the report says when nothing is open, as one sentence: why nothing is, and what
+/// waits; `None` when something is open.
+pub fn nothing_open(view: &PopoverView) -> Option<String> {
+    if !view.items.is_empty() {
+        return None;
+    }
+    let unswept = view.targets.iter().filter(|t| t.swept.is_none()).count();
+    let text = match (view.last_swept, view.reported.is_empty(), unswept) {
+        (None, _, _) => "No target has a sweep with a verdict yet, so nothing is known.".to_owned(),
+        (Some(_), true, 0) if view.warning.is_some() => {
+            "Nothing is open in what was checked; see above for what was not.".to_owned()
+        }
+        (Some(_), true, 0) => "Nothing is open. Every target's newest sweep found nothing \
+                               affected or risky."
+            .to_owned(),
+        (Some(_), false, 0) => {
+            "Nothing is open. The next sweep confirms the fixes listed below.".to_owned()
+        }
+        (Some(_), true, n) => format!(
+            "Nothing is open in the swept targets; {} not swept yet.",
+            plural(n, "target")
+        ),
+        (Some(_), false, n) => format!(
+            "Nothing is open in the swept targets; {} not swept yet. The next sweep \
+             confirms the fixes listed below.",
+            plural(n, "target")
+        ),
+    };
+    Some(text)
+}
+
 /// "Needs you", then "Lower"; or one line saying nothing is open.
 fn findings(view: &PopoverView) -> String {
-    if view.items.is_empty() {
-        let unswept = view.targets.iter().filter(|t| t.swept.is_none()).count();
-        let text = match (view.last_swept, view.reported.is_empty(), unswept) {
-            (None, _, _) => {
-                "No target has a sweep with a verdict yet, so nothing is known.".to_owned()
-            }
-            (Some(_), true, 0) if view.warning.is_some() => {
-                "Nothing is open in what was checked; see above for what was not.".to_owned()
-            }
-            (Some(_), true, 0) => "Nothing is open. Every target's newest sweep found nothing \
-                                   affected or risky."
-                .to_owned(),
-            (Some(_), false, 0) => {
-                "Nothing is open. The next sweep confirms the fixes listed below.".to_owned()
-            }
-            (Some(_), true, n) => format!(
-                "Nothing is open in the swept targets; {} not swept yet.",
-                plural(n, "target")
-            ),
-            (Some(_), false, n) => format!(
-                "Nothing is open in the swept targets; {} not swept yet. The next sweep \
-                 confirms the fixes listed below.",
-                plural(n, "target")
-            ),
-        };
+    if let Some(text) = nothing_open(view) {
         return format!("<section class=\"rep-clear\"><p>{text}</p></section>\n");
     }
     let (need, lower): (Vec<&Listed>, Vec<&Listed>) =
@@ -395,7 +425,7 @@ fn state_rows(open: &Open) -> Vec<(&'static str, String)> {
 
 /// "1 Nov 2026, 00:00 UTC (new in the last sweep)", or "not recorded".
 fn seen(first_seen: Option<Timestamp>, new: bool) -> String {
-    let seen = first_seen.map_or("not recorded".to_owned(), when);
+    let seen = first_seen.map_or("not recorded".to_owned(), report_time);
     let new = if new { " (new in the last sweep)" } else { "" };
     format!("{seen}{new}")
 }
@@ -423,11 +453,11 @@ fn fix_status(state: &FixState) -> String {
             });
             format!(
                 "fix reported on {}: {}{pull_request}. The next sweep checks it.",
-                when(*at),
+                report_time(*at),
                 esc(summary)
             )
         }
-        FixState::NotHeld { at } => format!("still found after a fix on {}", when(*at)),
+        FixState::NotHeld { at } => format!("still found after a fix on {}", report_time(*at)),
     }
 }
 
@@ -481,7 +511,7 @@ fn targets_table(view: &PopoverView) -> String {
                 t.counts.medium,
                 t.counts.low,
                 t.dismissed,
-                t.swept.map_or("never".to_owned(), when),
+                t.swept.map_or("never".to_owned(), report_time),
             )
         })
         .collect::<Vec<_>>()
@@ -513,7 +543,7 @@ fn reported_table(reported: &[ReportedFix]) -> String {
                 installed(&r.item),
                 esc(&r.item.target),
                 esc(&r.summary),
-                when(r.fixed_at)
+                report_time(r.fixed_at)
             )
         })
         .collect::<Vec<_>>()
@@ -543,7 +573,7 @@ fn fixed_table(fixed: &[FixedListed]) -> String {
                 esc(&f.fixed.title),
                 esc(&f.target),
                 esc(&f.fixed.summary),
-                when(f.fixed.fixed_at)
+                report_time(f.fixed.fixed_at)
             )
         })
         .collect::<Vec<_>>()
@@ -634,9 +664,9 @@ fn esc(text: &str) -> String {
     out
 }
 
-/// A time as the page shows it: "9 Nov 2026, 13:48 UTC". UTC, because the core does not read
+/// `at` as the report writes it: "9 Nov 2026, 13:48 UTC". UTC, because the core does not read
 /// the system's time zone (jiff's `tz-system` feature is off).
-fn when(at: Timestamp) -> String {
+pub fn report_time(at: Timestamp) -> String {
     at.strftime("%-d %b %Y, %H:%M UTC").to_string()
 }
 
@@ -1498,6 +1528,31 @@ mod tests {
         assert!(
             !tmp.path().join("data/.report.html.partial").exists(),
             "renamed into place"
+        );
+    }
+
+    #[test]
+    fn the_first_fix_is_a_command_a_summary_or_what_to_do_until_a_release() {
+        let mut lead = open(1, Severity::High, true);
+        lead.fix = "Upgrade n.".to_owned();
+        lead.fix_kind = FixKind::Run;
+        lead.commands = vec!["brew upgrade n".to_owned()];
+        assert_eq!(first_fix(&lead), Some(FirstFix::Command("brew upgrade n")));
+        lead.commands.clear();
+        assert_eq!(first_fix(&lead), Some(FirstFix::Summary("Upgrade n.")));
+        lead.fix_kind = FixKind::NoRelease;
+        assert_eq!(first_fix(&lead), Some(FirstFix::NotReleased("Upgrade n.")));
+        lead.fix_kind = FixKind::Manual;
+        lead.fix.clear();
+        assert_eq!(first_fix(&lead), None);
+    }
+
+    #[test]
+    fn nothing_open_says_why() {
+        let view = popover_view(Vec::new());
+        assert_eq!(
+            nothing_open(&view).as_deref(),
+            Some("No target has a sweep with a verdict yet, so nothing is known.")
         );
     }
 }
