@@ -3,9 +3,12 @@
 //! and layout, a change that would make it invalid is refused with nothing written, and two
 //! saves at once never drop one another's change.
 
+use std::num::NonZeroU32;
+
 use clap::Subcommand;
 use vigil_core::AgentJob;
 use vigil_core::AgentKind;
+use vigil_core::Config;
 use vigil_core::Setting;
 
 /// Every agent, by the name `config.toml` gives it.
@@ -35,7 +38,7 @@ pub(crate) struct Or<T>(Option<T>);
 
 /// The agent `name` names, or none for `none`.
 fn agent_or_none(name: &str) -> Result<Or<AgentKind>, String> {
-    if name == "none" {
+    if name.eq_ignore_ascii_case("none") {
         return Ok(Or(None));
     }
     agent(name)
@@ -58,12 +61,14 @@ fn job(name: &str) -> Result<AgentJob, String> {
 
 /// The interval `text` gives in whole hours, or none for `manual`.
 fn hours(text: &str) -> Result<Or<u32>, String> {
-    if text == "manual" {
+    if text.eq_ignore_ascii_case("manual") {
         return Ok(Or(None));
     }
-    text.parse()
-        .map(|hours| Or(Some(hours)))
-        .map_err(|_| "expected a number of hours, or manual to sweep only on demand".to_owned())
+    text.parse::<NonZeroU32>()
+        .map(|hours| Or(Some(hours.get())))
+        .map_err(|_| {
+            "expected a number of hours from 1, or manual to sweep only on demand".to_owned()
+        })
 }
 
 /// `on` or `off`.
@@ -86,7 +91,8 @@ fn names<const N: usize>(names: [&str; N]) -> String {
 
 /// `text`, or `None` when it says to unset the value.
 fn value(text: &str) -> Option<String> {
-    (!UNSET.contains(&text.trim())).then(|| text.to_owned())
+    let word = text.trim();
+    (!UNSET.iter().any(|unset| unset.eq_ignore_ascii_case(word))).then(|| text.to_owned())
 }
 
 /// A setting `vigil set` changes.
@@ -126,8 +132,10 @@ pub(crate) enum SetAction {
         #[arg(value_name = "MODEL|default")]
         model: String,
     },
-    /// What an agent runs one job with: sweep, review or fix. A model or effort left out, or
-    /// given as default, is unset: the job then runs the agent's model, at its CLI's own effort.
+    /// What an agent runs one job with: sweep, review or fix. One of --model and --effort left
+    /// out keeps what it was; given as default it is unset, and the job then runs the agent's
+    /// model, at its CLI's own effort.
+    #[command(group(clap::ArgGroup::new("what").args(["model", "effort"]).required(true).multiple(true)))]
     Job {
         /// The job.
         #[arg(value_parser = job)]
@@ -158,8 +166,8 @@ pub(crate) enum TargetKind {
         #[arg(value_name = "OWNER/NAME")]
         repo: String,
     },
-    /// A server reached through an alias from ~/.ssh/config, named after the alias. Removed by
-    /// its name.
+    /// A server reached through an alias from ~/.ssh/config, named after the alias; refused when
+    /// a server has that name already. Removed by its name.
     Server {
         /// The ssh alias, or the server's name to remove it.
         #[arg(value_name = "ALIAS|NAME")]
@@ -170,7 +178,7 @@ pub(crate) enum TargetKind {
 /// Adding or removing a target.
 #[derive(Debug, Subcommand)]
 pub(crate) enum TargetAction {
-    /// Add a target to sweep; one there already is left as it is.
+    /// Add a target to sweep. A folder or repository there already is left as it is.
     Add {
         #[command(subcommand)]
         kind: TargetKind,
@@ -184,8 +192,9 @@ pub(crate) enum TargetAction {
 }
 
 impl SetAction {
-    /// The core's change for this action.
-    pub(crate) fn setting(&self) -> Setting {
+    /// The core's change for this action on `config`, the config as it is when it is valid: a
+    /// job keeps the model or effort the command leaves out.
+    pub(crate) fn setting(&self, config: Option<&Config>) -> Setting {
         match self {
             Self::Agent { agent } => Setting::Agent { agent: agent.0 },
             Self::Schedule { every_hours } => Setting::Schedule {
@@ -206,12 +215,27 @@ impl SetAction {
                 agent,
                 model,
                 effort,
-            } => Setting::Job {
-                job: *job,
-                agent: *agent,
-                model: model.as_deref().and_then(value),
-                effort: effort.as_deref().and_then(value),
-            },
+            } => {
+                let now = config.and_then(|config| config.jobs.get(&(*job, *agent)));
+                Setting::Job {
+                    job: *job,
+                    agent: *agent,
+                    model: model.as_deref().map_or_else(
+                        || {
+                            now.and_then(|own| own.model.as_ref())
+                                .map(ToString::to_string)
+                        },
+                        value,
+                    ),
+                    effort: effort.as_deref().map_or_else(
+                        || {
+                            now.and_then(|own| own.effort.as_ref())
+                                .map(ToString::to_string)
+                        },
+                        value,
+                    ),
+                }
+            }
         }
     }
 }
@@ -270,7 +294,7 @@ mod tests {
             effort: Some("high".to_owned()),
         };
         assert!(matches!(
-            set.setting(),
+            set.setting(None),
             Setting::Job { model: None, effort: Some(effort), .. } if effort == "high"
         ));
         let set = SetAction::Model {
@@ -278,7 +302,7 @@ mod tests {
             model: "grok-5".to_owned(),
         };
         assert!(matches!(
-            set.setting(),
+            set.setting(None),
             Setting::Model { model: Some(model), .. } if model == "grok-5"
         ));
         assert_eq!(value(" none "), None);

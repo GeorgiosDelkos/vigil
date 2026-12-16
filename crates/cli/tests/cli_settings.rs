@@ -104,7 +104,12 @@ fn each_setting_is_saved_and_the_file_keeps_what_the_user_wrote() {
     );
 
     // Each back to its default.
-    let doc = config(data, &["set", "job", "fix", "claude", "--model", "default"]);
+    let doc = config(
+        data,
+        &[
+            "set", "job", "fix", "claude", "--model", "default", "--effort", "Default",
+        ],
+    );
     assert_eq!(doc["jobs"], serde_json::json!([]), "{doc}");
     assert_eq!(
         config(data, &["set", "model", "codex", "default"])["model"],
@@ -164,7 +169,11 @@ fn removing_a_target_drops_it_from_the_unattended_ones() {
         "{shown}"
     );
     let doc = config(data, &["target", "remove", "repo", "o/r"]);
-    assert_eq!(doc["unattended"], serde_json::json!(["mac"]), "{doc}");
+    assert_eq!(
+        doc["unattended"],
+        serde_json::json!({"fixes": true, "targets": ["mac"]}),
+        "{doc}"
+    );
 }
 
 #[test]
@@ -197,7 +206,9 @@ fn a_change_that_would_make_the_config_invalid_writes_nothing() {
         &["set", "agent", "Claude"][..],
         &["set", "schedule", "often"],
         &["set", "review", "yes"],
-        &["set", "job", "audit", "claude"],
+        &["set", "job", "audit", "claude", "--effort", "max"],
+        &["set", "job", "fix", "claude"],
+        &["set", "schedule", "0"],
         &["target", "add", "laptop", "x"],
     ] {
         let out = run(data, args);
@@ -221,5 +232,83 @@ fn a_value_with_escapes_is_refused_and_printed_inert() {
         !text(&out.stderr).contains('\u{1b}'),
         "{:?}",
         text(&out.stderr)
+    );
+}
+
+#[test]
+fn a_job_keeps_what_the_command_leaves_out() {
+    let tmp = initialised();
+    let data = tmp.path();
+    config(data, &["set", "job", "review", "grok", "--model", "grok-5"]);
+    let doc = config(data, &["set", "job", "review", "grok", "--effort", "high"]);
+    assert_eq!(
+        doc["jobs"],
+        serde_json::json!([
+            {"job": "review", "agent": "grok", "model": "grok-5", "effort": "high"}
+        ])
+    );
+    let doc = config(data, &["set", "job", "review", "grok", "--model", "none"]);
+    assert_eq!(
+        doc["jobs"],
+        serde_json::json!([{"job": "review", "agent": "grok", "model": null, "effort": "high"}])
+    );
+}
+
+#[test]
+fn a_change_that_changes_nothing_says_so() {
+    let tmp = initialised();
+    let data = tmp.path();
+    let out = run(data, &["target", "remove", "repo", "o/absent"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("nothing changed"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = run(data, &["set", "schedule", "Manual"]);
+    assert!(text(&out.stderr).contains("nothing changed"));
+    let out = run(data, &["set", "schedule", "3"]);
+    assert!(!text(&out.stderr).contains("nothing changed"));
+}
+
+#[test]
+fn a_server_name_is_taken_once() {
+    let tmp = initialised();
+    let data = tmp.path();
+    config(data, &["target", "add", "server", "web"]);
+    let out = run(data, &["target", "add", "server", "web"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("used twice"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn a_config_that_is_a_link_is_followed_unless_it_leads_nowhere() {
+    let tmp = tempfile::tempdir().expect("a temp dir can be created");
+    let data = tmp.path().join("data");
+    fs::create_dir(&data).expect("the temp dir is writable");
+    let real = tmp.path().join("real.toml");
+    std::os::unix::fs::symlink(&real, data.join("config.toml")).expect("a link can be made");
+    let out = run(&data, &["set", "agent", "claude"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("is a link to a file that does not exist"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!real.exists(), "nothing written through the link");
+
+    fs::write(&real, "# mine\n").expect("the temp dir is writable");
+    assert_eq!(
+        config(&data, &["set", "agent", "claude"])["agent"],
+        "claude"
+    );
+    let text = fs::read_to_string(&real).expect("it is there");
+    assert!(
+        text.contains("# mine\n") && text.contains("agent = \"claude\""),
+        "{text}"
     );
 }
