@@ -47,7 +47,7 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       # The version mutants.yml pins, so the two agree on what passes.
       - name: cargo install cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # tag=v2.90.8
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # tag=v2.91.8
         with:
           tool: cargo-nextest@0.9.150
       # https://twitter.com/jonhoo/status/1571290371124260865
